@@ -1,0 +1,44 @@
+# Muse Triage caller (org template): binds this repo's issue / PR events to
+# the org triage reusable. The reusable fails closed without the org
+# MUSE_AUTH_JSON secret. Callers pin the org reusable by full SHA (org
+# policy) - the ref below is the release placeholder, set it to the current
+# org-ci release SHA when adopting.
+name: Muse Triage
+
+on:
+  issues:
+    types: [opened, edited]
+  pull_request:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  triage-issue:
+    if: github.event_name == 'issues'
+    uses: swcstudiospace/.github/.github/workflows/muse-triage.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    with:
+      number: ${{ github.event.issue.number }}
+      kind: issue
+      # label-allowlist: '["bug", "enhancement", "question", "documentation", "chore", "needs-info"]'
+      # route-map: '{"bug": "@owner"}'
+    secrets:
+      MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
+
+  triage-pr:
+    if: github.event_name == 'pull_request'
+    uses: swcstudiospace/.github/.github/workflows/muse-triage.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    with:
+      number: ${{ github.event.pull_request.number }}
+      kind: pull_request
+    secrets:
+      MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}

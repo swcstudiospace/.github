@@ -1,0 +1,56 @@
+name: Install Muse CLI (org pinned)
+description: >-
+  Install the muse CLI from the lookaside manifest at the org-pinned version,
+  verifying the artifact's sha256 from the manifest before installing it.
+  Mirrors the install step in the org Muse Review caller template so every
+  Muse Code Action in the org runs the identical CLI build.
+inputs:
+  version:
+    description: "Muse CLI version to install (lookaside channel 'muse')."
+    required: false
+    default: "1.4.18-R8587.1"
+runs:
+  using: composite
+  steps:
+    - name: Install Muse binary
+      shell: bash
+      env:
+        MUSE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
+        curl -fsSL "$base" -o "$RUNNER_TEMP/muse-manifest.json"
+        python3 - "$RUNNER_TEMP/muse-manifest.json" <<'PY'
+        import json, sys, urllib.request
+        from pathlib import Path
+        manifest = json.loads(Path(sys.argv[1]).read_text())
+        def candidates(node):
+            if isinstance(node, dict):
+                yield node
+                for value in node.values():
+                    yield from candidates(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from candidates(value)
+        pick = None
+        for node in candidates(manifest):
+            blob = json.dumps(node).lower()
+            if "linux" in blob and ("x86" in blob or "x64" in blob):
+                url = next((node[k] for k in ("url", "download_url", "downloadUrl") if k in node and isinstance(node[k], str)), None)
+                sha = next((node[k] for k in ("sha256", "sha_256", "hash", "checksum") if k in node and isinstance(node[k], str)), None)
+                if url and sha:
+                    pick = (url, sha)
+                    break
+        if not pick:
+            print("::error::muse manifest has no linux x86 artifact with url+sha256", file=sys.stderr)
+            sys.exit(1)
+        import os
+        tmp = Path(os.environ["RUNNER_TEMP"])
+        (tmp / "muse-download").write_bytes(urllib.request.urlopen(pick[0]).read())
+        (tmp / "muse-sha.txt").write_text(pick[1])
+        PY
+        sha256sum -c <<< "$(cat "$RUNNER_TEMP/muse-sha.txt")  $RUNNER_TEMP/muse-download"
+        mkdir -p "$RUNNER_TEMP/bin"
+        install -m0755 "$RUNNER_TEMP/muse-download" "$RUNNER_TEMP/bin/muse"
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/bin/muse" --version

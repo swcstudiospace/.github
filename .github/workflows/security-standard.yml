@@ -1,0 +1,187 @@
+# Security Standard (org reusable): the org's security posture in one home -
+# dependency audit, secret scan (gitleaks, org-pinned), and CodeQL - each
+# independently toggleable. Absorbs the hand-rolled equivalents previously
+# living in ultrathink (security-scan.yml), substrate (dependency-audit job),
+# realm (audit job) and OmpOS (vulnerable-packages gate, gitleaks step,
+# codeql.yml at a divergent action SHA).
+#
+# Callers must grant the jobs' permissions (a reusable cannot exceed the
+# caller's grants): contents: read for all jobs, plus security-events: write
+# when CodeQL is enabled.
+name: Security Standard
+
+on:
+  workflow_call:
+    inputs:
+      dependency-audit:
+        description: "Run the dependency audit job"
+        type: boolean
+        required: false
+        default: true
+      audit-command:
+        description: "Audit command for this project (e.g. 'bun audit', 'dotnet list package --vulnerable', 'cargo audit')"
+        type: string
+        required: false
+        default: ""
+      runtime:
+        description: "Runtime to set up for the audit command: bun | node | python | dotnet | none"
+        type: string
+        required: false
+        default: bun
+      runtime-version:
+        description: "Runtime version spec (empty = default)"
+        type: string
+        required: false
+        default: ""
+      install-command:
+        description: "Install command before auditing (empty = skip install)"
+        type: string
+        required: false
+        default: ""
+      secret-scan:
+        description: "Run the gitleaks secret scan job"
+        type: boolean
+        required: false
+        default: true
+      trusted-base:
+        description: "Run the scan with the scanner config from origin's default branch, so a PR cannot weaken its own scan (ultrathink's trusted-gate-copy pattern)"
+        type: boolean
+        required: false
+        default: false
+      codeql:
+        description: "Run the CodeQL job"
+        type: boolean
+        required: false
+        default: false
+      codeql-languages:
+        description: "JSON array of CodeQL languages, e.g. '[\"javascript-typescript\"]'"
+        type: string
+        required: false
+        default: '["javascript-typescript"]'
+      timeout-minutes:
+        description: "Per-job timeout"
+        type: number
+        required: false
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    name: Dependency audit
+    if: inputs.dependency-audit && inputs.audit-command != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Setup Bun
+        if: inputs.runtime == 'bun'
+        uses: ./.org-ci/actions/setup-bun-pinned
+        with:
+          bun-version: ${{ inputs.runtime-version }}
+
+      - name: Setup Node
+        if: inputs.runtime == 'node'
+        uses: ./.org-ci/actions/setup-node-pinned
+        with:
+          node-version: ${{ inputs.runtime-version }}
+
+      - name: Setup Python
+        if: inputs.runtime == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ inputs.runtime-version }}
+
+      - name: Setup .NET
+        if: inputs.runtime == 'dotnet'
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: ${{ inputs.runtime-version }}
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        run: ${{ inputs.install-command }}
+
+      - name: Audit
+        run: ${{ inputs.audit-command }}
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    if: inputs.secret-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout trusted scanner config (default branch)
+        if: inputs.trusted-base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .trusted-base
+          persist-credentials: false
+
+      # The org pin, inherited from OmpOS's scripts/ci/gitleaks.env - the
+      # org's single source of truth for this tool. Bump version and sha
+      # together, from the release's checksums file.
+      - name: Install gitleaks (org pinned, sha256-verified)
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          sha256sum -c <<< "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          install -m0755 "$RUNNER_TEMP/gitleaks" "$RUNNER_TEMP/bin-gitleaks"
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/bin-gitleaks" "$RUNNER_TEMP/bin/gitleaks"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan
+        run: |
+          config_args=()
+          if [ "${{ inputs.trusted-base }}" = "true" ] && [ -f .trusted-base/.gitleaks.toml ]; then
+            config_args=(--config .trusted-base/.gitleaks.toml)
+          fi
+          gitleaks git . "${config_args[@]}" --redact --verbose
+
+  codeql:
+    name: CodeQL
+    if: inputs.codeql
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(inputs.codeql-languages) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066
+        with:
+          category: "/language:${{ matrix.language }}"

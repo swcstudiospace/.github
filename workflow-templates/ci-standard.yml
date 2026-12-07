@@ -1,0 +1,34 @@
+# CI Standard caller (org template): the thin per-repo caller for the org's
+# standard CI spine. Replace the command inputs with this project's real
+# entrypoints; delete the jobs a project does not use. Callers pin the org
+# reusable by full SHA (org policy) - the ref below is the release
+# placeholder, set it to the current org-ci release SHA when adopting.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: swcstudiospace/.github/.github/workflows/ci-standard.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    with:
+      runtime: bun # bun | node | python | dotnet | none
+      test-command: "bun test" # this project's real test entrypoint
+      # lint-command: ""
+      # typecheck-command: ""
+      # build-command: ""
+
+  security:
+    uses: swcstudiospace/.github/.github/workflows/security-standard.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      audit-command: "bun audit" # this project's audit command
+      # codeql: true
+      # codeql-languages: '["javascript-typescript"]'

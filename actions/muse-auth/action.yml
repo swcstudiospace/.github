@@ -1,0 +1,39 @@
+name: Muse auth (org, fail-closed)
+description: >-
+  Materialise the enrolled Muse subscription credentials (the contents of a
+  real `muse login` auth.json from the subscription host) to
+  ~/.config/muse/auth.json at mode 0600 and prove them with a `muse usage`
+  preflight. Which subscription pool the credentials belong to is the
+  caller's profile choice (DESIGN.md section 6): the caller passes the
+  enrolled secret for the selected profile (org default profile, or a
+  per-action override); this composite is pool-agnostic. The muse CLI authenticates from its credentials
+  FILE; it does not read an env-var token (verified against the CLI itself on
+  2026-12-08). The value comes only from the caller-passed secret (masked),
+  is never echoed, committed or uploaded, and lives only for the runner's
+  lifetime. Fails the job closed when the secret is absent or does not
+  authenticate. Requires the muse CLI on PATH (see install-muse-cli).
+inputs:
+  muse-auth-json:
+    description: "Pass the org secret here: ${{ secrets.MUSE_AUTH_JSON }}."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Muse credentials
+      shell: bash
+      env:
+        MUSE_AUTH_JSON: ${{ inputs.muse-auth-json }}
+      run: |
+        set -euo pipefail
+        if [ -z "$MUSE_AUTH_JSON" ]; then
+          echo "::error::MUSE_AUTH_JSON secret is empty: Muse steps fail closed without enrolled credentials." >&2
+          exit 1
+        fi
+        mkdir -p "$HOME/.config/muse"
+        printf '%s' "$MUSE_AUTH_JSON" > "$HOME/.config/muse/auth.json"
+        chmod 600 "$HOME/.config/muse/auth.json"
+        if ! muse usage >/dev/null 2>&1; then
+          echo "::error::muse preflight failed: the enrolled credentials did not authenticate." >&2
+          exit 1
+        fi
+        echo "Muse credentials installed from the MUSE_AUTH_JSON secret; preflight ok."

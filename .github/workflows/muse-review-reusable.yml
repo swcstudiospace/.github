@@ -1,0 +1,192 @@
+# Muse Review (org reusable) - DESIGN STAGE, NO CALLERS YET.
+#
+# This is the ADR-0021 caller template's plumbing, hosted once in the org
+# repo under the Muse Code Actions programme (see the programme DESIGN.md
+# section 5 and the DRAFT ADR-0021 Amendment 1). It contains NO review logic:
+# the reviewer is still imported from a second checkout of
+# swcstudiospace/ultrathink pinned at the caller-supplied REVIEWER_REF, and
+# the driver invoked is the same src/ship/muse-ci.ts with the same env
+# contract as the installed per-repo caller. Until the amendment is adopted,
+# the per-repo caller template remains the installed standard.
+#
+# Mechanics mirror the org caller template exactly: resolve the PR, note the
+# token source, install the pinned muse CLI, check out the reviewer source,
+# exclude reviewer artifacts from the target tree's git status (the fix loop
+# stages with git add -A), install reviewer dependencies, materialise the
+# enrolled credentials file, run the driver. Exit 0 only when the PR merged
+# or auto-merge is armed on a passing gate.
+name: Muse Review (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      reviewer-ref:
+        description: "40-hex commit of swcstudiospace/ultrathink whose src/ship/muse-ci.ts grades the PR. Never a branch."
+        type: string
+        required: true
+      pr_number:
+        description: "Pull request number to review (empty = resolve from the caller's pull_request event)"
+        type: number
+        required: false
+        default: 0
+      head_ref:
+        description: "PR head branch (resolved from the PR when empty)"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      MUSE_AUTH_JSON:
+        description: "Enrolled Muse subscription credentials file (org secret). Materialised to ~/.config/muse/auth.json by the auth step."
+        required: false
+      MUSE_OAUTH_TOKEN:
+        description: "The review driver's own token gate (shared secret; the driver adopts the PR author's enrolled token when absent and fails closed when neither exists, REQ-MR-04)."
+        required: false
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+# A newer push to a pull request cancels its superseded run.
+concurrency:
+  group: muse-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  muse-review:
+    name: Ultrathink Muse Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # The driver's write grants, job-scoped: push fix-loop commits, post the
+    # verdict check run, arm auto-merge. Everything else stays read/none.
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
+    env:
+      MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
+      MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
+    steps:
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_REF: ${{ inputs.head_ref }}
+          EVENT_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          pr="${EVENT_PR:-}"
+          if [ -z "$pr" ] || [ "$pr" = "0" ]; then pr="${INPUT_PR:-}"; fi
+          ref="${EVENT_REF:-}"
+          if [ -z "$ref" ]; then ref="${INPUT_REF:-}"; fi
+          sha="${EVENT_SHA:-}"
+          author="${EVENT_AUTHOR:-}"
+          if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
+            read -r ref sha author <<< "$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"
+          fi
+          if [ -z "$pr" ] || [ "$pr" = "0" ]; then
+            echo "::error::no pull request number could be resolved" >&2
+            exit 1
+          fi
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "author=$author" >> "$GITHUB_OUTPUT"
+
+      # The target tree at the workspace root: the driver runs here and the
+      # fix loop commits and pushes to the PR branch from this clone, so it
+      # keeps its credentials and full history. Root checkout precedes the
+      # subdirectory checkouts below (a root checkout cleans its path).
+      - name: Checkout target repository (PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      # Fail closed: the reviewer runs headless with subscription OAuth auth
+      # only. The token is read from the step env (never echoed) and the
+      # driver stops the run when no token source exists.
+      - name: Note review token source
+        run: |
+          if [ -n "$MUSE_OAUTH_TOKEN" ]; then
+            echo "Shared MUSE_OAUTH_TOKEN secret present: the driver will use the shared token source."
+          else
+            echo "No shared MUSE_OAUTH_TOKEN secret: the driver will use the PR author's enrolled token (host store) and fail closed if none exists."
+          fi
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Setup Bun
+        uses: ./.org-ci/actions/setup-bun-pinned
+
+      # The reviewer source: a second checkout of swcstudiospace/ultrathink at
+      # the pinned ref. The repo is public, so the default token reads it; if
+      # it ever goes private, provision a read-only contents token as a repo
+      # secret and pass it as this step's `token:` input (ADR-0021 gate).
+      - name: Checkout reviewer source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: swcstudiospace/ultrathink
+          ref: ${{ inputs.reviewer-ref }}
+          path: .muse-reviewer
+          persist-credentials: false
+
+      # The fix loop stages with `git add -A`: the reviewer checkout, the org
+      # checkout and the driver's verdict file must never be swept into a fix
+      # commit or counted as fixer changes, so all are excluded from this
+      # clone's git status.
+      - name: Exclude reviewer artifacts from the target tree
+        run: |
+          printf '.muse-reviewer/\n.org-ci/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\n' >> .git/info/exclude
+
+      - name: Install reviewer dependencies
+        working-directory: .muse-reviewer
+        run: bun install --frozen-lockfile
+
+      # Subscription auth for the headless CLI is its credentials FILE: the
+      # muse CLI reads ~/.config/muse/auth.json (or META_API_KEY) and does
+      # not read MUSE_OAUTH_TOKEN (verified against the CLI itself on
+      # 2026-12-08). The owner enrolled the org secret MUSE_AUTH_JSON - the
+      # contents of a real `muse login` auth.json from the subscription
+      # host, proven portable. Without the secret this step is a no-op note
+      # and the driver still fails closed (REQ-MR-04); with it, the org
+      # muse-auth composite materialises the file at mode 0600 and its
+      # preflight fails the job closed when it does not authenticate.
+      - name: Install Muse credentials
+        if: env.MUSE_AUTH_JSON != ''
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Note missing credentials secret
+        if: env.MUSE_AUTH_JSON == ''
+        run: |
+          echo "No MUSE_AUTH_JSON secret: the review child will fail closed unless the runner already holds a Muse login."
+
+      # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run
+      # with cwd = the caller's repository root): review, fix loop to 5/5
+      # with pushes to the PR branch, verdict check run, then GitHub
+      # auto-merge. Exit 0 only when the PR merged or auto-merge is armed
+      # on a passing gate.
+      - name: Run Muse review + fix loop
+        env:
+          MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_REF: ${{ steps.pr.outputs.ref }}
+          PR_AUTHOR_LOGIN: ${{ steps.pr.outputs.author }}
+        run: bun ./.muse-reviewer/src/ship/muse-ci.ts
