@@ -1,0 +1,20 @@
+name: Setup Node (org pinned)
+description: >-
+  actions/setup-node at the org's pinned SHA. One bump point for the whole
+  org (realm, ultrathink and the review plumbing previously repeated this pin
+  in every file).
+inputs:
+  node-version:
+    description: "Node version spec, e.g. '22.x'."
+    required: true
+  cache:
+    description: "Package manager cache to enable (npm, yarn, pnpm or empty)."
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ inputs.cache }}

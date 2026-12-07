@@ -1,0 +1,147 @@
+# CI Standard (org reusable): the parameterised lint -> typecheck -> test ->
+# build spine every swcstudiospace project converges on. Projects keep their
+# own commands (Bun, Node, Python, .NET toolchains genuinely differ); the
+# SHAPE - order, gating, reporting - is defined once, here.
+#
+# Callers pin this workflow by full SHA with a version comment, e.g.
+#   uses: swcstudiospace/.github/.github/workflows/ci-standard.yml@<sha> # org-ci v1.0.0
+# and pass only the inputs their project needs. A command left empty is a
+# step explicitly skipped, never silently assumed.
+name: CI Standard
+
+on:
+  workflow_call:
+    inputs:
+      runtime:
+        description: "Runtime to set up: bun | node | python | dotnet | none"
+        type: string
+        required: false
+        default: bun
+      runtime-version:
+        description: "Runtime version spec (empty = the action's default / repo pin file)"
+        type: string
+        required: false
+        default: ""
+      working-directory:
+        description: "Directory the spine runs in"
+        type: string
+        required: false
+        default: "."
+      install-command:
+        description: "Dependency install command (empty = the runtime default)"
+        type: string
+        required: false
+        default: ""
+      lint-command:
+        description: "Lint command (empty = skipped)"
+        type: string
+        required: false
+        default: ""
+      typecheck-command:
+        description: "Typecheck command (empty = skipped)"
+        type: string
+        required: false
+        default: ""
+      test-command:
+        description: "Test command (the project's real test entrypoint)"
+        type: string
+        required: true
+      build-command:
+        description: "Build command (empty = skipped)"
+        type: string
+        required: false
+        default: ""
+      os-matrix:
+        description: "JSON array of runner labels"
+        type: string
+        required: false
+        default: '["ubuntu-24.04"]'
+      timeout-minutes:
+        description: "Per-job timeout"
+        type: number
+        required: false
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os-matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The org composites are checked out at the exact commit this reusable
+      # was called at (job.workflow_sha), so the setup actions a run
+      # executes are always the ones versioned with this workflow file.
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Setup Bun
+        if: inputs.runtime == 'bun'
+        uses: ./.org-ci/actions/setup-bun-pinned
+        with:
+          bun-version: ${{ inputs.runtime-version }}
+
+      - name: Setup Node
+        if: inputs.runtime == 'node'
+        uses: ./.org-ci/actions/setup-node-pinned
+        with:
+          node-version: ${{ inputs.runtime-version }}
+
+      - name: Setup Python
+        if: inputs.runtime == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ inputs.runtime-version }}
+
+      - name: Setup .NET
+        if: inputs.runtime == 'dotnet'
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: ${{ inputs.runtime-version }}
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        run: ${{ inputs.install-command }}
+
+      - name: Install dependencies (runtime default)
+        if: inputs.install-command == ''
+        run: |
+          case "${{ inputs.runtime }}" in
+            bun) bun install --frozen-lockfile ;;
+            node) npm ci ;;
+            python) pip install -r requirements.txt ;;
+            dotnet) dotnet restore ;;
+            none) echo "runtime 'none': no default install" ;;
+          esac
+
+      - name: Lint
+        if: inputs.lint-command != ''
+        run: ${{ inputs.lint-command }}
+
+      - name: Typecheck
+        if: inputs.typecheck-command != ''
+        run: ${{ inputs.typecheck-command }}
+
+      - name: Test
+        run: ${{ inputs.test-command }}
+
+      - name: Build
+        if: inputs.build-command != ''
+        run: ${{ inputs.build-command }}

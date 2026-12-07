@@ -1,0 +1,18 @@
+# actionlint configuration for this repository.
+#
+# The org reusables check out this repo at the exact commit they were called
+# at, using the `job.workflow_sha` / `job.workflow_repository` contexts -
+# documented by GitHub for precisely this self-checkout pattern in reusable
+# workflows (Contexts reference: "job.workflow_sha - The commit SHA of the
+# workflow file that defines the current job", with an official example that
+# checks out a reusable workflow's own repository this way; requires runner
+# v2.334.0+, not available on GitHub Enterprise Server). actionlint's
+# context schema (checked up to v1.7.12) does not yet know these properties
+# and reports them as undefined - a known false positive. The narrow ignore
+# below names only that class; note that in programme testing (2026-12-08)
+# actionlint 1.7.7 did not honour ignore entries for expression errors, so
+# until the linter catches up, treat "workflow_sha / workflow_repository is
+# not defined" findings in the org reusables as expected noise and every
+# other finding as real.
+ignore:
+  - 'property "workflow_(sha|repository|ref)" is not defined in object type'
