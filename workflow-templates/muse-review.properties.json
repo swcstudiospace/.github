@@ -1,0 +1,1 @@
+{"description":"Ultrathink Muse Review gate (ADR-0021 caller: per-repo workflow, reviewer imported from a pinned checkout of swcstudiospace/ultrathink). Reviews PRs to 5/5 with a cap-10 fix loop, posts the verdict check run, and arms auto-merge.","filePatterns":["package.json","pyproject.toml","Cargo.toml","go.mod","*.sln","*.csproj"],"name":"Muse Review"}
