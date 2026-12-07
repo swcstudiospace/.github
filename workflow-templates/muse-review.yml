@@ -75,7 +75,11 @@ jobs:
           sha="${EVENT_SHA:-$INPUT_SHA}"
           author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
           if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            if ! pr_tsv="$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
+            # No checkout exists yet at this step, so gh cannot infer the repo
+            # from a git remote: name it explicitly (the runner always sets
+            # GITHUB_REPOSITORY) or the call dies with "not a git repository"
+            # on workflow_dispatch runs that rely on this fallback.
+            if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
               echo "could not resolve PR #$pr with gh" >&2
               exit 1
             fi
