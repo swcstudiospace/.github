@@ -175,14 +175,20 @@ jobs:
               r = subprocess.run(["gh", "api", f"repos/{repo}/issues/{n}", "--silent"], capture_output=True)
               if r.returncode != 0:
                   print(f"citation #{n} does not resolve in {repo}"); sys.exit(1)
-          # URLs that point at this repo's issues/pulls must also resolve.
+          # Every GitHub-shaped issue/PR URL must resolve in ITS OWN
+          # repo (fail closed, per the header law): the old substring
+          # test (`repo in u`) let cross-repo citations - and lookalike
+          # URLs merely containing this repo's slug - through
+          # unverified (review finding, PR #19).
+          import re
+          from urllib.parse import urlparse
           for u in cites["urls"]:
-              import re
-              m = re.search(r"/(?:issues|pull)/(\d+)", u)
-              if m and repo in u:
-                  r = subprocess.run(["gh", "api", f"repos/{repo}/issues/{m.group(1)}", "--silent"], capture_output=True)
+              m = re.fullmatch(r"/([^/]+)/([^/]+)/(?:issues|pull)/(\d+)", urlparse(u).path)
+              if m:
+                  target = f"{m.group(1)}/{m.group(2)}"
+                  r = subprocess.run(["gh", "api", f"repos/{target}/issues/{m.group(3)}", "--silent"], capture_output=True)
                   if r.returncode != 0:
-                      print(f"citation URL {u} does not resolve"); sys.exit(1)
+                      print(f"citation URL {u} does not resolve in {target}"); sys.exit(1)
               elif u.startswith("http"):
                   print(f"external citation recorded without verification: {u}")
           print("all in-repo citations resolve")

@@ -210,6 +210,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TO_REF: ${{ inputs.to-ref }}
           CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          DOCS_GLOB: ${{ inputs.docs-glob }}
         run: |
           set -euo pipefail
           TO_SHORT="$(git rev-parse --short=8 "$TO_REF" 2>/dev/null || echo head)"
@@ -221,18 +222,29 @@ jobs:
           entries = [str(e) for e in v["changelog_entries"]]
           proposals = []
           changed = []
-          # Apply doc edits as full-file replacements. Model-proposed
-          # paths are confined: relative, no .., never .github/workflows/
-          # (review findings, PR #19 - an unconfined path would let the
-          # model rewrite arbitrary files, including CI).
+          # Apply doc edits as full-file replacements. Per the header
+          # law, every doc_edits path must match the caller's docs-glob
+          # - a code path in the verdict FAILS THE RUN (review finding,
+          # PR #19: confinement alone still let the model write any
+          # non-.github file). Paths are also confined: relative, no
+          # .., and .github/workflows/ is refused even if a glob would
+          # match it - CI files are never docs.
+          import fnmatch
+          try:
+              globs = json.loads(os.environ.get("DOCS_GLOB") or "[]")
+          except json.JSONDecodeError:
+              globs = []
+          if not isinstance(globs, list) or not globs:
+              print("docs-glob input is not a non-empty JSON array"); sys.exit(1)
           for edit in v["doc_edits"]:
               path = str(edit["path"])
               parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
               if path == changelog:
                   continue
-              if os.path.isabs(path) or ".." in parts or not parts or parts[0] == ".github":
-                  proposals.append({"path": path, "applied": False, "reason": "path refused (outside the confined doc set)"})
-                  continue
+              if os.path.isabs(path) or ".." in parts or not parts or "/".join(parts).startswith(".github/workflows/"):
+                  print(f"doc edit path refused (unconfined or a workflow file): {path}"); sys.exit(1)
+              if not any(fnmatch.fnmatchcase(path, str(g)) for g in globs):
+                  print(f"doc edit path outside docs-glob {globs}: {path}"); sys.exit(1)
               parent = os.path.dirname(path)
               if parent:
                   os.makedirs(parent, exist_ok=True)

@@ -94,13 +94,15 @@ jobs:
           python3 - <<'PY'
           import datetime, json, os, subprocess
           def runs_for(repo, since_date):
+              # None on failure - an API error must never read as "zero
+              # usage" in the anomaly stats (review finding, PR #19).
               r = subprocess.run(["gh", "api", f"repos/{repo}/actions/runs?created=>={since_date}&per_page=100", "--paginate"], capture_output=True, text=True)
               if r.returncode != 0:
-                  return []
+                  return None
               try:
                   data = json.loads(r.stdout)
               except Exception:
-                  return []
+                  return None
               return data.get("workflow_runs") or [] if isinstance(data, dict) else []
           def minutes_by_workflow(runs):
               agg = {}
@@ -132,6 +134,13 @@ jobs:
           per_repo = {}
           for repo in repos:
               all_runs = runs_for(repo, base_since)
+              if all_runs is None:
+                  # Collection failed: mark the repo incomplete and keep
+                  # it OUT of the anomaly maths entirely (review
+                  # finding, PR #19).
+                  per_repo[repo] = {"collection_error": True}
+                  print(f"collection failed for {repo}; excluded from anomaly stats")
+                  continue
               cur_runs = [r for r in all_runs if (r.get("created_at") or "")[:10] >= cur_since]
               base_runs = [r for r in all_runs if (r.get("created_at") or "")[:10] < cur_since]
               cur = minutes_by_workflow(cur_runs)

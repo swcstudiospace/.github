@@ -182,7 +182,7 @@ jobs:
               if at and at not in timestamps:
                   print(f"fabricated timestamp in timeline: {at}"); sys.exit(1)
           # Any PR/run id cited in free-text fields must exist in the record.
-          text_fields = " ".join([str(v["impact"]), str(v["root_cause"]), str(v["what_fixed_it"])] + [str(f.get("detail", "")) for f in v["followups"]])
+          text_fields = " ".join([str(v["impact"]), str(v["root_cause"]), str(v["what_fixed_it"])] + [str(f.get("detail", "")) for f in v["followups"]] + [str(item.get("event", "")) for item in v["timeline"]])
           for n in re.findall(r"#(\d+)", text_fields):
               if n not in pr_ids:
                   print(f"fabricated PR citation #{n}"); sys.exit(1)

@@ -80,13 +80,20 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import datetime, json, os, subprocess
+          collection_errors = []
           def gh(args):
+              # Failures are RECORDED, never silently folded into empty
+              # stats: a digest built on failed fetches must say so
+              # (review finding, PR #19). Callers keep their `or []`
+              # fallbacks; the errors ride into stats.json.
               r = subprocess.run(["gh"] + args, capture_output=True, text=True)
               if r.returncode != 0:
+                  collection_errors.append({"call": " ".join(args)[:200], "error": (r.stderr or "").strip()[:300]})
                   return None
               try:
                   return json.loads(r.stdout) if r.stdout.strip() else None
-              except Exception:
+              except Exception as exc:
+                  collection_errors.append({"call": " ".join(args)[:200], "error": f"unparseable response: {exc}"})
                   return None
           repo = os.environ.get("HOST_REPO_INPUT") or os.environ["CALLER_REPO"]
           days = int(os.environ["DAYS"])
@@ -147,6 +154,7 @@ jobs:
           stats = {
               "repo": repo, "window_days": days, "since": since_iso,
               "scope_note": scope,
+              "collection_errors": collection_errors,
               "prs_merged": len(merged),
               "verdict_checks_observed": verdict_total,
               "verdict_checks_success": verdict_success,

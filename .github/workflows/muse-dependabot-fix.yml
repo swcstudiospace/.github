@@ -221,14 +221,18 @@ jobs:
               break
             fi
             # Det validator: no fix-introduced version outside base ∪ Dependabot target sets.
-            # The validator signals via range-violation.txt + exit 1; under
-            # set -e a bare call would kill the step before the refusal
-            # path (and the success/attempts bookkeeping) can run, so the
-            # call is guarded and the file check below decides (review
-            # finding, PR #19).
+            # Fail-closed in both directions (review findings, PR #19):
+            # a bare call under set -e would kill the step before the
+            # refusal path can run, but a blanket || true would let a
+            # CRASHED validator (no verdict at all) pass as clean. So:
+            # capture the exit code - a violation file means refuse; a
+            # non-zero exit WITHOUT a violation file means the validator
+            # itself failed and the step fails; only exit 0 with no
+            # violation file proceeds.
             rm -f ../range-violation.txt
             git diff -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../fix-manifest.diff || true
-            python3 - <<'PY' || true
+            set +e
+            python3 - <<'PY'
           import json, re, sys
           sets = json.load(open("../version-sets.json"))
           allowed = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
@@ -246,9 +250,15 @@ jobs:
               sys.exit(1)
           print("version-range validator passed")
           PY
+            VALIDATOR_RC=$?
+            set -e
             if [ -f ../range-violation.txt ]; then
               echo "range violation — refusing to proceed"
               break
+            fi
+            if [ "$VALIDATOR_RC" -ne 0 ]; then
+              echo "::error::version-range validator failed to run (exit $VALIDATOR_RC) - refusing to proceed unvalidated"
+              exit 1
             fi
             set +e
             bash -c "$TEST_COMMAND" > "../det-test-${ATTEMPT}.log" 2>&1
