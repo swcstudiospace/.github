@@ -41,25 +41,18 @@ permissions:
   contents: read
 
 jobs:
-  pin-audit:
-    name: Pin audit
+  scan:
+    name: Pin audit (scan + report)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
       issues: write
     env:
       GH_TOKEN: ${{ secrets.AUDIT_TOKEN || github.token }}
       REPOSITORIES: ${{ inputs.repositories }}
       CALLER_REPO: ${{ github.repository }}
     steps:
-      - name: Checkout caller repo (fix-PR target)
-        if: inputs.fix-pr
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: true
-
       - name: Scan every in-scope repo's workflows
         run: |
           set -euo pipefail
@@ -89,7 +82,14 @@ jobs:
                   if not (path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))):
                       continue
                   scanned += 1
-                  content = gh(f"repos/{repo}/contents/{path}", "--jq", ".content")
+                  try:
+                      content = gh(f"repos/{repo}/contents/{path}", "--jq", ".content")
+                  except RuntimeError as exc:
+                      # One unreadable file must not abort the whole scan:
+                      # record it as a finding and continue (review
+                      # finding, PR #16).
+                      violations.append({"repo": repo, "file": path, "uses": "", "problem": f"unreadable: {exc}"})
+                      continue
                   import base64
                   text = base64.b64decode(content).decode("utf-8", "replace")
                   for ref in uses_re.findall(text):
@@ -105,69 +105,6 @@ jobs:
                     open("pin-audit.json", "w"), indent=2)
           print(f"scanned {scanned} workflow files across {len(repos)} repos; {len(violations)} violations")
           PY
-
-      - name: Resolve fixable pins in the caller repo
-        if: inputs.fix-pr
-        id: fix
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, subprocess
-          data = json.load(open("pin-audit.json"))
-          caller = os.environ["CALLER_REPO"]
-          mine = [v for v in data["violations"] if v["repo"] == caller and v.get("uses")]
-          changed = []
-          for v in mine:
-              ref = v["uses"]
-              target, pin = ref.rsplit("@", 1)
-              action_repo = "/".join(target.split("/")[:2])
-              out = subprocess.run(["gh", "api", f"repos/{action_repo}/git/ref/tags/{pin}"],
-                                   capture_output=True, text=True)
-              if out.returncode != 0:
-                  print(f"unresolvable tag {ref}: {out.stderr.strip()}")
-                  continue
-              obj = json.loads(out.stdout)["object"]
-              sha = obj["sha"]
-              if obj["type"] == "tag":  # annotated tag: peel to the commit
-                  peeled = subprocess.run(["gh", "api", f"repos/{action_repo}/git/tags/{sha}"],
-                                          capture_output=True, text=True)
-                  if peeled.returncode == 0:
-                      sha = json.loads(peeled.stdout)["object"]["sha"]
-              path = v["file"]
-              text = open(path).read()
-              new_ref = target + "@" + sha
-              if ref in text:
-                  open(path, "w").write(text.replace(ref, new_ref))
-                  changed.append(f"{path}: {ref} -> {new_ref}")
-          json.dump(changed, open("pin-fixes.json", "w"))
-          print("\n".join(changed) if changed else "no fixable caller-repo violations")
-          PY
-          if [ -s pin-fixes.json ] && [ "$(cat pin-fixes.json)" != "[]" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Open the fix PR
-        if: inputs.fix-pr && steps.fix.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          branch="muse/pin-audit-fix-${{ github.run_id }}"
-          git config user.name "muse-code-review[bot]"
-          git config user.email "muse-code-review[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
-          git add .github/workflows
-          git commit -m "chore(ci): pin mutable action refs to full SHAs (Supply-Chain Pin Audit)"
-          git push origin "$branch"
-          {
-            echo "Automated fix from the Supply-Chain Pin Audit: every mutable"
-            echo "\`uses:\` ref in this repo's workflows is now pinned to the full"
-            echo "commit SHA the tag resolves to (DESIGN.md section 8)."
-            echo ""
-            echo '```'
-            cat pin-fixes.json
-            echo '```'
-          } > pr-body.md
-          gh pr create --title "chore(ci): pin mutable action refs to full SHAs" \
-            --body-file pr-body.md --head "$branch"
 
       - name: File or update the audit issue
         run: |
@@ -218,3 +155,93 @@ jobs:
             echo "::error::$count pin violations found and fail-on-violation is set"
             exit 1
           fi
+
+  fix:
+    name: Pin audit (fix PR)
+    needs: scan
+    if: inputs.fix-pr
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      # Write scopes live ONLY on this opt-in job: a report-only caller
+      # never grants them (review finding, PR #16).
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.AUDIT_TOKEN || github.token }}
+      REPOSITORIES: ${{ inputs.repositories }}
+      CALLER_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout caller repo (fix-PR target)
+        if: inputs.fix-pr
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Download the audit report
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pin-audit-${{ github.run_id }}
+
+      - name: Resolve fixable pins in the caller repo
+        id: fix
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          data = json.load(open("pin-audit.json"))
+          caller = os.environ["CALLER_REPO"]
+          mine = [v for v in data["violations"] if v["repo"] == caller and v.get("uses")]
+          changed = []
+          for v in mine:
+              ref = v["uses"]
+              target, pin = ref.rsplit("@", 1)
+              action_repo = "/".join(target.split("/")[:2])
+              out = subprocess.run(["gh", "api", f"repos/{action_repo}/git/ref/tags/{pin}"],
+                                   capture_output=True, text=True)
+              if out.returncode != 0:
+                  print(f"unresolvable tag {ref}: {out.stderr.strip()}")
+                  continue
+              obj = json.loads(out.stdout)["object"]
+              sha = obj["sha"]
+              if obj["type"] == "tag":  # annotated tag: peel to the commit
+                  peeled = subprocess.run(["gh", "api", f"repos/{action_repo}/git/tags/{sha}"],
+                                          capture_output=True, text=True)
+                  if peeled.returncode == 0:
+                      sha = json.loads(peeled.stdout)["object"]["sha"]
+              path = v["file"]
+              text = open(path).read()
+              new_ref = target + "@" + sha
+              if ref in text:
+                  open(path, "w").write(text.replace(ref, new_ref))
+                  changed.append(f"{path}: {ref} -> {new_ref}")
+          json.dump(changed, open("pin-fixes.json", "w"))
+          print("\n".join(changed) if changed else "no fixable caller-repo violations")
+          PY
+          if [ -s pin-fixes.json ] && [ "$(cat pin-fixes.json)" != "[]" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the fix PR
+        if: steps.fix.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          branch="muse/pin-audit-fix-${{ github.run_id }}"
+          git config user.name "muse-code-review[bot]"
+          git config user.email "muse-code-review[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add .github/workflows
+          git commit -m "chore(ci): pin mutable action refs to full SHAs (Supply-Chain Pin Audit)"
+          git push origin "$branch"
+          {
+            echo "Automated fix from the Supply-Chain Pin Audit: every mutable"
+            echo "\`uses:\` ref in this repo's workflows is now pinned to the full"
+            echo "commit SHA the tag resolves to (DESIGN.md section 8)."
+            echo ""
+            echo '```'
+            cat pin-fixes.json
+            echo '```'
+          } > pr-body.md
+          gh pr create --title "chore(ci): pin mutable action refs to full SHAs" \
+            --body-file pr-body.md --head "$branch"
+

@@ -90,7 +90,7 @@ jobs:
               for key in ("allow_auto_merge", "allow_squash_merge", "allow_merge_commit", "delete_branch_on_merge"):
                   if key in want_repo and meta.get(key) != want_repo[key]:
                       drift.append({"key": f"repository.{key}", "baseline": want_repo[key], "actual": meta.get(key)})
-              sa = (meta.get("security_and_analysis") or {}).get("secret_scanning", {}).get("status")
+              sa = ((meta.get("security_and_analysis") or {}).get("secret_scanning") or {}).get("status")
               # Baseline shape is fully nested, mirroring the API (see the
               # baseline file's $comment) - a flat dotted key here silently
               # disabled the review-count check until PR #16's review.
@@ -101,7 +101,7 @@ jobs:
               prot = gh(f"repos/{repo}/branches/{default_branch}/protection")
               want_bp = baseline.get("branch_protection", {})
               if want_bp.get("required") and prot is None:
-                  drift.append({"key": "branch_protection", "baseline": "configured", "actual": "NOT configured"})
+                  drift.append({"key": "branch_protection", "baseline": "configured", "actual": "NOT configured (or unreadable)"})
               elif prot is not None:
                   checks = (prot.get("required_status_checks") or {}).get("contexts", [])
                   if want_bp.get("requires_status_checks") and not checks:
@@ -115,7 +115,13 @@ jobs:
                                     "actual": reviews.get("required_approving_review_count")})
               perms = gh(f"repos/{repo}/actions/permissions")
               want_actions = baseline.get("actions", {})
-              if perms is not None:
+              if perms is None:
+                  # An unreadable permissions endpoint is drift-UNKNOWN and
+                  # is reported as such - never silently skipped (review
+                  # finding, PR #16).
+                  drift.append({"key": "actions.permissions", "baseline": "readable",
+                                "actual": "unreadable (API/token failure) - drift unknown"})
+              else:
                   for key in ("enabled", "allowed_actions"):
                       if key in want_actions and perms.get(key) != want_actions[key]:
                           drift.append({"key": f"actions.{key}", "baseline": want_actions[key], "actual": perms.get(key)})

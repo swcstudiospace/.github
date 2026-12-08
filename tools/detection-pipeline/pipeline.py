@@ -123,7 +123,8 @@ def matched_indices(rule_data, events):
         return set()
     cols = set()
     for event in events:
-        cols.update(event.keys())
+        if isinstance(event, dict):  # a non-object event contributes no fields
+            cols.update(event.keys())
     con = sqlite3.connect(":memory:")
     coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
     con.execute(f"CREATE TABLE logs ({coldefs})")
@@ -131,6 +132,8 @@ def matched_indices(rule_data, events):
     marks = ", ".join("?" for _ in keys)
     collist = ", ".join(qident(k) for k in keys)
     for event in events:
+        if not isinstance(event, dict):
+            event = {}
         con.execute(
             f"INSERT INTO logs ({collist}) VALUES ({marks})",
             ["" if event.get(k) is None else str(event.get(k, "")) for k in keys],
@@ -141,6 +144,17 @@ def matched_indices(rule_data, events):
             matched.add(row[0] - 1)
     con.close()
     return matched
+
+
+def logsource_product(data):
+    """logsource.product as a string, tolerating malformed shapes (a
+    non-mapping logsource, or a non-string product): untrusted rule shape
+    is a verdict elsewhere, never an AttributeError/TypeError here."""
+    logsource = data.get("logsource")
+    if not isinstance(logsource, dict):
+        return ""
+    product = logsource.get("product", "")
+    return product if isinstance(product, str) else ""
 
 
 def match_count(rule_data, events):
@@ -177,14 +191,22 @@ def cmd_lint(corpus: Path, report):
     if bindings_path.is_file():
         try:
             bindings = json.loads(bindings_path.read_text())
-            for entry in bindings.get("bindings", []):
-                for key in ("id", "target", "mode"):
-                    if key not in entry:
-                        problems.append(f"bindings.json: entry missing '{key}': {entry}")
-                if entry.get("mode") not in ("shadow", "live"):
-                    problems.append(f"bindings.json: mode must be shadow|live: {entry}")
         except json.JSONDecodeError as exc:
             problems.append(f"bindings.json: parse failed: {exc}")
+            bindings = None
+        if bindings is not None:
+            if not isinstance(bindings, dict):
+                problems.append("bindings.json: top level must be an object")
+            else:
+                for entry in bindings.get("bindings", []):
+                    if not isinstance(entry, dict):
+                        problems.append(f"bindings.json: entry is not an object: {entry!r}")
+                        continue
+                    for key in ("id", "target", "mode"):
+                        if key not in entry:
+                            problems.append(f"bindings.json: entry missing '{key}': {entry}")
+                    if entry.get("mode") not in ("shadow", "live"):
+                        problems.append(f"bindings.json: mode must be shadow|live: {entry}")
     result = {"stage": "lint", "problems": problems, "rules": len(rules)}
     emit(report, result)
     fail_lines(problems)
@@ -286,7 +308,7 @@ def cmd_sweep(corpus: Path, report):
     for rule in load_rules(corpus):
         if rule["data"] is None or rule["data"].get("status") == "deprecated":
             continue
-        product = (rule["data"].get("logsource") or {}).get("product", "")
+        product = logsource_product(rule["data"])
         if product not in cache:
             try:
                 cache[product] = baseline_events(corpus, product)
@@ -319,11 +341,13 @@ def bound_backends(corpus: Path):
     bindings_path = corpus / "deploy" / "bindings.json"
     if bindings_path.is_file():
         try:
-            backends = json.loads(bindings_path.read_text()).get("backends")
+            parsed = json.loads(bindings_path.read_text())
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            backends = parsed.get("backends")
             if backends:
                 return backends
-        except json.JSONDecodeError:
-            pass
     return ["sqlite"]
 
 
@@ -357,7 +381,7 @@ def cmd_coverage(corpus: Path, report, write: bool):
         if rule["data"] is None or rule["data"].get("status") == "deprecated":
             continue
         status, _ = replay_rule(corpus, rule)
-        product = (rule["data"].get("logsource") or {}).get("product", "")
+        product = logsource_product(rule["data"])
         base_clean = True
         try:
             events = baseline_events(corpus, product)
@@ -425,8 +449,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         except json.JSONDecodeError as exc:
             print(f"::error::{bindings_path}: malformed JSON: {exc}")
             return 2
+    if not isinstance(bindings, dict):
+        print(f"::error::{bindings_path}: top level must be an object")
+        return 2
     for entry in bindings.get("bindings", []):
-        if "id" not in entry:
+        if not isinstance(entry, dict) or "id" not in entry:
             # A bindings entry without an id is a malformed manifest (the
             # lint stage checks this too) - a named data error, not a
             # KeyError traceback (review finding, PR #16).
