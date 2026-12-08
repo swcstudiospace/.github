@@ -134,7 +134,7 @@ jobs:
       - name: File or update one drift issue per divergent repo
         run: |
           set -euo pipefail
-          gh label create drift --description "Settings drift vs the proposed org baseline" --force >/dev/null 2>&1 || true
+          gh label create drift --repo "$CALLER_REPO" --description "Settings drift vs the proposed org baseline" --force >/dev/null 2>&1 || true
           python3 - <<'PY'
           import json, os, subprocess
           caller = os.environ["CALLER_REPO"]

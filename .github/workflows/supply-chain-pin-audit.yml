@@ -65,6 +65,16 @@ jobs:
                   raise RuntimeError(f"gh api {' '.join(args)}: {out.stderr.strip()}")
               return json.loads(out.stdout) if out.stdout.strip() else {}
 
+          def gh_text(*args):
+              # For --jq projections that return a bare string (e.g.
+              # .content's base64): routing those through gh() crashed
+              # the scan with a JSONDecodeError that escaped the
+              # per-file RuntimeError guard (scratch proof, PR #20).
+              out = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+              if out.returncode != 0:
+                  raise RuntimeError(f"gh api {' '.join(args)}: {out.stderr.strip()}")
+              return out.stdout.strip()
+
           repos = json.loads(os.environ["REPOSITORIES"] or "[]")
           if not repos:
               repos = [os.environ["CALLER_REPO"]]
@@ -83,7 +93,7 @@ jobs:
                       continue
                   scanned += 1
                   try:
-                      content = gh(f"repos/{repo}/contents/{path}", "--jq", ".content")
+                      content = gh_text(f"repos/{repo}/contents/{path}", "--jq", ".content")
                   except RuntimeError as exc:
                       # One unreadable file must not abort the whole scan:
                       # record it as a finding and continue (review
