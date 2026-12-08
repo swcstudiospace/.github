@@ -441,14 +441,22 @@ def pack_hash(pack: Path):
 
 
 def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
-    bindings = {"bindings": []}
     bindings_path = pack / "deploy" / "bindings.json"
-    if bindings_path.is_file():
-        try:
-            bindings = json.loads(bindings_path.read_text())
-        except json.JSONDecodeError as exc:
-            print(f"::error::{bindings_path}: malformed JSON: {exc}")
-            return 2
+    if not bindings_path.is_file():
+        # A deployed pack without its bindings manifest is a
+        # misconfiguration, not an empty pack: failing silently here
+        # would let a broken deploy report a clean evaluation
+        # (review finding, PR #16).
+        print(f"::error::{bindings_path}: missing - the pack has no deploy manifest")
+        return 2
+    if not events_path.is_file():
+        print(f"::error::{events_path}: events file not found")
+        return 2
+    try:
+        bindings = json.loads(bindings_path.read_text())
+    except json.JSONDecodeError as exc:
+        print(f"::error::{bindings_path}: malformed JSON: {exc}")
+        return 2
     if not isinstance(bindings, dict):
         print(f"::error::{bindings_path}: top level must be an object")
         return 2
@@ -461,19 +469,20 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             return 2
     bound = {entry["id"]: entry for entry in bindings.get("bindings", [])}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
+    if bound and not rules:
+        print("::warning::bindings name rules the pack does not contain - 0 rules will evaluate")
     events = []
-    if events_path.is_file():
-        for lineno, line in enumerate(events_path.read_text().splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError as exc:
-                # One malformed event line is a data error with the line
-                # named — the evaluator must not die with a traceback
-                # mid-stream (review finding, PR #16).
-                print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
-                return 2
+    for lineno, line in enumerate(events_path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            # One malformed event line is a data error with the line
+            # named — the evaluator must not die with a traceback
+            # mid-stream (review finding, PR #16).
+            print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
+            return 2
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={len(events)}")
     written = 0
     with verdicts_path.open("a") as out:

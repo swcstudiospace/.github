@@ -188,10 +188,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, subprocess
+          import json, os, re, subprocess
           data = json.load(open("pin-audit.json"))
           caller = os.environ["CALLER_REPO"]
-          mine = [v for v in data["violations"] if v["repo"] == caller and v.get("uses")]
+          # Only mutable-ref violations are fixable: a "no ref at all"
+          # entry has no @ to split on (it crashed this step), and an
+          # unreadable file has nothing to rewrite (review finding,
+          # PR #16).
+          mine = [v for v in data["violations"]
+                  if v["repo"] == caller and v.get("uses")
+                  and str(v.get("problem", "")).startswith("mutable ref")]
           changed = []
           for v in mine:
               ref = v["uses"]
@@ -210,10 +216,19 @@ jobs:
                   if peeled.returncode == 0:
                       sha = json.loads(peeled.stdout)["object"]["sha"]
               path = v["file"]
-              text = open(path).read()
               new_ref = target + "@" + sha
-              if ref in text:
-                  open(path, "w").write(text.replace(ref, new_ref))
+              # Rewrite ONLY the uses: line carrying this exact ref: a
+              # bare text.replace would also rewrite the same string in
+              # comments or unrelated values (review finding, PR #16).
+              lines = open(path).read().splitlines(keepends=True)
+              hit = False
+              for i, line in enumerate(lines):
+                  m = re.match(r"^(\s*-?\s*uses:\s*)(\S+)(.*)$", line.rstrip("\n"))
+                  if m and m.group(2) == ref:
+                      lines[i] = f"{m.group(1)}{new_ref}{m.group(3)}\n"
+                      hit = True
+              if hit:
+                  open(path, "w").write("".join(lines))
                   changed.append(f"{path}: {ref} -> {new_ref}")
           json.dump(changed, open("pin-fixes.json", "w"))
           print("\n".join(changed) if changed else "no fixable caller-repo violations")
