@@ -1,0 +1,298 @@
+# sast-finding-triage.yml — Triage SAST findings from CodeQL or Semgrep.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (triage class — SAST finding triage)
+# Claude/Det split:
+#   Det    — checks out the caller repo, parses SARIF into findings.json,
+#            validates Muse's verdict JSON, and performs every GitHub
+#            mutation (branch, PR, suppression file, comment, issue) using
+#            ONLY validated verdict fields.
+#   Claude — assesses reachability / exploitability of each finding against
+#            the checked-out code and proposes a verdict per finding. It
+#            never mutates GitHub and never applies a patch itself.
+# Guardrails:
+#   - Fail closed: malformed verdict JSON aborts before any mutation.
+#   - A `fix` verdict opens a PR only when the verdict carries a non-empty
+#     unified diff in `patch`; otherwise it degrades to an assessment comment.
+#   - CodeQL query suppressions are NOT auto-applied as source comments.
+#     A `suppress` verdict opens a PR adding a dated entry to
+#     .github/muse-suppressions/<scanner>.json instead.
+#   - The Det re-scan verdict belongs to the fix PR's own CI: when the fix
+#     PR runs the scanner again, that run is the confirmation. This workflow
+#     deliberately re-runs nothing.
+#   - Findings are capped per run (max-findings) to bound model cost.
+
+name: SAST Finding Triage (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      sarif-path:
+        description: Path to the SARIF file, relative to the caller checkout.
+        required: true
+        type: string
+      scanner:
+        description: Scanner that produced the SARIF (codeql or semgrep).
+        required: true
+        type: string
+      repo-path:
+        description: Path within the checkout that holds the scanned code.
+        required: false
+        type: string
+        default: "."
+      ref:
+        description: Ref of the caller repo to check out (empty = caller SHA).
+        required: false
+        type: string
+        default: ""
+      max-findings:
+        description: Maximum findings assessed by Muse in one run.
+        required: false
+        type: number
+        default: 20
+      pr-number:
+        description: Optional PR number to receive escalation / assessment comments.
+        required: false
+        type: number
+        default: 0
+      suppression-days:
+        description: Days until a suppression entry expires.
+        required: false
+        type: number
+        default: 90
+      model:
+        description: Muse model for the assessment step.
+        required: false
+        type: string
+        default: muse-spark-1.3-contributor
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    name: Triage SAST findings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      security-events: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: caller
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Parse SARIF into findings
+        env:
+          SARIF_PATH: ${{ inputs.sarif-path }}
+          MAX_FINDINGS: ${{ inputs.max-findings }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, pathlib
+          sarif_path = pathlib.Path("caller") / os.environ["SARIF_PATH"]
+          max_findings = int(os.environ["MAX_FINDINGS"])
+          data = json.loads(sarif_path.read_text(encoding="utf-8"))
+          findings = []
+          for run in data.get("runs", []):
+              rules = {}
+              tool = run.get("tool", {}).get("driver", {})
+              for rule in tool.get("rules", []) or []:
+                  rules[rule.get("id", "")] = rule
+              for result in run.get("results", []) or []:
+                  if len(findings) >= max_findings:
+                      break
+                  locations = result.get("locations", []) or []
+                  phys = {}
+                  if locations:
+                      phys = locations[0].get("physicalLocation", {}) or {}
+                  artifact = phys.get("artifactLocation", {}) or {}
+                  region = phys.get("region", {}) or {}
+                  findings.append({
+                      "finding_index": len(findings),
+                      "rule_id": result.get("ruleId", ""),
+                      "file": artifact.get("uri", ""),
+                      "line": region.get("startLine", 0),
+                      "message": (result.get("message", {}) or {}).get("text", ""),
+                      "level": result.get("level", "warning"),
+                  })
+          pathlib.Path("findings.json").write_text(json.dumps(findings, indent=2), encoding="utf-8")
+          print(f"findings: {len(findings)}")
+          PYEOF
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build assessment prompt
+        env:
+          SCANNER: ${{ inputs.scanner }}
+          REPO_PATH: ${{ inputs.repo-path }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You are triaging ${SCANNER} SAST findings for a repository."
+            echo "The scanned code is under caller/${REPO_PATH} in your working directory; read the cited files and surrounding code before judging reachability."
+            echo "For each finding in findings.json, decide whether the flagged code path is reachable and exploitable in this codebase."
+            echo 'Reply with exactly one JSON object, no prose, of the form:'
+            echo '{"verdicts":[{"finding_index":0,"verdict":"fix|suppress|escalate","rationale":"...","patch":""}]}'
+            echo "patch is an optional unified diff (may be empty) that fixes the finding without suppressing the scanner rule; include it only when you are confident in a minimal correct change."
+            echo "suppress means a true false positive or unreachable path, with the evidence in rationale. escalate means a human must decide."
+            echo ""
+            echo "findings.json:"
+            cat findings.json
+          } > prompt.txt
+
+      - name: Run Muse assessment
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict JSON
+        env:
+          FINDINGS_COUNT: ""
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
+          match = re.search(r"\{.*\}", raw, re.DOTALL)
+          if not match:
+              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
+          try:
+              verdict = json.loads(match.group(0))
+          except json.JSONDecodeError as exc:
+              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
+          findings = json.loads(pathlib.Path("findings.json").read_text(encoding="utf-8"))
+          valid_idx = {f["finding_index"] for f in findings}
+          verdicts = verdict.get("verdicts")
+          if not isinstance(verdicts, list):
+              print("verdicts must be a list", file=sys.stderr); sys.exit(1)
+          for item in verdicts:
+              if not isinstance(item, dict):
+                  print("verdict entry must be an object", file=sys.stderr); sys.exit(1)
+              for key in ("finding_index", "verdict", "rationale"):
+                  if key not in item:
+                      print(f"missing key {key}", file=sys.stderr); sys.exit(1)
+              if item["finding_index"] not in valid_idx:
+                  print("verdict references unknown finding_index", file=sys.stderr); sys.exit(1)
+              if item["verdict"] not in ("fix", "suppress", "escalate"):
+                  print("verdict must be fix|suppress|escalate", file=sys.stderr); sys.exit(1)
+              item.setdefault("patch", "")
+              if not isinstance(item["patch"], str):
+                  print("patch must be a string", file=sys.stderr); sys.exit(1)
+          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+          print(f"validated verdicts: {len(verdicts)}")
+          PYEOF
+
+      - name: Apply deterministic dispositions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCANNER: ${{ inputs.scanner }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          SUPPRESSION_DAYS: ${{ inputs.suppression-days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import datetime, json, os, pathlib, subprocess
+
+          def run(cmd, cwd=None, check=False):
+              return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=check)
+
+          findings = {f["finding_index"]: f for f in json.loads(pathlib.Path("findings.json").read_text(encoding="utf-8"))}
+          verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
+          scanner = os.environ["SCANNER"]
+          pr_number = int(os.environ["PR_NUMBER"] or 0)
+          expiry = (datetime.date.today() + datetime.timedelta(days=int(os.environ["SUPPRESSION_DAYS"]))).isoformat()
+          repo_dir = pathlib.Path("caller")
+          outcomes = []
+
+          def comment_or_issue(title, body):
+              if pr_number:
+                  run(["gh", "pr", "comment", str(pr_number), "--body", body], cwd=repo_dir)
+                  return "pr-comment"
+              run(["gh", "issue", "create", "--title", title, "--body", body], cwd=repo_dir)
+              return "issue"
+
+          for item in verdict["verdicts"]:
+              f = findings[item["finding_index"]]
+              label = f"{f['rule_id']} {f['file']}:{f['line']}"
+              if item["verdict"] == "fix" and item.get("patch", "").strip():
+                  branch = f"muse/sast-fix-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
+                  run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
+                  patch_file = pathlib.Path("fix.patch"); patch_file.write_text(item["patch"], encoding="utf-8")
+                  applied = run(["git", "apply", "--whitespace=fix", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir)
+                  if applied.returncode != 0:
+                      run(["git", "checkout", "--", "."], cwd=repo_dir)
+                      run(["git", "checkout", "-"], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "patch-failed-degraded-to-comment"})
+                      comment_or_issue(f"SAST assessment: {label}", f"Fix patch failed to apply.\n\n{item['rationale']}")
+                      continue
+                  run(["git", "add", "-A"], cwd=repo_dir, check=True)
+                  run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['rule_id']} ({scanner})"], cwd=repo_dir, check=True)
+                  run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
+                  run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+              elif item["verdict"] == "fix":
+                  outcomes.append({"finding": label, "outcome": "fix-no-patch-comment"})
+                  comment_or_issue(f"SAST fix assessment: {label}", f"{item['rationale']}\n\nNo patch was supplied, so no PR was opened.")
+              elif item["verdict"] == "suppress":
+                  supp_path = repo_dir / ".github" / "muse-suppressions" / f"{scanner}.json"
+                  supp_path.parent.mkdir(parents=True, exist_ok=True)
+                  entries = []
+                  if supp_path.exists():
+                      try: entries = json.loads(supp_path.read_text(encoding="utf-8"))
+                      except json.JSONDecodeError: entries = []
+                  entries.append({"rule_id": f["rule_id"], "file": f["file"], "line": f["line"], "reason": item["rationale"], "expires": expiry, "scanner": scanner})
+                  branch = f"muse/sast-suppress-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
+                  run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
+                  supp_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+                  run(["git", "add", str(supp_path.relative_to(repo_dir))], cwd=repo_dir, check=True)
+                  run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: suppress {f['rule_id']} until {expiry}"], cwd=repo_dir, check=True)
+                  run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
+                  run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "suppression-pr", "expires": expiry})
+              else:
+                  outcomes.append({"finding": label, "outcome": "escalated"})
+                  comment_or_issue(f"SAST escalation: {label}", item["rationale"])
+          pathlib.Path("result.json").write_text(json.dumps({"scanner": scanner, "outcomes": outcomes}, indent=2), encoding="utf-8")
+          PYEOF
+          {
+            echo "## SAST finding triage"
+            echo ""
+            echo "Scanner: ${SCANNER}"
+            echo ""
+            echo "Dispositions are in the uploaded result.json artifact. Fix PRs are confirmed by their own scanner CI (re-scan); this workflow re-runs nothing."
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sast-finding-triage-result
+          path: |
+            findings.json
+            verdict.json
+            result.json
+          retention-days: 30

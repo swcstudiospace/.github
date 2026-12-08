@@ -1,0 +1,272 @@
+# container-iac-scan-triage.yml — Triage container / IaC scan findings.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (triage class — container & IaC scan triage)
+# Claude/Det split:
+#   Det    — parses Trivy or Checkov JSON into findings.json, validates
+#            Muse's verdict JSON, and performs every GitHub mutation
+#            (fix PR, ignore-file PR, escalation issue) from validated fields.
+#   Claude — assesses whether a finding is reachable in how the artefact
+#            actually runs, using the caller-supplied runtime-context.
+# Guardrails:
+#   - Fail closed: malformed verdict JSON aborts before any mutation.
+#   - A `fix` verdict opens a PR only when the verdict carries a non-empty
+#     unified diff in `patch` (e.g. a base-image pin bump or config fix);
+#     otherwise it degrades to an escalation issue.
+#   - A `suppress` verdict never edits scanner config inline: it opens a PR
+#     adding an expiry-dated entry — .trivyignore for Trivy, or
+#     .github/muse-suppressions/iac.json for Checkov.
+#   - The scanner itself is not run here; the caller supplies its JSON
+#     results, and the fix PR's own CI re-scan is the confirmation.
+
+name: Container and IaC Scan Triage (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      results-path:
+        description: Path to Trivy JSON or Checkov JSON in the caller checkout.
+        required: true
+        type: string
+      scanner:
+        description: Scanner that produced the results (trivy or checkov).
+        required: true
+        type: string
+      runtime-context:
+        description: Free text describing how the artefact actually runs (e.g. "image runs as non-root, no network").
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: Ref of the caller repo to check out (empty = caller SHA).
+        required: false
+        type: string
+        default: ""
+      max-findings:
+        description: Maximum findings assessed by Muse in one run.
+        required: false
+        type: number
+        default: 20
+      suppression-days:
+        description: Days until a suppression / ignore entry expires.
+        required: false
+        type: number
+        default: 90
+      model:
+        description: Muse model for the assessment step.
+        required: false
+        type: string
+        default: muse-spark-1.3-contributor
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    name: Triage container / IaC findings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      security-events: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: caller
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Parse scanner JSON into findings
+        env:
+          RESULTS_PATH: ${{ inputs.results-path }}
+          SCANNER: ${{ inputs.scanner }}
+          MAX_FINDINGS: ${{ inputs.max-findings }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, pathlib
+          path = pathlib.Path("caller") / os.environ["RESULTS_PATH"]
+          scanner = os.environ["SCANNER"]
+          max_findings = int(os.environ["MAX_FINDINGS"])
+          data = json.loads(path.read_text(encoding="utf-8"))
+          findings = []
+          def add(fid, resource, severity, description):
+              if len(findings) < max_findings:
+                  findings.append({"finding_index": len(findings), "id": str(fid or ""), "resource": str(resource or ""), "severity": str(severity or ""), "description": str(description or "")})
+          if scanner == "trivy":
+              for result in data.get("Results", []) or []:
+                  target = result.get("Target", "")
+                  for vuln in result.get("Vulnerabilities", []) or []:
+                      add(vuln.get("VulnerabilityID"), target, vuln.get("Severity"), vuln.get("Title") or vuln.get("Description"))
+                  for mis in result.get("Misconfigurations", []) or []:
+                      add(mis.get("ID"), target, mis.get("Severity"), mis.get("Title") or mis.get("Description"))
+          elif scanner == "checkov":
+              results = data.get("results", {}) if isinstance(data, dict) else {}
+              for check in results.get("failed_checks", []) or []:
+                  add(check.get("check_id"), check.get("file_path") or check.get("resource"), check.get("severity") or "HIGH", check.get("check_name"))
+          else:
+              raise SystemExit(f"unsupported scanner: {scanner}")
+          pathlib.Path("findings.json").write_text(json.dumps(findings, indent=2), encoding="utf-8")
+          print(f"findings: {len(findings)}")
+          PYEOF
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build assessment prompt
+        env:
+          SCANNER: ${{ inputs.scanner }}
+          RUNTIME_CONTEXT: ${{ inputs.runtime-context }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You are triaging ${SCANNER} container / IaC findings. Code and config are under caller/."
+            echo "Runtime context supplied by the caller: ${RUNTIME_CONTEXT}"
+            echo "Judge each finding by whether it is reachable / exploitable given that runtime context and the actual files."
+            echo 'Reply with exactly one JSON object, no prose: {"verdicts":[{"finding_index":0,"verdict":"fix|suppress|escalate","rationale":"...","patch":""}]}'
+            echo "patch is an optional unified diff (may be empty), e.g. a base-image pin bump or config fix, only when minimal and confident."
+            echo ""
+            echo "findings.json:"
+            cat findings.json
+          } > prompt.txt
+
+      - name: Run Muse assessment
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict JSON
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
+          match = re.search(r"\{.*\}", raw, re.DOTALL)
+          if not match:
+              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
+          try:
+              verdict = json.loads(match.group(0))
+          except json.JSONDecodeError as exc:
+              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
+          findings = json.loads(pathlib.Path("findings.json").read_text(encoding="utf-8"))
+          valid_idx = {f["finding_index"] for f in findings}
+          verdicts = verdict.get("verdicts")
+          if not isinstance(verdicts, list):
+              print("verdicts must be a list", file=sys.stderr); sys.exit(1)
+          for item in verdicts:
+              if not isinstance(item, dict) or any(k not in item for k in ("finding_index", "verdict", "rationale")):
+                  print("verdict entry missing required keys", file=sys.stderr); sys.exit(1)
+              if item["finding_index"] not in valid_idx:
+                  print("unknown finding_index", file=sys.stderr); sys.exit(1)
+              if item["verdict"] not in ("fix", "suppress", "escalate"):
+                  print("verdict must be fix|suppress|escalate", file=sys.stderr); sys.exit(1)
+              item.setdefault("patch", "")
+              if not isinstance(item["patch"], str):
+                  print("patch must be a string", file=sys.stderr); sys.exit(1)
+          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+          PYEOF
+
+      - name: Apply deterministic dispositions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCANNER: ${{ inputs.scanner }}
+          SUPPRESSION_DAYS: ${{ inputs.suppression-days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import datetime, json, os, pathlib, subprocess
+          def run(cmd, cwd=None):
+              return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+          findings = {f["finding_index"]: f for f in json.loads(pathlib.Path("findings.json").read_text(encoding="utf-8"))}
+          verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
+          scanner = os.environ["SCANNER"]
+          expiry = (datetime.date.today() + datetime.timedelta(days=int(os.environ["SUPPRESSION_DAYS"]))).isoformat()
+          repo_dir = pathlib.Path("caller")
+          run_id = os.environ.get("GITHUB_RUN_ID", "run")
+          outcomes = []
+          def branch_commit_pr(branch, files, message, title, body):
+              run(["git", "checkout", "-b", branch], cwd=repo_dir)
+              for rel in files:
+                  run(["git", "add", rel], cwd=repo_dir)
+              run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", message], cwd=repo_dir)
+              run(["git", "push", "origin", branch], cwd=repo_dir)
+              run(["gh", "pr", "create", "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
+              run(["git", "checkout", "-"], cwd=repo_dir)
+          for item in verdict["verdicts"]:
+              f = findings[item["finding_index"]]
+              label = f"{f['id']} {f['resource']}"
+              if item["verdict"] == "fix" and item.get("patch", "").strip():
+                  branch = f"muse/iac-fix-{item['finding_index']}-{run_id}"
+                  run(["git", "checkout", "-b", branch], cwd=repo_dir)
+                  pathlib.Path("fix.patch").write_text(item["patch"], encoding="utf-8")
+                  applied = run(["git", "apply", "--whitespace=fix", "../fix.patch"], cwd=repo_dir)
+                  if applied.returncode != 0:
+                      run(["git", "checkout", "--", "."], cwd=repo_dir); run(["git", "checkout", "-"], cwd=repo_dir)
+                      run(["gh", "issue", "create", "--title", f"IaC fix patch failed: {label}", "--body", item["rationale"]], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "patch-failed-issue"}); continue
+                  run(["git", "add", "-A"], cwd=repo_dir)
+                  run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['id']} ({scanner})"], cwd=repo_dir)
+                  run(["git", "push", "origin", branch], cwd=repo_dir)
+                  run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['id']} in {f['resource']}", "--body", item["rationale"]], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+              elif item["verdict"] == "suppress":
+                  branch = f"muse/iac-suppress-{item['finding_index']}-{run_id}"
+                  if scanner == "trivy":
+                      target = repo_dir / ".trivyignore"
+                      existing = target.read_text(encoding="utf-8") if target.exists() else ""
+                      target.write_text(existing + f"# muse: {item['rationale']} (expires {expiry})\n{f['id']}\n", encoding="utf-8")
+                      rel = ".trivyignore"
+                  else:
+                      target = repo_dir / ".github" / "muse-suppressions" / "iac.json"
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      entries = []
+                      if target.exists():
+                          try: entries = json.loads(target.read_text(encoding="utf-8"))
+                          except json.JSONDecodeError: entries = []
+                      entries.append({"id": f["id"], "resource": f["resource"], "reason": item["rationale"], "expires": expiry, "scanner": scanner})
+                      target.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+                      rel = ".github/muse-suppressions/iac.json"
+                  branch_commit_pr(branch, [rel], f"chore: ignore {f['id']} until {expiry}", f"chore: ignore {f['id']} (expires {expiry})", item["rationale"])
+                  outcomes.append({"finding": label, "outcome": "ignore-pr", "expires": expiry})
+              else:
+                  run(["gh", "issue", "create", "--title", f"Container/IaC escalation: {label}", "--body", item["rationale"]], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "escalated-issue"})
+          pathlib.Path("result.json").write_text(json.dumps({"scanner": scanner, "outcomes": outcomes}, indent=2), encoding="utf-8")
+          PYEOF
+          {
+            echo "## Container / IaC scan triage"
+            echo ""
+            echo "Scanner: ${SCANNER}"
+            echo ""
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: container-iac-scan-triage-result
+          path: |
+            findings.json
+            verdict.json
+            result.json
+          retention-days: 30

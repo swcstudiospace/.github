@@ -1,0 +1,194 @@
+# ci-first-responder.yml — First response to a failed CI run.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (triage class — CI first responder)
+# Claude/Det split:
+#   Det    — fetches the failed run's logs and metadata with gh, validates
+#            Muse's classification JSON, and performs the single allowed
+#            disposition (one rerun, a session-lane issue, or a report).
+#   Claude — classifies the failure (flake | infra | real | external) and
+#            proposes a diagnosis with evidence lines from the log.
+# Guardrails:
+#   - Exactly ONE re-run, only when class=flake: `gh run rerun --failed`.
+#     Never a loop, never a rerun of any other class.
+#   - Unclassifiable = report only. No rerun, no session lane.
+#   - The diagnosis comment on a PR carries the marker
+#     <!-- muse-ci-first-responder --> and is updated in place, not spammed.
+#   - Logs are tailed to max-log-lines before reaching the model.
+
+name: CI First Responder (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        description: ID of the failed workflow run in the caller repo.
+        required: true
+        type: number
+      pr-number:
+        description: Optional PR number to receive the diagnosis comment.
+        required: false
+        type: number
+        default: 0
+      max-log-lines:
+        description: Maximum failed-log lines passed to the model.
+        required: false
+        type: number
+        default: 400
+      model:
+        description: Muse model for the classification step.
+        required: false
+        type: string
+        default: muse-spark-1.3-contributor
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  respond:
+    name: Respond to failed CI run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      issues: write
+      pull-requests: write
+      contents: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Fetch failed run logs and metadata (deterministic)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          MAX_LOG_LINES: ${{ inputs.max-log-lines }}
+        run: |
+          set -euo pipefail
+          gh run view "$RUN_ID" --json databaseId,name,workflowName,conclusion,status,headBranch,headSha,event,url,createdAt > run-meta.json
+          gh run view "$RUN_ID" --log-failed > run-log-full.txt || true
+          tail -n "$MAX_LOG_LINES" run-log-full.txt > run-log.txt
+          wc -l run-log.txt
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build classification prompt
+        run: |
+          set -euo pipefail
+          {
+            echo "You are the CI first responder. Classify this failed workflow run."
+            echo "flake = transient / non-deterministic failure with no code cause; infra = runner, network or platform failure; real = a genuine code/test failure; external = a third-party dependency or service failure."
+            echo 'Reply with exactly one JSON object, no prose: {"class":"flake|infra|real|external","diagnosis":"...","evidence_lines":["..."],"action":"rerun|session-lane|report"}'
+            echo "action=rerun is allowed ONLY for class=flake. Real failures that need code work use session-lane. Everything else is report."
+            echo ""
+            echo "run-meta.json:"
+            cat run-meta.json
+            echo ""
+            echo "failed log (tail):"
+            cat run-log.txt
+          } > prompt.txt
+
+      - name: Run Muse classification
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict JSON
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
+          match = re.search(r"\{.*\}", raw, re.DOTALL)
+          if not match:
+              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
+          try:
+              verdict = json.loads(match.group(0))
+          except json.JSONDecodeError as exc:
+              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
+          for key in ("class", "diagnosis", "evidence_lines", "action"):
+              if key not in verdict:
+                  print(f"missing key {key}", file=sys.stderr); sys.exit(1)
+          if verdict["class"] not in ("flake", "infra", "real", "external"):
+              print("invalid class", file=sys.stderr); sys.exit(1)
+          if verdict["action"] not in ("rerun", "session-lane", "report"):
+              print("invalid action", file=sys.stderr); sys.exit(1)
+          if not isinstance(verdict["evidence_lines"], list):
+              print("evidence_lines must be a list", file=sys.stderr); sys.exit(1)
+          # Deterministic guardrail: rerun is legal only for flake.
+          if verdict["action"] == "rerun" and verdict["class"] != "flake":
+              verdict["action"] = "report"
+              verdict["diagnosis"] += " [det: rerun downgraded to report — rerun is flake-only]"
+          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+          PYEOF
+
+      - name: Apply deterministic disposition
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, pathlib, subprocess
+          def run(cmd):
+              return subprocess.run(cmd, text=True, capture_output=True)
+          verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
+          run_id = os.environ["RUN_ID"]; pr_number = int(os.environ["PR_NUMBER"] or 0)
+          marker = "<!-- muse-ci-first-responder -->"
+          evidence = "\n".join(f"- `{line}`" for line in verdict["evidence_lines"])
+          body = f"{marker}\n## CI first responder\n\nClass: **{verdict['class']}** — action: **{verdict['action']}**\n\n{verdict['diagnosis']}\n\nEvidence:\n{evidence}\n"
+          outcome = {"class": verdict["class"], "action": verdict["action"], "rerun_run_id": None}
+          # Post / update the diagnosis comment on the PR when one is known.
+          if pr_number:
+              existing = run(["gh", "pr", "view", str(pr_number), "--json", "comments", "--jq", "[.comments[] | select(.body | contains(\"muse-ci-first-responder\")) | .id] | first // empty"])
+              comment_id = existing.stdout.strip()
+              if comment_id:
+                  run(["gh", "api", "--method", "PATCH", f"repos/{{owner}}/{{repo}}/issues/comments/{comment_id}", "-f", f"body={body}"])
+              else:
+                  run(["gh", "pr", "comment", str(pr_number), "--body", body])
+              outcome["diagnosis_comment"] = "pr"
+          if verdict["action"] == "rerun":
+              result = run(["gh", "run", "rerun", run_id, "--failed"])
+              outcome["rerun_run_id"] = run_id if result.returncode == 0 else None
+              outcome["rerun_returncode"] = result.returncode
+          elif verdict["action"] == "session-lane":
+              run(["gh", "issue", "create", "--label", "muse:session-lane", "--title", f"CI failure (run {run_id}): {verdict['class']}", "--body", body])
+              outcome["diagnosis_comment"] = outcome.get("diagnosis_comment", "session-lane-issue")
+          elif not pr_number:
+              run(["gh", "issue", "create", "--title", f"CI failure report (run {run_id}): {verdict['class']}", "--body", body])
+              outcome["diagnosis_comment"] = "issue"
+          pathlib.Path("result.json").write_text(json.dumps(outcome, indent=2), encoding="utf-8")
+          PYEOF
+          {
+            echo "## CI first responder"
+            echo ""
+            cat verdict.json
+            echo ""
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ci-first-responder-result
+          path: |
+            run-meta.json
+            verdict.json
+            result.json
+          retention-days: 30

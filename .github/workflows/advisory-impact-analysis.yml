@@ -1,0 +1,314 @@
+# advisory-impact-analysis.yml — Assess one advisory across many repos.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (triage class — advisory impact analysis)
+# Claude/Det split:
+#   Det    — resolves the advisory (caller JSON or the OSV API), fetches
+#            lockfiles/manifests from each target repo via the GitHub API,
+#            validates Muse's per-repo verdict JSON, and performs every
+#            mutation (bump PR, audit-ignore PR, session-lane issue).
+#   Claude — reachability analysis: does any code path in the target repo
+#            actually call the vulnerable function / symbol?
+# Guardrails:
+#   - Fail closed: malformed verdict JSON aborts before any mutation.
+#   - An `ignore` verdict WITHOUT reachability evidence in the verdict JSON
+#     is REFUSED by the deterministic validator for that repo (recorded as
+#     an error outcome, never applied).
+#   - A `bump` PR is opened only for a clean version-string edit in a
+#     manifest (package.json / Cargo.toml); anything else degrades to an issue.
+#   - Cross-repo reach needs the `token` secret: a fine-grained PAT or GitHub
+#     App token scoped to the target repos. Without it, github.token is used
+#     and only the caller repo is realistically reachable. Permissions listed
+#     on the job are the token's required scope on target repos, not a grant
+#     this workflow can make by itself.
+
+name: Advisory Impact Analysis (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      advisory-id:
+        description: Advisory id, e.g. RUSTSEC-2026-0649 or GHSA-xxxx-xxxx-xxxx.
+        required: true
+        type: string
+      advisory-json:
+        description: Optional path (in caller checkout) to JSON with package, vulnerable versions and fixed version.
+        required: false
+        type: string
+        default: ""
+      repos:
+        description: JSON array of "owner/repo" strings to scan.
+        required: true
+        type: string
+      vulnerable-symbol:
+        description: Optional vulnerable function / symbol name for reachability analysis.
+        required: false
+        type: string
+        default: ""
+      fixed-version:
+        description: Optional fixed version override (else taken from the advisory).
+        required: false
+        type: string
+        default: ""
+      suppression-days:
+        description: Days until an audit-ignore entry expires.
+        required: false
+        type: number
+        default: 90
+      model:
+        description: Muse model for the reachability step.
+        required: false
+        type: string
+        default: muse-spark-1.3-contributor
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+      token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  analyse:
+    name: Analyse advisory impact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repository (for advisory-json, if any)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: caller
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Resolve advisory and scan target repos for the package
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          ADVISORY_ID: ${{ inputs.advisory-id }}
+          ADVISORY_JSON: ${{ inputs.advisory-json }}
+          REPOS_JSON: ${{ inputs.repos }}
+          FIXED_VERSION: ${{ inputs.fixed-version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import base64, json, os, pathlib, subprocess, urllib.request
+
+          def gh_api(path):
+              out = subprocess.run(["gh", "api", path], text=True, capture_output=True)
+              if out.returncode != 0:
+                  return None
+              try: return json.loads(out.stdout)
+              except json.JSONDecodeError: return None
+
+          advisory_id = os.environ["ADVISORY_ID"]
+          advisory = {}
+          if os.environ.get("ADVISORY_JSON"):
+              advisory = json.loads((pathlib.Path("caller") / os.environ["ADVISORY_JSON"]).read_text(encoding="utf-8"))
+          else:
+              url = f"https://api.osv.dev/v1/vulns/{advisory_id}"
+              with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310 - fixed OSV host, id from caller
+                  advisory = json.loads(resp.read().decode("utf-8"))
+          package = advisory.get("package", "")
+          fixed = os.environ.get("FIXED_VERSION", "") or advisory.get("fixed_version", "") or advisory.get("fixedVersion", "")
+          if not package:
+              for affected in advisory.get("affected", []) or []:
+                  pkg = affected.get("package", {}) or {}
+                  if pkg.get("name"):
+                      package = pkg["name"]
+                  for rng in affected.get("ranges", []) or []:
+                      for event in rng.get("events", []) or []:
+                          if event.get("fixed"):
+                              fixed = fixed or event["fixed"]
+                  if package:
+                      break
+          pathlib.Path("advisory-resolved.json").write_text(json.dumps({"id": advisory_id, "package": package, "fixed_version": fixed, "summary": advisory.get("summary", "")}, indent=2), encoding="utf-8")
+
+          lockfiles = ["Cargo.lock", "bun.lock", "package-lock.json", "pnpm-lock.yaml", "requirements.txt", "poetry.lock", "package.json", "Cargo.toml"]
+          repos = json.loads(os.environ["REPOS_JSON"])
+          exposure = []
+          for repo in repos:
+              hits = []
+              for name in lockfiles:
+                  data = gh_api(f"repos/{repo}/contents/{name}")
+                  if not data or data.get("encoding") != "base64":
+                      continue
+                  try:
+                      text = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+                  except Exception:
+                      continue
+                  if package and package in text:
+                      versions = [line.strip() for line in text.splitlines() if package in line][:5]
+                      hits.append({"file": name, "evidence_lines": versions})
+              # *.csproj is glob-shaped and cannot be fetched by fixed name via
+              # the contents API; note that honestly in the exposure record.
+              exposure.append({"repo": repo, "package_present": bool(hits), "hits": hits, "note": "csproj files are not enumerated by this fixed-name scan"})
+          pathlib.Path("exposure.json").write_text(json.dumps(exposure, indent=2), encoding="utf-8")
+          print(f"package={package} fixed={fixed} repos={len(repos)}")
+          PYEOF
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build reachability prompt
+        env:
+          VULNERABLE_SYMBOL: ${{ inputs.vulnerable-symbol }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You are assessing the reachability of a security advisory in each listed repository."
+            echo "Vulnerable symbol (may be empty): ${VULNERABLE_SYMBOL}"
+            echo "Use the exposure evidence below. Reachability means a real code path in that repo calls the vulnerable function or exercises the vulnerable behaviour; mere presence in a lockfile is exposure, not reachability."
+            echo 'Reply with exactly one JSON object, no prose: {"verdicts":[{"repo":"owner/repo","verdict":"bump|ignore|session-lane","evidence":"concrete reachability evidence, required for ignore","rationale":"..."}]}'
+            echo ""
+            echo "advisory-resolved.json:"
+            cat advisory-resolved.json
+            echo ""
+            echo "exposure.json:"
+            cat exposure.json
+          } > prompt.txt
+
+      - name: Run Muse reachability analysis
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict JSON (ignore requires evidence)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
+          match = re.search(r"\{.*\}", raw, re.DOTALL)
+          if not match:
+              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
+          try:
+              verdict = json.loads(match.group(0))
+          except json.JSONDecodeError as exc:
+              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
+          verdicts = verdict.get("verdicts")
+          if not isinstance(verdicts, list):
+              print("verdicts must be a list", file=sys.stderr); sys.exit(1)
+          for item in verdicts:
+              if not isinstance(item, dict) or any(k not in item for k in ("repo", "verdict", "rationale")):
+                  print("verdict entry missing required keys", file=sys.stderr); sys.exit(1)
+              if item["verdict"] not in ("bump", "ignore", "session-lane"):
+                  print("verdict must be bump|ignore|session-lane", file=sys.stderr); sys.exit(1)
+              item.setdefault("evidence", "")
+          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+          PYEOF
+
+      - name: Apply deterministic dispositions per repo
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          SUPPRESSION_DAYS: ${{ inputs.suppression-days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import datetime, json, os, pathlib, re, subprocess, tempfile
+          def run(cmd, cwd=None):
+              return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+          advisory = json.loads(pathlib.Path("advisory-resolved.json").read_text(encoding="utf-8"))
+          verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
+          package, fixed = advisory["package"], advisory["fixed_version"]
+          expiry = (datetime.date.today() + datetime.timedelta(days=int(os.environ["SUPPRESSION_DAYS"]))).isoformat()
+          outcomes = []
+          for item in verdict["verdicts"]:
+              repo = item["repo"]
+              if item["verdict"] == "ignore" and not str(item.get("evidence", "")).strip():
+                  outcomes.append({"repo": repo, "outcome": "ignore-refused-no-evidence"})
+                  continue
+              with tempfile.TemporaryDirectory() as tmp:
+                  clone = run(["gh", "repo", "clone", repo, tmp, "--", "--depth", "1"])
+                  if clone.returncode != 0:
+                      outcomes.append({"repo": repo, "outcome": "clone-failed"}); continue
+                  work = pathlib.Path(tmp)
+                  branch = f"muse/advisory-{advisory['id'].lower()}"
+                  if item["verdict"] == "bump":
+                      edited = []
+                      if fixed and package:
+                          for manifest, pattern in (("package.json", None), ("Cargo.toml", None)):
+                              target = work / manifest
+                              if not target.exists():
+                                  continue
+                              text = target.read_text(encoding="utf-8")
+                              if manifest == "package.json":
+                                  new = re.sub(r'("' + re.escape(package) + r'"\s*:\s*")[^"]+(")', rf"\g<1>^{fixed}\g<2>", text)
+                              else:
+                                  new = re.sub(r'(' + re.escape(package) + r'\s*=\s*\{[^}]*version\s*=\s*")[^"]+(")', rf"\g<1>{fixed}\g<2>", text)
+                                  new = re.sub(r'(' + re.escape(package) + r'\s*=\s*")[^"]+(")', rf"\g<1>{fixed}\g<2>", new)
+                              if new != text:
+                                  target.write_text(new, encoding="utf-8"); edited.append(manifest)
+                      if not edited:
+                          run(["gh", "issue", "create", "--repo", repo, "--title", f"Advisory {advisory['id']}: manual bump needed for {package}", "--body", item["rationale"]])
+                          outcomes.append({"repo": repo, "outcome": "bump-degraded-to-issue"}); continue
+                      run(["git", "checkout", "-b", branch], cwd=tmp)
+                      for rel in edited: run(["git", "add", rel], cwd=tmp)
+                      run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix(deps): bump {package} to {fixed} ({advisory['id']})"], cwd=tmp)
+                      run(["git", "push", "origin", branch], cwd=tmp)
+                      run(["gh", "pr", "create", "--repo", repo, "--head", branch, "--title", f"fix(deps): bump {package} to {fixed}", "--body", f"Advisory {advisory['id']}.\n\n{item['rationale']}"])
+                      outcomes.append({"repo": repo, "outcome": "bump-pr", "branch": branch})
+                  elif item["verdict"] == "ignore":
+                      is_cargo = (work / "Cargo.toml").exists()
+                      if is_cargo:
+                          target = work / ".cargo" / "audit.toml"; target.parent.mkdir(parents=True, exist_ok=True)
+                          existing = target.read_text(encoding="utf-8") if target.exists() else '[advisories]\nignore = []\n'
+                          if advisory["id"] not in existing:
+                              if re.search(r"ignore\s*=\s*\[", existing):
+                                  existing = re.sub(r"(ignore\s*=\s*\[)", rf'\1"{advisory["id"]}", ', existing, count=1)
+                              else:
+                                  existing = existing.rstrip() + f'\n[advisories]\nignore = ["{advisory["id"]}"]\n'
+                          existing = existing.rstrip() + f'\n# muse: {item["evidence"]} (expires {expiry})\n'
+                          target.write_text(existing, encoding="utf-8"); rel = ".cargo/audit.toml"
+                      else:
+                          target = work / ".github" / "muse-suppressions" / "advisories.json"; target.parent.mkdir(parents=True, exist_ok=True)
+                          entries = []
+                          if target.exists():
+                              try: entries = json.loads(target.read_text(encoding="utf-8"))
+                              except json.JSONDecodeError: entries = []
+                          entries.append({"advisory": advisory["id"], "package": package, "evidence": item["evidence"], "reason": item["rationale"], "expires": expiry})
+                          target.write_text(json.dumps(entries, indent=2), encoding="utf-8"); rel = ".github/muse-suppressions/advisories.json"
+                      run(["git", "checkout", "-b", branch + "-ignore"], cwd=tmp)
+                      run(["git", "add", rel], cwd=tmp)
+                      run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: ignore {advisory['id']} until {expiry}"], cwd=tmp)
+                      run(["git", "push", "origin", branch + "-ignore"], cwd=tmp)
+                      run(["gh", "pr", "create", "--repo", repo, "--head", branch + "-ignore", "--title", f"chore: ignore {advisory['id']} (expires {expiry})", "--body", f"Reachability evidence: {item['evidence']}\n\n{item['rationale']}"])
+                      outcomes.append({"repo": repo, "outcome": "ignore-pr", "expires": expiry})
+                  else:
+                      run(["gh", "issue", "create", "--repo", repo, "--label", "muse:session-lane", "--title", f"Advisory {advisory['id']}: session-lane analysis for {package}", "--body", f"Evidence: {item.get('evidence','')}\n\n{item['rationale']}"])
+                      outcomes.append({"repo": repo, "outcome": "session-lane-issue"})
+          pathlib.Path("result.json").write_text(json.dumps({"advisory": advisory, "outcomes": outcomes}, indent=2), encoding="utf-8")
+          PYEOF
+          {
+            echo "## Advisory impact analysis"
+            echo ""
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: advisory-impact-analysis-result
+          path: |
+            advisory-resolved.json
+            exposure.json
+            verdict.json
+            result.json
+          retention-days: 30

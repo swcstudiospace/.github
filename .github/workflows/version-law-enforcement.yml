@@ -1,0 +1,160 @@
+# version-law-enforcement.yml — Enforce the org version law on a PR.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (security/compliance — version law)
+# Claude/Det split:
+#   Det ONLY — there is no Muse step and no Muse auth secret in this
+#   workflow. Version law is mechanical and must not be a judgement call.
+# The law:
+#   1. The version extracted from version-file at head must STRICTLY
+#      INCREASE over the version at base (semver-ish tuple compare).
+#   2. The changelog must have changed between base..head.
+#   3. The changelog must contain the new version string.
+# Guardrails:
+#   - This is a GATE reusable: failing the job when the law is broken is
+#     its job. The verdict table is posted as a PR comment either way.
+#   - Extraction is by the caller's version-pattern (one capture group);
+#     a file or pattern that yields no version at either ref fails closed.
+#   - Comparison is numeric-tuple based with pre-release suffixes compared
+#     lexically after the numeric core — documented, deterministic, and the
+#     same for every caller.
+
+name: Version Law Enforcement (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      version-file:
+        description: Path to the version file, e.g. Directory.Build.props, package.json, Cargo.toml or pyproject.toml.
+        required: true
+        type: string
+      version-pattern:
+        description: Regex with exactly one capture group extracting the version from version-file.
+        required: true
+        type: string
+      changelog-path:
+        description: Path to the changelog file.
+        required: false
+        type: string
+        default: CHANGELOG.md
+      base-sha:
+        description: Base SHA to compare against (typically the PR base sha).
+        required: true
+        type: string
+      head-sha:
+        description: Head SHA to check (empty = github.sha).
+        required: false
+        type: string
+        default: ""
+      pr-number:
+        description: PR number to receive the verdict-table comment.
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  version-law:
+    name: Enforce version law
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version law (deterministic)
+        id: law
+        env:
+          VERSION_FILE: ${{ inputs.version-file }}
+          VERSION_PATTERN: ${{ inputs.version-pattern }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, pathlib, re, subprocess, sys
+
+          def git_show(sha, path):
+              out = subprocess.run(["git", "show", f"{sha}:{path}"], text=True, capture_output=True)
+              return out.stdout if out.returncode == 0 else None
+
+          def extract(text, pattern):
+              if text is None:
+                  return None
+              match = re.search(pattern, text, re.MULTILINE)
+              return match.group(1).strip() if match else None
+
+          def parse(version):
+              core, _, suffix = version.partition("-")
+              parts = []
+              for piece in core.split("."):
+                  parts.append(int(piece) if piece.isdigit() else 0)
+              while len(parts) < 3:
+                  parts.append(0)
+              # A release (no suffix) outranks any pre-release of the same core.
+              return (tuple(parts), 1 if not suffix else 0, suffix)
+
+          version_file = os.environ["VERSION_FILE"]
+          pattern = os.environ["VERSION_PATTERN"]
+          changelog = os.environ["CHANGELOG_PATH"]
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"] or os.environ.get("GITHUB_SHA", "")
+          base_version = extract(git_show(base_sha, version_file), pattern)
+          head_version = extract(git_show(head_sha, version_file), pattern)
+          checks = []
+          if base_version is None or head_version is None:
+              checks.append({"check": "version extraction", "pass": False, "detail": f"base={base_version} head={head_version}"})
+              increased = False
+          else:
+              increased = parse(head_version) > parse(base_version)
+              checks.append({"check": "version strictly increases", "pass": increased, "detail": f"{base_version} -> {head_version}"})
+          diff = subprocess.run(["git", "diff", "--name-only", f"{base_sha}..{head_sha}", "--", changelog], text=True, capture_output=True)
+          changelog_changed = bool(diff.stdout.strip())
+          checks.append({"check": "changelog changed", "pass": changelog_changed, "detail": changelog})
+          changelog_text = git_show(head_sha, changelog) or ""
+          contains = bool(head_version) and head_version in changelog_text
+          checks.append({"check": "changelog contains new version", "pass": bool(contains), "detail": head_version or ""})
+          passed = all(c["pass"] for c in checks)
+          result = {"base_version": base_version, "head_version": head_version, "checks": checks, "pass": passed}
+          pathlib.Path("result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+          rows = "\n".join(f"| {c['check']} | {'PASS' if c['pass'] else 'FAIL'} | {c['detail']} |" for c in checks)
+          body = "\n".join(["<!-- muse-version-law -->", "## Version law", "", "| Check | Result | Detail |", "| --- | --- | --- |", rows, "", f"**Verdict: {'PASS' if passed else 'FAIL'}**", ""])
+          pathlib.Path("comment.md").write_text(body, encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"passed={'true' if passed else 'false'}\n")
+          print(json.dumps(result, indent=2))
+          PYEOF
+
+      - name: Post verdict comment on the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --body-file comment.md
+          {
+            echo "## Version law enforcement"
+            echo ""
+            cat comment.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: version-law-enforcement-result
+          path: result.json
+          retention-days: 30
+
+      - name: Fail the gate when the law is broken
+        if: steps.law.outputs.passed != 'true'
+        run: |
+          set -euo pipefail
+          echo "Version law violated — see the PR comment and result.json." >&2
+          exit 1

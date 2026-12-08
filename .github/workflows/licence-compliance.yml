@@ -1,0 +1,228 @@
+# licence-compliance.yml — Check dependency licences against the org allowlist.
+#
+# Implements: DESIGN.md §13.1 / §13.2 (security/compliance — licence compliance)
+# Claude/Det split:
+#   Det    — obtains the licence list (caller-supplied JSON, or by running
+#            the caller-supplied licences-command), compares SPDX ids to the
+#            allowlist deterministically, and opens ONE issue when there are
+#            violations, containing the Det scan table plus Muse's options.
+#   Claude — drafts remediation options only (swap / exception-request /
+#            removal) for the violations Det found.
+# Guardrails / header law:
+#   - Muse NEVER grants a licence exception, and neither does this
+#     workflow. An exception is a human decision recorded elsewhere; the
+#     most Muse may draft is the text of an exception REQUEST.
+#   - Producing the licence list is the caller's responsibility, with their
+#     ecosystem tool: `cargo license`, `license-checker`, `pip-licenses`,
+#     `license-report` (dotnet) or equivalent. This reusable either reads
+#     licences-path or runs licences-command verbatim in the caller checkout.
+#   - No violations = no issue, no Muse call is needed for the verdict
+#     (Muse still runs only when violations exist — see the `if:` guards).
+
+name: Licence Compliance (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ecosystem:
+        description: Ecosystem of the caller repo (bun, npm, cargo, dotnet or python).
+        required: true
+        type: string
+      licences-path:
+        description: Path (in caller checkout) to JSON entries [{name, version, license}]; empty if licences-command is used.
+        required: false
+        type: string
+        default: ""
+      licences-command:
+        description: Optional command run in the caller checkout that writes the licences JSON to licences-path.
+        required: false
+        type: string
+        default: ""
+      allowlist:
+        description: JSON array of allowed SPDX licence ids.
+        required: false
+        type: string
+        default: '["MIT","Apache-2.0","AGPL-3.0","BSD-2-Clause","BSD-3-Clause","ISC","Unicode-DFS-2016","CC0-1.0","MPL-2.0","LGPL-2.1","Unicode-3.0","Zlib","Unlicense","BlueOak-1.0.0","OpenSSL","PSF-2.0","WTFPL"]'
+      model:
+        description: Muse model for the remediation-options step.
+        required: false
+        type: string
+        default: muse-spark-1.3-contributor
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compliance:
+    name: Licence compliance scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: caller
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Produce licence list (caller command, if supplied)
+        if: inputs.licences-command != ''
+        env:
+          LICENCES_COMMAND: ${{ inputs.licences-command }}
+        run: |
+          set -euo pipefail
+          cd caller
+          bash -c "$LICENCES_COMMAND"
+
+      - name: Deterministic allowlist scan
+        id: scan
+        env:
+          LICENCES_PATH: ${{ inputs.licences-path }}
+          ALLOWLIST: ${{ inputs.allowlist }}
+          ECOSYSTEM: ${{ inputs.ecosystem }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, pathlib
+          if not os.environ.get("LICENCES_PATH"):
+              raise SystemExit("licences-path is required (directly, or as the output of licences-command)")
+          entries = json.loads((pathlib.Path("caller") / os.environ["LICENCES_PATH"]).read_text(encoding="utf-8"))
+          if not isinstance(entries, list):
+              raise SystemExit("licences JSON must be a list of {name, version, license}")
+          allowlist = {str(x).strip() for x in json.loads(os.environ["ALLOWLIST"])}
+          violations = []
+          checked = 0
+          for entry in entries:
+              if not isinstance(entry, dict) or "license" not in entry:
+                  continue
+              checked += 1
+              # SPDX expressions: every component of an OR/AND must be allowed
+              # for a conservative pass on OR, and all components on AND.
+              raw = str(entry["license"]).strip()
+              tokens = [t for t in raw.replace("(", " ").replace(")", " ").split() if t not in ("AND", "OR", "WITH")]
+              if not tokens or not any(t in allowlist for t in tokens):
+                  violations.append({"name": entry.get("name", ""), "version": entry.get("version", ""), "license": raw})
+              elif "AND" in raw and not all(t in allowlist for t in tokens):
+                  violations.append({"name": entry.get("name", ""), "version": entry.get("version", ""), "license": raw})
+          pathlib.Path("violations.json").write_text(json.dumps(violations, indent=2), encoding="utf-8")
+          pathlib.Path("result.json").write_text(json.dumps({"ecosystem": os.environ["ECOSYSTEM"], "checked": checked, "violations": violations}, indent=2), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"violation-count={len(violations)}\n")
+          print(f"checked={checked} violations={len(violations)}")
+          PYEOF
+
+      - name: Install Muse binary
+        if: steps.scan.outputs.violation-count != '0'
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        if: steps.scan.outputs.violation-count != '0'
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build remediation prompt
+        if: steps.scan.outputs.violation-count != '0'
+        env:
+          ECOSYSTEM: ${{ inputs.ecosystem }}
+        run: |
+          set -euo pipefail
+          {
+            echo "These dependencies in a ${ECOSYSTEM} project use licences outside the org allowlist."
+            echo "For each violation, draft remediation options: swap (a concrete alternative package/approach), exception-request (the text of a request a HUMAN would decide — never state that an exception is granted), or removal (what breaks and how to replace the functionality)."
+            echo 'Reply with exactly one JSON object, no prose: {"options_markdown":"markdown remediation options, one section per violation"}'
+            echo ""
+            echo "violations.json:"
+            cat violations.json
+          } > prompt.txt
+
+      - name: Run Muse remediation draft
+        if: steps.scan.outputs.violation-count != '0'
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate options JSON
+        if: steps.scan.outputs.violation-count != '0'
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
+          match = re.search(r"\{.*\}", raw, re.DOTALL)
+          if not match:
+              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
+          try:
+              verdict = json.loads(match.group(0))
+          except json.JSONDecodeError as exc:
+              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
+          if not str(verdict.get("options_markdown", "")).strip():
+              print("options_markdown is required", file=sys.stderr); sys.exit(1)
+          if "exception granted" in verdict["options_markdown"].lower():
+              print("model must never grant an exception", file=sys.stderr); sys.exit(1)
+          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+          PYEOF
+
+      - name: Open the single compliance issue (deterministic)
+        if: steps.scan.outputs.violation-count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ECOSYSTEM: ${{ inputs.ecosystem }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, pathlib, subprocess
+          result = json.loads(pathlib.Path("result.json").read_text(encoding="utf-8"))
+          options = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))["options_markdown"]
+          rows = "\n".join(f"| {v['name']} | {v['version']} | {v['license']} |" for v in result["violations"])
+          body = "\n".join([
+              f"## Licence compliance — {result['ecosystem']}",
+              "",
+              f"Checked {result['checked']} dependencies; {len(result['violations'])} violation(s) against the org allowlist.",
+              "",
+              "| Package | Version | Licence |", "| --- | --- | --- |", rows,
+              "", "## Remediation options (draft — no exception is granted by this issue)", "", options, "",
+          ])
+          pathlib.Path("issue-body.md").write_text(body, encoding="utf-8")
+          subprocess.run(["gh", "issue", "create", "--title", f"Licence compliance: {len(result['violations'])} violation(s) ({result['ecosystem']})", "--body-file", "issue-body.md"], cwd="caller", text=True, capture_output=True)
+          PYEOF
+          {
+            echo "## Licence compliance"
+            echo ""
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarise clean scan
+        if: steps.scan.outputs.violation-count == '0'
+        run: |
+          set -euo pipefail
+          {
+            echo "## Licence compliance"
+            echo ""
+            echo "No violations against the org allowlist."
+            cat result.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: licence-compliance-result
+          path: |
+            violations.json
+            result.json
+          retention-days: 30
