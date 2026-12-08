@@ -92,10 +92,12 @@ jobs:
             echo "::error::no pull request number could be resolved" >&2
             exit 1
           fi
-          echo "number=$pr" >> "$GITHUB_OUTPUT"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "author=$author" >> "$GITHUB_OUTPUT"
+          {
+            echo "number=$pr"
+            echo "ref=$ref"
+            echo "sha=$sha"
+            echo "author=$author"
+          } >> "$GITHUB_OUTPUT"
 
       # The target tree at the workspace root: the driver runs here and the
       # fix loop commits and pushes to the PR branch from this clone, so it
