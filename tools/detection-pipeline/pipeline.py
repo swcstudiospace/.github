@@ -197,8 +197,10 @@ def cmd_lint(corpus: Path, report):
         if bindings is not None:
             if not isinstance(bindings, dict):
                 problems.append("bindings.json: top level must be an object")
+            elif bindings.get("bindings") is not None and not isinstance(bindings.get("bindings"), list):
+                problems.append("bindings.json: 'bindings' must be an array")
             else:
-                for entry in bindings.get("bindings", []):
+                for entry in bindings.get("bindings") or []:
                     if not isinstance(entry, dict):
                         problems.append(f"bindings.json: entry is not an object: {entry!r}")
                         continue
@@ -224,6 +226,10 @@ def cmd_conventions(corpus: Path, report):
         rid = data.get("id")
         if not rid:
             problems.append(f"{path}: missing id")
+        elif isinstance(rid, (list, dict, set)):
+            # A non-scalar id is unhashable: recording it as a problem must
+            # not crash the duplicate check on `rid in seen_ids`.
+            problems.append(f"{path}: id is not a scalar UUID: {rid!r}")
         else:
             try:
                 uuid.UUID(str(rid))
@@ -460,14 +466,18 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     if not isinstance(bindings, dict):
         print(f"::error::{bindings_path}: top level must be an object")
         return 2
-    for entry in bindings.get("bindings", []):
+    entries = bindings.get("bindings") or []
+    if not isinstance(entries, list):
+        print(f"::error::{bindings_path}: 'bindings' must be an array")
+        return 2
+    for entry in entries:
         if not isinstance(entry, dict) or "id" not in entry:
             # A bindings entry without an id is a malformed manifest (the
             # lint stage checks this too) - a named data error, not a
             # KeyError traceback (review finding, PR #16).
             print(f"::error::{bindings_path}: bindings entry missing 'id': {entry}")
             return 2
-    bound = {entry["id"]: entry for entry in bindings.get("bindings", [])}
+    bound = {entry["id"]: entry for entry in entries}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
     if bound and not rules:
         print("::warning::bindings name rules the pack does not contain - 0 rules will evaluate")
