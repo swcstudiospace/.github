@@ -29,12 +29,12 @@ on:
         required: true
         type: string
       licences-path:
-        description: Path (in caller checkout) to JSON entries [{name, version, license}]; empty if licences-command is used.
+        description: Path (in caller checkout) of the licences JSON [{name, version, license}] - read directly, or written first by licences-command. Required in both modes (the scan reads exactly this file).
         required: false
         type: string
         default: ""
       licences-command:
-        description: Optional command run in the caller checkout that writes the licences JSON to licences-path.
+        description: Optional command run in the caller checkout that writes the licences JSON to licences-path before the scan.
         required: false
         type: string
         default: ""

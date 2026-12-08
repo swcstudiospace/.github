@@ -271,49 +271,59 @@ jobs:
               f = findings[item["finding_index"]]
               label = f"{f['rule_id']} {f['file']}:{f['line']}"
               if item["verdict"] == "fix" and item.get("patch", "").strip():
-                  paths = patch_paths(item["patch"])
-                  if paths is None:
-                      outcomes.append({"finding": label, "outcome": "patch-rejected-unsafe-paths"})
-                      comment_or_issue(f"SAST assessment: {label}", f"Fix patch touched a disallowed path and was not applied.\n\n{item['rationale']}")
-                      continue
-                  branch = f"muse/sast-fix-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
-                  run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
-                  patch_file = pathlib.Path("fix.patch"); patch_file.write_text(item["patch"], encoding="utf-8")
-                  checked = run(["git", "apply", "--check", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir)
-                  applied = run(["git", "apply", "--whitespace=fix", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir) if checked.returncode == 0 else checked
-                  if applied.returncode != 0:
+                  try:
+                      paths = patch_paths(item["patch"])
+                      if paths is None:
+                          outcomes.append({"finding": label, "outcome": "patch-rejected-unsafe-paths"})
+                          comment_or_issue(f"SAST assessment: {label}", f"Fix patch touched a disallowed path and was not applied.\n\n{item['rationale']}")
+                          continue
+                      branch = f"muse/sast-fix-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
+                      run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
+                      patch_file = pathlib.Path("fix.patch"); patch_file.write_text(item["patch"], encoding="utf-8")
+                      checked = run(["git", "apply", "--check", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir)
+                      applied = run(["git", "apply", "--whitespace=fix", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir) if checked.returncode == 0 else checked
+                      if applied.returncode != 0:
+                          run(["git", "checkout", "--", "."], cwd=repo_dir)
+                          run(["git", "checkout", "-"], cwd=repo_dir)
+                          outcomes.append({"finding": label, "outcome": "patch-failed-degraded-to-comment"})
+                          comment_or_issue(f"SAST assessment: {label}", f"Fix patch failed to apply.\n\n{item['rationale']}")
+                          continue
+                      for rel in paths:
+                          run(["git", "add", rel], cwd=repo_dir, check=True)
+                      run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['rule_id']} ({scanner})"], cwd=repo_dir, check=True)
+                      run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
+                      pr = run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "fix-pr" if pr.returncode == 0 else "fix-pr-create-failed", "branch": branch})
+                      run(["git", "checkout", "-"], cwd=repo_dir)
+                  except subprocess.CalledProcessError as exc:
                       run(["git", "checkout", "--", "."], cwd=repo_dir)
                       run(["git", "checkout", "-"], cwd=repo_dir)
-                      outcomes.append({"finding": label, "outcome": "patch-failed-degraded-to-comment"})
-                      comment_or_issue(f"SAST assessment: {label}", f"Fix patch failed to apply.\n\n{item['rationale']}")
-                      continue
-                  for rel in paths:
-                      run(["git", "add", rel], cwd=repo_dir, check=True)
-                  run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['rule_id']} ({scanner})"], cwd=repo_dir, check=True)
-                  run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
-                  pr = run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
-                  outcomes.append({"finding": label, "outcome": "fix-pr" if pr.returncode == 0 else "fix-pr-create-failed", "branch": branch})
-                  run(["git", "checkout", "-"], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "git-failed", "detail": str(exc)[:200]})
               elif item["verdict"] == "fix":
                   outcomes.append({"finding": label, "outcome": "fix-no-patch-comment"})
                   comment_or_issue(f"SAST fix assessment: {label}", f"{item['rationale']}\n\nNo patch was supplied, so no PR was opened.")
               elif item["verdict"] == "suppress":
-                  supp_path = repo_dir / ".github" / "muse-suppressions" / f"{scanner}.json"
-                  supp_path.parent.mkdir(parents=True, exist_ok=True)
-                  entries = []
-                  if supp_path.exists():
-                      try: entries = json.loads(supp_path.read_text(encoding="utf-8"))
-                      except json.JSONDecodeError: entries = []
-                  entries.append({"rule_id": f["rule_id"], "file": f["file"], "line": f["line"], "reason": item["rationale"], "expires": expiry, "scanner": scanner})
-                  branch = f"muse/sast-suppress-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
-                  run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
-                  supp_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
-                  run(["git", "add", str(supp_path.relative_to(repo_dir))], cwd=repo_dir, check=True)
-                  run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: suppress {f['rule_id']} until {expiry}"], cwd=repo_dir, check=True)
-                  run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
-                  pr = run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
-                  outcomes.append({"finding": label, "outcome": "suppression-pr" if pr.returncode == 0 else "suppression-pr-create-failed", "expires": expiry})
-                  run(["git", "checkout", "-"], cwd=repo_dir)
+                  try:
+                      supp_path = repo_dir / ".github" / "muse-suppressions" / f"{scanner}.json"
+                      supp_path.parent.mkdir(parents=True, exist_ok=True)
+                      entries = []
+                      if supp_path.exists():
+                          try: entries = json.loads(supp_path.read_text(encoding="utf-8"))
+                          except json.JSONDecodeError: entries = []
+                      entries.append({"rule_id": f["rule_id"], "file": f["file"], "line": f["line"], "reason": item["rationale"], "expires": expiry, "scanner": scanner})
+                      branch = f"muse/sast-suppress-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
+                      run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
+                      supp_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+                      run(["git", "add", str(supp_path.relative_to(repo_dir))], cwd=repo_dir, check=True)
+                      run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: suppress {f['rule_id']} until {expiry}"], cwd=repo_dir, check=True)
+                      run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
+                      pr = run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "suppression-pr" if pr.returncode == 0 else "suppression-pr-create-failed", "expires": expiry})
+                      run(["git", "checkout", "-"], cwd=repo_dir)
+                  except subprocess.CalledProcessError as exc:
+                      run(["git", "checkout", "--", "."], cwd=repo_dir)
+                      run(["git", "checkout", "-"], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "git-failed", "detail": str(exc)[:200]})
               else:
                   outcomes.append({"finding": label, "outcome": "escalated"})
                   comment_or_issue(f"SAST escalation: {label}", item["rationale"])
