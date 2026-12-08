@@ -136,7 +136,36 @@ jobs:
                       removed.update(vals)
               return added, removed
           dep_added, dep_removed = versions("dependabot-manifest.diff")
-          json_data = {"dependabot_target_versions": sorted(dep_added), "base_versions": sorted(dep_removed)}
+          # (dependency key, operator+version spec) pairs per manifest
+          # line, split by diff sign: binds every version to the
+          # dependency named on its own line, so a version allowed for
+          # one package cannot be laundered onto another, and a range
+          # operator cannot be widened in silence (review finding,
+          # PR #19).
+          SPEC = re.compile(r"([~^><=]*)\s*v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
+          KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)[\"']?\s*[:=@]")
+          def pairs(path):
+              out = {"target": set(), "base": set()}
+              text = open(path).read() if path else ""
+              for line in text.splitlines():
+                  if line.startswith("+++") or line.startswith("---"):
+                      continue
+                  if line[:1] not in "+-" or not line[1:].strip():
+                      continue
+                  body = line[1:]
+                  found = SPEC.findall(body)
+                  if not found:
+                      continue
+                  km = KEY.search(body)
+                  key = km.group(1).lower() if km else ""
+                  bucket = out["target"] if line[0] == "+" else out["base"]
+                  for op, ver in found:
+                      bucket.add((key, op + ver))
+              return out
+          prs = pairs("dependabot-manifest.diff")
+          json_data = {"dependabot_target_versions": sorted(dep_added), "base_versions": sorted(dep_removed),
+                       "target_pairs": sorted(list(p) for p in prs["target"]),
+                       "base_pairs": sorted(list(p) for p in prs["base"])}
           import json
           json.dump(json_data, open("version-sets.json", "w"), indent=2)
           print(json_data)
@@ -235,15 +264,34 @@ jobs:
             python3 - <<'PY'
           import json, re, sys
           sets = json.load(open("../version-sets.json"))
-          allowed = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
+          allowed_versions = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
+          allowed_pairs = {tuple(p) for p in sets.get("target_pairs", [])} | {tuple(p) for p in sets.get("base_pairs", [])}
+          SPEC = re.compile(r"([~^><=]*)\s*v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
+          KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)[\"']?\s*[:=@]")
           text = open("../fix-manifest.diff").read()
-          introduced = set()
+          bad = set()
           for line in text.splitlines():
-              if line.startswith("+") and not line.startswith("+++"):
-                  introduced.update(re.findall(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?", line))
-          # Only flag versions that appear on a changed manifest line naming a version field;
-          # a conservative check: any introduced version not in the allowed set fails.
-          bad = sorted(v for v in introduced if v not in allowed)
+              if not line.startswith("+") or line.startswith("+++"):
+                  continue
+              body = line[1:]
+              found = SPEC.findall(body)
+              if not found:
+                  continue
+              km = KEY.search(body)
+              key = km.group(1).lower() if km else ""
+              for op, ver in found:
+                  # Per-dependency binding: a keyed line must match a
+                  # (key, spec) pair Dependabot or the base proposed for
+                  # THAT dependency - the old global version-set check
+                  # let a fix move any allowed version onto any package
+                  # and widen operators freely (review finding, PR #19).
+                  # Keyless lines fall back to the global version set.
+                  if key:
+                      if (key, op + ver) not in allowed_pairs:
+                          bad.add(f"{key} {op}{ver}")
+                  elif ver not in allowed_versions:
+                      bad.add(ver)
+          bad = sorted(bad)
           if bad:
               print(f"fix introduces versions beyond Dependabot proposal: {bad}")
               open("../range-violation.txt", "w").write(", ".join(bad))

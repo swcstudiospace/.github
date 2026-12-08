@@ -217,9 +217,17 @@ jobs:
           if "narrative_markdown" not in v:
               print("missing narrative_markdown"); sys.exit(1)
           blob = json.dumps(json.load(open("stats.json")))
-          allowed = set(re.findall(r"\d+(?:\.\d+)?", blob))
-          allowed |= {str(int(float(x))) for x in list(allowed) if "." in x}
-          bad = [n for n in re.findall(r"\d+(?:\.\d+)?", str(v["narrative_markdown"])) if n not in allowed and n.rstrip("0").rstrip(".") not in allowed]
+          def canon(num):
+              # Canonical numeric form: strip trailing zeros ONLY in
+              # the fractional part (3.0 -> 3, 3.50 -> 3.5). The old
+              # whole-string rstrip("0") turned "30" into "3", letting
+              # invented numbers pass against a stats value of 3
+              # (review finding, PR #19).
+              if "." in num:
+                  num = num.rstrip("0").rstrip(".")
+              return num or "0"
+          allowed = {canon(x) for x in re.findall(r"\d+(?:\.\d+)?", blob)}
+          bad = [n for n in re.findall(r"\d+(?:\.\d+)?", str(v["narrative_markdown"])) if canon(n) not in allowed]
           if bad:
               print(f"invented numbers: {sorted(set(bad))}"); sys.exit(1)
           json.dump(v, open("verdict.json", "w"), indent=2)

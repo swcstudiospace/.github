@@ -175,6 +175,12 @@ jobs:
           blob = json.dumps(gathered)
           timestamps = set(re.findall(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?", blob))
           pr_ids = {str(p["number"]) for p in gathered.get("linked_prs") or []}
+          # The source incident issue itself is always a legitimate #N
+          # citation - it is not part of linked_prs (review finding,
+          # PR #19).
+          src = (gathered.get("issue") or {}).get("number")
+          if src is not None:
+              pr_ids.add(str(src))
           run_ids = {str(r["id"]) for r in gathered.get("workflow_runs") or []}
           # Timeline timestamps must be in the gathered set.
           for item in v["timeline"]:

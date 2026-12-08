@@ -209,15 +209,21 @@ jobs:
           if "narrative_markdown" not in v:
               print("missing narrative_markdown"); sys.exit(1)
           stats_blob = json.dumps(json.load(open("stats.json")))
-          # Numbers present in stats, normalised as strings without trailing .0 variants.
-          allowed = set(re.findall(r"\d+(?:\.\d+)?", stats_blob))
-          allowed |= {str(int(float(x))) for x in list(allowed) if "." in x}
+          # Numbers present in stats, canonicalised: trailing zeros are
+          # stripped ONLY in the fractional part (3.0 -> 3, 3.50 -> 3.5).
+          # The old whole-string rstrip("0") turned "30" into "3",
+          # letting invented numbers pass (review finding, PR #19).
+          def canon(num):
+              if "." in num:
+                  num = num.rstrip("0").rstrip(".")
+              return num or "0"
+          allowed = {canon(x) for x in re.findall(r"\d+(?:\.\d+)?", stats_blob)}
           # Dates / ISO week numbers in the narrative are handled by Det, not Muse;
           # flag any numeral in the narrative that is not traceable.
           narrative = str(v["narrative_markdown"])
           bad = []
           for num in re.findall(r"\d+(?:\.\d+)?", narrative):
-              if num not in allowed and num.rstrip("0").rstrip(".") not in allowed:
+              if canon(num) not in allowed:
                   bad.append(num)
           if bad:
               print(f"invented numbers in narrative: {sorted(set(bad))}"); sys.exit(1)

@@ -287,7 +287,7 @@ jobs:
           # would sweep this workflow's own scratch files (prompt.txt,
           # verdict.json, ...) from the checkout root into the docs PR
           # (review finding, PR #19).
-          open("changed-paths.txt", "w").write("\n".join(sorted(set(changed))))
+          open("changed-paths.txt", "w").write("\n".join(sorted(set(changed))) + ("\n" if changed else ""))
           print(f"applied {len(changed)} file changes, {len(entries)} changelog entries")
           PY
           BRANCH="muse/docs-${TO_SHORT}"
@@ -297,7 +297,7 @@ jobs:
           # Stage exactly the files the apply step wrote (changed-paths.txt);
           # git add -A here would sweep the workflow's own scratch files
           # from the checkout root into the PR (review finding, PR #19).
-          while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < changed-paths.txt
+          while IFS= read -r f || [ -n "$f" ]; do [ -n "$f" ] && git add -- "$f"; done < changed-paths.txt
           if git diff --cached --quiet; then
             echo "no changes to propose"
             echo "false" > has-changes.txt
