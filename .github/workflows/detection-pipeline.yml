@@ -95,7 +95,17 @@ jobs:
       - name: "Stage 1: lint & schema"
         run: |
           set -euo pipefail
-          yamllint -d relaxed corpus/rules corpus/tests 2>/dev/null || yamllint -d relaxed corpus/rules
+          # Lint exactly the corpus dirs that exist, once, with errors
+          # visible: the earlier `... 2>/dev/null || <subset>` form hid
+          # yamllint's stderr and let a tests/ lint failure pass whenever
+          # rules/ alone was clean (review finding, PR #16).
+          targets=()
+          for d in corpus/rules corpus/tests; do
+            if [ -d "$d" ]; then targets+=("$d"); fi
+          done
+          if [ "${#targets[@]}" -gt 0 ]; then
+            yamllint -d relaxed "${targets[@]}"
+          fi
           python3 .org-ci/tools/detection-pipeline/pipeline.py lint corpus \
             --report "$PIPELINE_OUT/lint.json"
 
