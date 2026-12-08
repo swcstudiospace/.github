@@ -212,23 +212,49 @@ jobs:
               run(["git", "push", "origin", branch], cwd=repo_dir)
               run(["gh", "pr", "create", "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
               run(["git", "checkout", "-"], cwd=repo_dir)
+          def patch_paths(patch_text):
+              """Paths a model-supplied unified diff touches, or None when
+              the patch is unsafe to apply: absolute paths, .. escapes, or
+              anything under .github/workflows/ (a scanner-fix PR must
+              never rewrite CI) disqualify it (review finding, PR #17)."""
+              paths = []
+              for line in patch_text.splitlines():
+                  if line.startswith(("+++ b/", "--- a/")):
+                      p = line[6:].strip()
+                  elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                      p = line.split(" ", 2)[2].strip()
+                  else:
+                      continue
+                  if p == "/dev/null":
+                      continue
+                  if p.startswith("/") or ".." in p.split("/") or p.startswith(".github/workflows/"):
+                      return None
+                  paths.append(p)
+              return paths or None
           for item in verdict["verdicts"]:
               f = findings[item["finding_index"]]
               label = f"{f['id']} {f['resource']}"
               if item["verdict"] == "fix" and item.get("patch", "").strip():
+                  paths = patch_paths(item["patch"])
+                  if paths is None:
+                      run(["gh", "issue", "create", "--title", f"IaC fix patch rejected (unsafe paths): {label}", "--body", item["rationale"]], cwd=repo_dir)
+                      outcomes.append({"finding": label, "outcome": "patch-rejected-unsafe-paths"}); continue
                   branch = f"muse/iac-fix-{item['finding_index']}-{run_id}"
                   run(["git", "checkout", "-b", branch], cwd=repo_dir)
                   pathlib.Path("fix.patch").write_text(item["patch"], encoding="utf-8")
-                  applied = run(["git", "apply", "--whitespace=fix", "../fix.patch"], cwd=repo_dir)
+                  checked = run(["git", "apply", "--check", "../fix.patch"], cwd=repo_dir)
+                  applied = run(["git", "apply", "--whitespace=fix", "../fix.patch"], cwd=repo_dir) if checked.returncode == 0 else checked
                   if applied.returncode != 0:
                       run(["git", "checkout", "--", "."], cwd=repo_dir); run(["git", "checkout", "-"], cwd=repo_dir)
                       run(["gh", "issue", "create", "--title", f"IaC fix patch failed: {label}", "--body", item["rationale"]], cwd=repo_dir)
                       outcomes.append({"finding": label, "outcome": "patch-failed-issue"}); continue
-                  run(["git", "add", "-A"], cwd=repo_dir)
+                  for rel in paths:
+                      run(["git", "add", rel], cwd=repo_dir)
                   run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['id']} ({scanner})"], cwd=repo_dir)
                   run(["git", "push", "origin", branch], cwd=repo_dir)
                   run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['id']} in {f['resource']}", "--body", item["rationale"]], cwd=repo_dir)
                   outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+                  run(["git", "checkout", "-"], cwd=repo_dir)
               elif item["verdict"] == "suppress":
                   branch = f"muse/iac-suppress-{item['finding_index']}-{run_id}"
                   if scanner == "trivy":

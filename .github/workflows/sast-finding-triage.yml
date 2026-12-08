@@ -235,25 +235,53 @@ jobs:
               run(["gh", "issue", "create", "--title", title, "--body", body], cwd=repo_dir)
               return "issue"
 
+          def patch_paths(patch_text):
+              """Paths a model-supplied unified diff touches, or None when
+              the patch is unsafe to apply: absolute paths, .. escapes, or
+              anything under .github/workflows/ (a scanner-fix PR must
+              never rewrite CI) disqualify it (review finding, PR #17)."""
+              paths = []
+              for line in patch_text.splitlines():
+                  if line.startswith(("+++ b/", "--- a/")):
+                      p = line[6:].strip()
+                  elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                      p = line.split(" ", 2)[2].strip()
+                  else:
+                      continue
+                  if p == "/dev/null":
+                      continue
+                  if p.startswith("/") or ".." in p.split("/") or p.startswith(".github/workflows/"):
+                      return None
+                  paths.append(p)
+              return paths or None
+
           for item in verdict["verdicts"]:
               f = findings[item["finding_index"]]
               label = f"{f['rule_id']} {f['file']}:{f['line']}"
               if item["verdict"] == "fix" and item.get("patch", "").strip():
+                  paths = patch_paths(item["patch"])
+                  if paths is None:
+                      outcomes.append({"finding": label, "outcome": "patch-rejected-unsafe-paths"})
+                      comment_or_issue(f"SAST assessment: {label}", f"Fix patch touched a disallowed path and was not applied.\n\n{item['rationale']}")
+                      continue
                   branch = f"muse/sast-fix-{item['finding_index']}-{os.environ.get('GITHUB_RUN_ID','run')}"
                   run(["git", "checkout", "-b", branch], cwd=repo_dir, check=True)
                   patch_file = pathlib.Path("fix.patch"); patch_file.write_text(item["patch"], encoding="utf-8")
-                  applied = run(["git", "apply", "--whitespace=fix", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir)
+                  checked = run(["git", "apply", "--check", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir)
+                  applied = run(["git", "apply", "--whitespace=fix", str(pathlib.Path("..") / "fix.patch")], cwd=repo_dir) if checked.returncode == 0 else checked
                   if applied.returncode != 0:
                       run(["git", "checkout", "--", "."], cwd=repo_dir)
                       run(["git", "checkout", "-"], cwd=repo_dir)
                       outcomes.append({"finding": label, "outcome": "patch-failed-degraded-to-comment"})
                       comment_or_issue(f"SAST assessment: {label}", f"Fix patch failed to apply.\n\n{item['rationale']}")
                       continue
-                  run(["git", "add", "-A"], cwd=repo_dir, check=True)
+                  for rel in paths:
+                      run(["git", "add", rel], cwd=repo_dir, check=True)
                   run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['rule_id']} ({scanner})"], cwd=repo_dir, check=True)
                   run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
                   run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
                   outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+                  run(["git", "checkout", "-"], cwd=repo_dir)
               elif item["verdict"] == "fix":
                   outcomes.append({"finding": label, "outcome": "fix-no-patch-comment"})
                   comment_or_issue(f"SAST fix assessment: {label}", f"{item['rationale']}\n\nNo patch was supplied, so no PR was opened.")
@@ -273,6 +301,7 @@ jobs:
                   run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
                   run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
                   outcomes.append({"finding": label, "outcome": "suppression-pr", "expires": expiry})
+                  run(["git", "checkout", "-"], cwd=repo_dir)
               else:
                   outcomes.append({"finding": label, "outcome": "escalated"})
                   comment_or_issue(f"SAST escalation: {label}", item["rationale"])

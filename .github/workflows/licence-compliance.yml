@@ -109,13 +109,13 @@ jobs:
               if not isinstance(entry, dict) or "license" not in entry:
                   continue
               checked += 1
-              # SPDX expressions: every component of an OR/AND must be allowed
-              # for a conservative pass on OR, and all components on AND.
+              # SPDX expressions: CONSERVATIVE - every component must be
+              # on the allowlist, for OR and AND alike. (The code
+              # previously passed an OR when ANY component was allowed,
+              # contradicting this stated rule; review finding, PR #17.)
               raw = str(entry["license"]).strip()
               tokens = [t for t in raw.replace("(", " ").replace(")", " ").split() if t not in ("AND", "OR", "WITH")]
-              if not tokens or not any(t in allowlist for t in tokens):
-                  violations.append({"name": entry.get("name", ""), "version": entry.get("version", ""), "license": raw})
-              elif "AND" in raw and not all(t in allowlist for t in tokens):
+              if not tokens or not all(t in allowlist for t in tokens):
                   violations.append({"name": entry.get("name", ""), "version": entry.get("version", ""), "license": raw})
           pathlib.Path("violations.json").write_text(json.dumps(violations, indent=2), encoding="utf-8")
           pathlib.Path("result.json").write_text(json.dumps({"ecosystem": os.environ["ECOSYSTEM"], "checked": checked, "violations": violations}, indent=2), encoding="utf-8")

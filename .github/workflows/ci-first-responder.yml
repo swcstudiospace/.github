@@ -159,7 +159,11 @@ jobs:
               existing = run(["gh", "pr", "view", str(pr_number), "--json", "comments", "--jq", "[.comments[] | select(.body | contains(\"muse-ci-first-responder\")) | .id] | first // empty"])
               comment_id = existing.stdout.strip()
               if comment_id:
-                  run(["gh", "api", "--method", "PATCH", f"repos/{{owner}}/{{repo}}/issues/comments/{comment_id}", "-f", f"body={body}"])
+                  # GITHUB_REPOSITORY is the caller slug; the doubled-brace
+                  # form rendered literally and the PATCH never landed
+                  # (review finding, PR #17).
+                  repo_slug = os.environ["GITHUB_REPOSITORY"]
+                  run(["gh", "api", "--method", "PATCH", f"repos/{repo_slug}/issues/comments/{comment_id}", "-f", f"body={body}"])
               else:
                   run(["gh", "pr", "comment", str(pr_number), "--body", body])
               outcome["diagnosis_comment"] = "pr"

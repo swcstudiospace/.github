@@ -227,11 +227,18 @@ jobs:
               return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
           advisory = json.loads(pathlib.Path("advisory-resolved.json").read_text(encoding="utf-8"))
           verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
+          # The model may only dispose on repos the deterministic scan
+          # actually examined: a verdict naming any other repo is refused,
+          # never cloned or PR'd (review finding, PR #17).
+          scanned = {e["repo"] for e in json.loads(pathlib.Path("exposure.json").read_text(encoding="utf-8"))}
           package, fixed = advisory["package"], advisory["fixed_version"]
           expiry = (datetime.date.today() + datetime.timedelta(days=int(os.environ["SUPPRESSION_DAYS"]))).isoformat()
           outcomes = []
           for item in verdict["verdicts"]:
               repo = item["repo"]
+              if repo not in scanned:
+                  outcomes.append({"repo": repo, "outcome": "verdict-refused-unscanned-repo"})
+                  continue
               if item["verdict"] == "ignore" and not str(item.get("evidence", "")).strip():
                   outcomes.append({"repo": repo, "outcome": "ignore-refused-no-evidence"})
                   continue
