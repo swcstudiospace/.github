@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re, subprocess
+          import json, os, re, subprocess, sys
           def git(args):
               r = subprocess.run(["git"] + args, capture_output=True, text=True)
               return r.stdout if r.returncode == 0 else ""
@@ -99,7 +99,14 @@ jobs:
           pr_numbers = set()
           if pr_number:
               r = subprocess.run(["gh", "pr", "view", str(pr_number), "--json", "title,body,url,files"], capture_output=True, text=True)
-              pr = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+              if r.returncode != 0 or not r.stdout.strip():
+                  print(f"named PR #{pr_number} could not be resolved; refusing to build an unverified range record")
+                  sys.exit(1)
+              try:
+                  pr = json.loads(r.stdout)
+              except Exception as exc:
+                  print(f"named PR #{pr_number} returned invalid JSON: {exc}")
+                  sys.exit(1)
               changed = [f.get("path") for f in (pr.get("files") or [])]
               pr_numbers.add(pr_number)
               commits = [{"pr": pr_number, "title": pr.get("title", "")}]

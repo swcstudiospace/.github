@@ -69,7 +69,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh issue view "$ISSUE_NUMBER" --json title,body,author,createdAt,closedAt,labels,url,comments > issue.json
+          gh issue view "$ISSUE_NUMBER" --json number,title,body,author,createdAt,closedAt,labels,url,comments > issue.json
           gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/timeline" --paginate > timeline.json || echo "[]" > timeline.json
           python3 - <<'PY'
           import json, os, re, subprocess

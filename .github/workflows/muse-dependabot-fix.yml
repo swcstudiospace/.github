@@ -66,6 +66,7 @@ jobs:
           persist-credentials: false
 
       - name: Guard — author must be dependabot[bot], capture failing checks
+        id: guard
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr-number }}
@@ -89,6 +90,7 @@ jobs:
           json.dump({"pr": pr, "failing_checks": failing}, open("guard.json", "w"), indent=2)
           print(f"head={pr.get('headRefName')} failing_checks={[c.get('name') for c in failing]}")
           PY
+          python3 -c 'import json; print("head_ref=" + json.load(open("pr.json"))["headRefName"])' >> "$GITHUB_OUTPUT"
 
       - name: Comment refusal
         if: failure()
@@ -104,6 +106,10 @@ jobs:
       - name: Checkout Dependabot PR head branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Explicitly check out the validated PR head, never the
+          # reusable workflow caller's default ref (review finding,
+          # PR #19).
+          ref: ${{ steps.guard.outputs.head_ref }}
           fetch-depth: 0
           persist-credentials: true
           path: work
