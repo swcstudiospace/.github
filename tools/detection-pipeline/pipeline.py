@@ -425,6 +425,13 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         except json.JSONDecodeError as exc:
             print(f"::error::{bindings_path}: malformed JSON: {exc}")
             return 2
+    for entry in bindings.get("bindings", []):
+        if "id" not in entry:
+            # A bindings entry without an id is a malformed manifest (the
+            # lint stage checks this too) - a named data error, not a
+            # KeyError traceback (review finding, PR #16).
+            print(f"::error::{bindings_path}: bindings entry missing 'id': {entry}")
+            return 2
     bound = {entry["id"]: entry for entry in bindings.get("bindings", [])}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
     events = []

@@ -116,6 +116,10 @@ jobs:
           echo "$OPA_SHA256  $RUNNER_TEMP/opa" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/opa"
           "$RUNNER_TEMP/opa" version | head -1
+          # The Collect step parses workflow YAML with PyYAML; a clean
+          # runner does not guarantee it, so pin-install it here (the
+          # org pin, same as the detection toolchain).
+          python3 -m pip install --quiet 'PyYAML==6.0.4'
 
       - name: Collect the policy input document
         run: |
@@ -189,23 +193,30 @@ jobs:
 
       - name: Evaluate the policy (OPA decides)
         id: eval
+        env:
+          # Caller-supplied inputs reach the shell ONLY via env, never by
+          # expression interpolation into the script (injection class;
+          # review finding, PR #16).
+          POLICY_DIR: ${{ inputs.policy-dir }}
+          POLICY_FILES: ${{ inputs.policy-files }}
+          EVAL_QUERY: ${{ inputs.eval-query }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.policy-dir }}" ]; then
-            POLICY_HOME="target/${{ inputs.policy-dir }}"
+          if [ -n "$POLICY_DIR" ]; then
+            POLICY_HOME="target/${POLICY_DIR}"
           else
             POLICY_HOME=".policy-src/policy"
           fi
           files=()
           while IFS= read -r f; do files+=("$POLICY_HOME/$f"); done \
-            < <(jq -r '.[]' <<< '${{ inputs.policy-files }}')
+            < <(jq -r '.[]' <<< "$POLICY_FILES")
           data_args=()
           for f in "${files[@]}"; do data_args+=(--data "$f"); done
           "$RUNNER_TEMP/opa" check --strict "${files[@]}"
           "$RUNNER_TEMP/opa" eval --format json \
             "${data_args[@]}" \
             --input policy-input.json \
-            '${{ inputs.eval-query }}' > eval-result.json
+            "$EVAL_QUERY" > eval-result.json
           python3 - <<'PY'
           import json, os
           result = json.load(open("eval-result.json"))
@@ -257,6 +268,8 @@ jobs:
 
       - name: Post the verdict comment
         if: inputs.pr-number != 0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
           marker="<!-- muse-policy-check -->"
@@ -280,12 +293,12 @@ jobs:
               fi
             fi
           } > comment.md
-          existing="$(gh api "repos/${{ github.repository }}/issues/${{ inputs.pr-number }}/comments" \
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
             --jq "[.[] | select(.body | contains(\"$marker\")) | .id] | first // empty")"
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@comment.md >/dev/null
           else
-            gh issue comment "${{ inputs.pr-number }}" --body-file comment.md
+            gh issue comment "${PR_NUMBER}" --body-file comment.md
           fi
 
       - name: Upload the policy report

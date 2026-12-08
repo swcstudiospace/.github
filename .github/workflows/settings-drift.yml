@@ -59,9 +59,13 @@ jobs:
           persist-credentials: false
 
       - name: Compare live settings against the baseline
+        env:
+          # Caller-supplied input reaches the shell only via env, never by
+          # expression interpolation into the script (review finding, PR #16).
+          INPUT_BASELINE_PATH: ${{ inputs.baseline-path }}
         run: |
           set -euo pipefail
-          BASELINE_PATH=".org-ci/${{ inputs.baseline-path }}" python3 - <<'PY'
+          BASELINE_PATH=".org-ci/${INPUT_BASELINE_PATH}" python3 - <<'PY'
           import json, os, subprocess
 
           def gh(*args, ok_rc=(0,)):

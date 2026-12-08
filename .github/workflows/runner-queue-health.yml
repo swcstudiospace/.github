@@ -58,13 +58,21 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, subprocess
+          import json, os, subprocess, sys
           from datetime import datetime, timezone, timedelta
 
+          api_failures, api_calls = [], 0
+
           def gh(path):
+              # None on failure, recorded in api_failures: an API failure
+              # (token scope, outage) must never masquerade as an empty,
+              # healthy queue (review finding, PR #16).
+              nonlocal api_calls
+              api_calls += 1
               out = subprocess.run(["gh", "api", path], capture_output=True, text=True)
               if out.returncode != 0:
-                  return {}
+                  api_failures.append({"path": path, "error": (out.stderr or "").strip().splitlines()[:1]})
+                  return None
               return json.loads(out.stdout) if out.stdout.strip() else {}
 
           def parse(ts):
@@ -78,7 +86,7 @@ jobs:
           for repo in repos:
               for status, thresh, kind in (("queued", q_thresh, "queued"), ("in_progress", s_thresh, "stuck")):
                   data = gh(f"repos/{repo}/actions/runs?status={status}&per_page=50")
-                  for run in data.get("workflow_runs", []):
+                  for run in (data or {}).get("workflow_runs", []):
                       created = parse(run["created_at"])
                       age = now - created if created else timedelta(0)
                       if age > thresh:
@@ -91,7 +99,7 @@ jobs:
               # time; use run_started_at when present (Actions API field).
               recent = gh(f"repos/{repo}/actions/runs?per_page=100&created=>{(now - timedelta(days=7)).date()}")
               waits_recent, waits_prior = [], []
-              for run in recent.get("workflow_runs", []):
+              for run in (recent or {}).get("workflow_runs", []):
                   started = parse(run.get("run_started_at"))
                   created = parse(run["created_at"])
                   if started and created:
@@ -107,8 +115,16 @@ jobs:
                   }
           growth_flags = {r: g for r, g in growth.items()
                           if g["mean_wait_prior_min"] > 0 and g["mean_wait_24h_min"] > 2 * g["mean_wait_prior_min"]}
+          for failure in api_failures:
+              print(f"::warning::GitHub API call failed: {failure['path']}: {failure['error']}")
+          if api_failures and len(api_failures) >= api_calls:
+              # Every call failed: the sweep saw nothing, so it must not
+              # report a healthy queue - fail loudly instead.
+              print("::error::all GitHub API calls failed; queue health is UNKNOWN, not healthy")
+              sys.exit(1)
           report = {"offenders": offenders, "growth": growth, "growth_flags": growth_flags,
-                    "repos": repos, "tripped": bool(offenders or growth_flags)}
+                    "repos": repos, "tripped": bool(offenders or growth_flags),
+                    "api_failures": api_failures}
           json.dump(report, open("runner-health.json", "w"), indent=2)
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write(f"tripped={'true' if report['tripped'] else 'false'}\n")

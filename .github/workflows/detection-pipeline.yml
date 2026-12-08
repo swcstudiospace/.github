@@ -172,6 +172,8 @@ jobs:
 
       - name: Post the coverage comment
         if: inputs.pr-number != 0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
           marker="<!-- muse-detection-pipeline -->"
@@ -179,12 +181,12 @@ jobs:
             echo "$marker"
             cat coverage-comment.md
           } > comment.md
-          existing="$(gh api "repos/${{ github.repository }}/issues/${{ inputs.pr-number }}/comments" \
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
             --jq "[.[] | select(.body | contains(\"$marker\")) | .id] | first // empty")"
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@comment.md >/dev/null
           else
-            gh issue comment "${{ inputs.pr-number }}" --body-file comment.md
+            gh issue comment "${PR_NUMBER}" --body-file comment.md
           fi
 
       - name: Upload pipeline reports + coverage layer
