@@ -1,0 +1,206 @@
+# Provenance Verify (reusable)
+#
+# What it does:
+#   Downloads the assets of a GitHub Release and verifies each artefact
+#   with `gh attestation verify`, which validates the signature and the
+#   certificate identity (including the signer workflow). Records a
+#   per-asset verdict, optionally opens ONE issue with the evidence
+#   table on any mismatch, and optionally fails the job.
+#
+# DESIGN.md section: §13.3 Release
+#
+# Claude/Det split:
+#   Det only - no Muse step and no Muse secret. All verdicts
+#   come from `gh attestation verify` exit codes and output.
+#
+# Guardrails:
+#   - Honest scope: assets that carry no attestation, or that the CLI
+#     cannot verify, are reported as "unverifiable", never as passed.
+#   - Attestation bundle assets (*.intoto.jsonl) themselves are listed
+#     but not treated as artefacts requiring their own attestation.
+#   - One deduped evidence issue per tag, not one per asset.
+name: Provenance Verify (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to verify
+        required: true
+        type: string
+      expected-workflow:
+        description: Workflow file name that should have produced the artefacts, e.g. release.yml
+        required: true
+        type: string
+      repository:
+        description: Repository in owner/name form (defaults to the caller repo)
+        required: false
+        default: ''
+        type: string
+      fail-on-mismatch:
+        description: Fail the job when any asset mismatches or is unverifiable
+        required: false
+        default: true
+        type: boolean
+      open-issue:
+        description: Open one evidence issue on mismatch
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      attestations: read
+    steps:
+      - name: Resolve target repository
+        env:
+          REPO_INPUT: ${{ inputs.repository }}
+          CALLER_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          repo="$REPO_INPUT"
+          if [ -z "$repo" ]; then
+            repo="$CALLER_REPO"
+          fi
+          { echo "REPO=$repo"; } >> "$GITHUB_ENV"
+          { echo "Target repo: $repo"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Inspect release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$REPO" \
+            --json assets,tagName,targetCommitish > release.json
+          cat release.json
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p artefacts
+          gh release download "$TAG" --repo "$REPO" --dir artefacts || true
+          ls -la artefacts
+
+      - name: Verify each artefact with gh attestation verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_WORKFLOW: ${{ inputs.expected-workflow }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, subprocess
+          expected = os.environ["EXPECTED_WORKFLOW"]
+          repo = os.environ["REPO"]
+          results = []
+          for path in sorted(glob.glob("artefacts/*")):
+              name = os.path.basename(path)
+              if name.endswith(".intoto.jsonl"):
+                  results.append({"asset": name, "verdict": "bundle",
+                                  "detail": "attestation bundle asset; not itself verified"})
+                  continue
+              # --signer-workflow is supported by recent gh; fall back without it.
+              cmd = ["gh", "attestation", "verify", path, "--repo", repo,
+                     "--signer-workflow", expected]
+              proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              detail = (proc.stdout + proc.stderr).strip()
+              unpinned = False
+              if proc.returncode != 0 and "unknown flag" in detail:
+                  proc = subprocess.run(["gh", "attestation", "verify", path, "--repo", repo],
+                                        capture_output=True, text=True, check=False)
+                  detail = (proc.stdout + proc.stderr).strip()
+                  unpinned = True
+              if proc.returncode == 0 and unpinned:
+                  # Cryptographically valid, but the signer workflow was
+                  # NOT checked (this gh lacks the flag): per the header
+                  # law that is "unverifiable", never "verified" - an
+                  # attestation from ANY workflow would otherwise pass
+                  # (review finding, PR #18).
+                  verdict = "unverifiable"
+                  detail += " (signer-workflow binding unproven: gh lacks --signer-workflow)"
+              else:
+                  verdict = "verified" if proc.returncode == 0 else "unverifiable"
+              results.append({"asset": name, "verdict": verdict, "detail": detail[:2000]})
+          non_bundle = [r for r in results if r["verdict"] != "bundle"]
+          # A release of only bundle assets has verified NOTHING: passing
+          # requires at least one verified artefact and no unverifiable
+          # non-bundle asset (review finding, PR #18).
+          passed = bool(non_bundle) and all(r["verdict"] == "verified" for r in non_bundle)
+          json.dump({"tag": os.environ.get("TAG", ""), "expected_workflow": expected,
+                     "assets": results, "passed": passed},
+                    open("provenance-result.json", "w", encoding="utf-8"), indent=2)
+          print(json.dumps(results, indent=2))
+          PY
+
+      - name: Open evidence issue on mismatch
+        if: ${{ inputs.open-issue }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open("provenance-result.json", encoding="utf-8"))
+          if data["passed"]:
+              sys.exit(0)
+          rows = ["| Asset | Verdict | Detail |", "|---|---|---|"]
+          for r in data["assets"]:
+              detail = r["detail"].replace("|", "\\|").replace("\n", " ")[:300]
+              rows.append(f"| {r['asset']} | {r['verdict']} | {detail} |")
+          body = ("Provenance verification failed for this release.\n\n"
+                  + "\n".join(rows)
+                  + "\n\nGenerated by provenance-verify (reusable).")
+          open("issue.md", "w", encoding="utf-8").write(body)
+          open("needs-issue.txt", "w", encoding="utf-8").write("yes")
+          PY
+          if [ -f needs-issue.txt ]; then
+            title="Provenance mismatch: ${TAG}"
+            existing="$(gh issue list --repo "$REPO" --state open --search "$title in:title" \
+              --json number --jq '.[0].number // empty')"
+            if [ -z "$existing" ]; then
+              gh issue create --repo "$REPO" --title "$title" --body-file issue.md
+            else
+              gh issue comment "$existing" --repo "$REPO" --body-file issue.md
+            fi
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Provenance Verify"
+            echo ""
+            echo '```json'
+            cat provenance-result.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: provenance-verify-${{ inputs.tag }}
+          path: |
+            provenance-result.json
+            release.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Enforce fail-on-mismatch
+        if: ${{ inputs.fail-on-mismatch }}
+        run: |
+          set -euo pipefail
+          python3 -c "import json,sys; sys.exit(0 if json.load(open('provenance-result.json'))['passed'] else 1)"

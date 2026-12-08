@@ -1,0 +1,315 @@
+# Coverage Delta Review (reusable)
+#
+# What it does:
+#   Computes the per-changed-file coverage delta between a base and a
+#   head coverage report, flags newly-added uncovered files on critical
+#   paths, posts the delta table as a marker comment on the PR, and -
+#   when Muse judges a gap material - opens a follow-up PR with the
+#   drafted test files (new files only).
+#
+# DESIGN.md section: §13.4 Quality
+#
+# Claude/Det split:
+#   Det  - Coverage parsing (org-json and lcov), delta computation,
+#          changed-file list, comment upsert, test-PR creation.
+#   Muse - Judgement: which gaps matter, and drafting tests for them.
+#          Mutations come only from validated verdict fields.
+#
+# Coverage input shape (org-json):
+#   {"files": {"path/to/file": {"lines": {"covered": 10, "total": 20}}}}
+#   With coverage-format=lcov the inputs are lcov tracefiles instead;
+#   callers convert other formats (cobertura etc.) to org-json first.
+#
+# Guardrails:
+#   - Drafted tests are applied as NEW files only; an existing path is
+#     skipped and noted, never overwritten.
+#   - The delta table is deterministic; Muse cannot edit its numbers.
+name: Coverage Delta Review (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      coverage-base-path:
+        description: Base coverage report path in the caller checkout
+        required: true
+        type: string
+      coverage-head-path:
+        description: Head coverage report path in the caller checkout
+        required: true
+        type: string
+      coverage-format:
+        description: 'Coverage format: org-json|lcov'
+        required: false
+        default: org-json
+        type: string
+      critical-path-glob:
+        description: JSON array of globs for critical paths, e.g. ["src/auth/**"]
+        required: false
+        default: '[]'
+        type: string
+      pr-number:
+        description: PR number to comment on
+        required: true
+        type: number
+      base-sha:
+        description: Base SHA for the changed-file diff
+        required: true
+        type: string
+      head-sha:
+        description: Head SHA for the changed-file diff
+        required: true
+        type: string
+      model:
+        description: Muse model id
+        required: false
+        default: muse-spark-1.3-contributor
+        type: string
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compute coverage delta
+        env:
+          BASE_PATH: ${{ inputs.coverage-base-path }}
+          HEAD_PATH: ${{ inputs.coverage-head-path }}
+          COVERAGE_FORMAT: ${{ inputs.coverage-format }}
+          CRITICAL_GLOBS: ${{ inputs.critical-path-glob }}
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          git diff --name-status "$BASE_SHA" "$HEAD_SHA" > changed.txt
+          python3 - <<'PY'
+          import fnmatch, json, os, subprocess
+          def load_org(path):
+              data = json.load(open(path, encoding="utf-8"))
+              return {k: (v["lines"]["covered"], v["lines"]["total"]) for k, v in data["files"].items()}
+          def load_lcov(path):
+              files, cur, covered, total = {}, None, 0, 0
+              for line in open(path, encoding="utf-8"):
+                  line = line.strip()
+                  if line.startswith("SF:"):
+                      cur, covered, total = line[3:], 0, 0
+                  elif line.startswith("DA:"):
+                      total += 1
+                      if int(line[3:].split(",")[1]) > 0:
+                          covered += 1
+                  elif line == "end_of_record" and cur:
+                      files[cur] = (covered, total)
+              return files
+          loader = load_lcov if os.environ["COVERAGE_FORMAT"] == "lcov" else load_org
+          base = loader(os.environ["BASE_PATH"])
+          head = loader(os.environ["HEAD_PATH"])
+          globs = json.loads(os.environ["CRITICAL_GLOBS"])
+          changed, added = [], set()
+          for line in open("changed.txt", encoding="utf-8"):
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) >= 2:
+                  changed.append(parts[-1])
+                  if parts[0].startswith("A"):
+                      added.add(parts[-1])
+          def pct(pair):
+              return round(100.0 * pair[0] / pair[1], 2) if pair and pair[1] else None
+          rows, critical_gaps = [], []
+          for path in sorted(set(changed)):
+              b, h = base.get(path), head.get(path)
+              row = {"file": path, "base_pct": pct(b), "head_pct": pct(h),
+                     "delta_pct": (round(pct(h) - pct(b), 2) if pct(b) is not None and pct(h) is not None else None),
+                     "critical": any(fnmatch.fnmatch(path, g) for g in globs)}
+              rows.append(row)
+              if path in added and row["critical"] and (h is None or pct(h) == 0.0):
+                  critical_gaps.append(path)
+          json.dump({"files": rows, "critical_gaps": critical_gaps},
+                    open("coverage-delta.json", "w", encoding="utf-8"), indent=2)
+          print(f"changed={len(rows)} critical_gaps={len(critical_gaps)}")
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          git diff "$BASE_SHA" "$HEAD_SHA" --stat > diff-stat.txt
+          python3 - <<'PY'
+          import json
+          delta = json.load(open("coverage-delta.json", encoding="utf-8"))
+          lines = [
+              "Judge which coverage gaps in this delta matter, especially critical paths.",
+              "For each material gap, draft a test file that covers the uncovered behaviour.",
+              'Return ONE JSON object, no prose outside it, with keys:',
+              '"assessment" (string), "material_gaps": list of',
+              '{"file": string, "reason": string, "test_path": string, "test_content": string}.',
+              "test_path must be a NEW test file path; do not target existing files.",
+              "", "DELTA:", json.dumps(delta),
+          ]
+          open("prompt.txt", "w", encoding="utf-8").write("\n".join(lines))
+          PY
+
+      - name: Run Muse
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt", encoding="utf-8").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end < start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              verdict = json.loads(raw[start:end + 1])
+          except json.JSONDecodeError as exc:
+              print(f"malformed JSON: {exc}"); sys.exit(1)
+          if not isinstance(verdict.get("assessment"), str):
+              print("missing assessment"); sys.exit(1)
+          if not isinstance(verdict.get("material_gaps"), list):
+              print("missing material_gaps list"); sys.exit(1)
+          for gap in verdict["material_gaps"]:
+              for key in ("file", "reason", "test_path", "test_content"):
+                  if key not in gap:
+                      print(f"gap missing key: {key}"); sys.exit(1)
+          json.dump(verdict, open("verdict.json", "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Post delta marker comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          delta = json.load(open("coverage-delta.json", encoding="utf-8"))
+          verdict = json.load(open("verdict.json", encoding="utf-8"))
+          rows = ["| File | Base % | Head % | Delta | Critical |", "|---|---|---|---|---|"]
+          for r in delta["files"]:
+              rows.append(f"| {r['file']} | {r['base_pct']} | {r['head_pct']} | {r['delta_pct']} | {r['critical']} |")
+          body = ("<!-- muse-coverage-delta -->\n## Coverage delta\n\n"
+                  + "\n".join(rows) + "\n\n" + verdict["assessment"] + "\n")
+          open("comment.md", "w", encoding="utf-8").write(body)
+          PY
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            --jq '[.[] | select(.body | contains("<!-- muse-coverage-delta -->"))][0].id // empty')"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/${existing}" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file comment.md
+          fi
+
+      - name: Open follow-up PR with drafted tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          verdict = json.load(open("verdict.json", encoding="utf-8"))
+          def test_path_ok(path):
+              """A model-proposed test path must be a NEW file in a
+              test-shaped location: confined to the repo, never under
+              .github/, and either inside a test directory or carrying a
+              test-shaped name - anything else lets the model create
+              arbitrary files (review finding, PR #18)."""
+              if not path or os.path.isabs(path):
+                  return False
+              parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+              if not parts or ".." in parts or parts[0] == ".github":
+                  return False
+              dirs, base = parts[:-1], parts[-1].lower()
+              if base.startswith(".") or "." not in base:
+                  return False
+              in_test_dir = any("test" in d.lower() or d.lower() in ("spec", "specs", "__tests__") for d in dirs)
+              test_name = base.startswith("test_") or ".test." in base or "_test." in base or ".spec." in base or base == "conftest.py"
+              return in_test_dir or test_name
+          written, skipped = [], []
+          for gap in verdict["material_gaps"]:
+              path = gap["test_path"]
+              if os.path.exists(path) or not test_path_ok(path):
+                  skipped.append(path); continue
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(gap["test_content"])
+              written.append(path)
+          open("written.txt", "w", encoding="utf-8").write("\n".join(written))
+          open("skipped.txt", "w", encoding="utf-8").write("\n".join(skipped))
+          print(f"written={written} skipped={skipped}")
+          PY
+          if [ -s written.txt ]; then
+            short="$(printf '%s' "$HEAD_SHA" | cut -c1-7)"
+            branch="muse/coverage-tests-${short}"
+            git config user.name "muse-ci"
+            git config user.email "muse-ci@users.noreply.github.com"
+            git checkout -B "$branch"
+            while IFS= read -r f; do git add "$f"; done < written.txt
+            git commit -m "test: drafted coverage tests for PR ${PR_NUMBER}"
+            git push --force-with-lease origin "$branch"
+            gh pr create --head "$branch" \
+              --title "Drafted tests for coverage gaps in #${PR_NUMBER}" \
+              --body "Tests drafted by coverage-delta-review for material gaps. New files only; skipped existing paths are listed in the workflow artifact." || true
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Coverage Delta Review"
+            echo ""
+            echo '```json'
+            cat coverage-delta.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: coverage-delta-review-${{ inputs.pr-number }}
+          path: |
+            coverage-delta.json
+            verdict.json
+            skipped.txt
+          retention-days: 30
+          if-no-files-found: warn

@@ -1,0 +1,420 @@
+# Flaky Test Quarantine (reusable)
+#
+# What it does:
+#   Computes flake statistics for the caller repo over a window, opens a
+#   tracking issue per quarantined test, and opens ONE quarantine PR that
+#   records the tests in .github/muse-quarantine.json with an expiry.
+#   When the caller also supplies a quarantine-command, that command (the
+#   repo owns its framework syntax) is run per test in the PR branch.
+#
+# DESIGN.md section: §13.4 Quality
+#
+# Claude/Det split:
+#   Det  - Statistics, expiry check, issue/PR creation, quarantine file.
+#   Muse - Rationale and diagnosis hypothesis per quarantined test only;
+#          the list of quarantined tests comes from the statistics.
+#
+# Honest statistic:
+#   Without a test-report artifact the signal is run-level: repeated runs
+#   of the same workflow on the same head SHA with differing conclusions,
+#   grouped by job name. Per-test granularity requires the repo's JUnit
+#   test-report artifact; when `test-report-artifact` is given, the
+#   latest artifacts in the window are parsed and per-test flake rates
+#   (fail in some runs, pass in others, same test id) are computed.
+#
+# Guardrails:
+#   - Never silent: every quarantine gets an issue and an expiry date.
+#   - The org does not guess framework skip syntax; framework is a label
+#     recorded in the quarantine file, the skip itself is the caller's
+#     quarantine-command.
+#   - Expired entries are surfaced: this run re-opens/updates a single
+#     `quarantine-expired` issue. CI failing on expiry is the adopting
+#     repo's own check, not this workflow's.
+name: Flaky Test Quarantine (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      days:
+        description: Lookback window in days
+        required: false
+        default: 14
+        type: number
+      min-runs:
+        description: Minimum runs/observations before a test can be flagged
+        required: false
+        default: 5
+        type: number
+      flake-threshold:
+        description: Flake rate threshold, 0 < x <= 1
+        required: false
+        default: 0.2
+        type: number
+      framework:
+        description: 'Test framework label: bun-test|pytest|dotnet|node|other'
+        required: false
+        default: other
+        type: string
+      quarantine-command:
+        description: Caller-owned command run per test id (env TEST_ID) in the PR branch; empty = file only
+        required: false
+        default: ''
+        type: string
+      test-report-artifact:
+        description: Name of the JUnit XML artifact uploaded by the repo CI; empty = run-level signal only
+        required: false
+        default: ''
+        type: string
+      quarantine-days:
+        description: Days until a new quarantine entry expires
+        required: false
+        default: 30
+        type: number
+      model:
+        description: Muse model id
+        required: false
+        default: muse-spark-1.3-contributor
+        type: string
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  quarantine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compute flake statistics and expiry check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days }}
+          MIN_RUNS: ${{ inputs.min-runs }}
+          FLAKE_THRESHOLD: ${{ inputs.flake-threshold }}
+          TEST_REPORT_ARTIFACT: ${{ inputs.test-report-artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          if [ -n "$TEST_REPORT_ARTIFACT" ]; then
+            gh api "repos/${{ github.repository }}/actions/artifacts?name=${TEST_REPORT_ARTIFACT}&per_page=30" \
+              --jq '.artifacts[] | select(.expired == false) | .id' > artifact-ids.txt || true
+            while IFS= read -r aid; do
+              [ -n "$aid" ] || continue
+              gh api "repos/${{ github.repository }}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
+            done < artifact-ids.txt
+            python3 - <<'PY'
+          import glob, pathlib, zipfile
+          for z in glob.glob("reports/*.zip"):
+              # Safe extraction: artifact zips are downloaded content, so
+              # every member is resolved and confined to the destination
+              # (extractall would honour ../ members - ZipSlip; review
+              # finding, PR #18).
+              dest = pathlib.Path("reports") / pathlib.Path(z).stem
+              dest.mkdir(parents=True, exist_ok=True)
+              root = dest.resolve()
+              try:
+                  with zipfile.ZipFile(z) as zf:
+                      for member in zf.infolist():
+                          target = (root / member.filename).resolve()
+                          if not target.is_relative_to(root):
+                              print(f"skip member escaping destination in {z}: {member.filename}")
+                              continue
+                          if member.is_dir():
+                              target.mkdir(parents=True, exist_ok=True)
+                          else:
+                              target.parent.mkdir(parents=True, exist_ok=True)
+                              target.write_bytes(zf.read(member))
+              except Exception as exc:
+                  print(f"skip {z}: {exc}")
+          PY
+          fi
+          python3 - <<'PY'
+          import collections, datetime, glob, json, os
+          import xml.etree.ElementTree as ET
+          threshold = float(os.environ["FLAKE_THRESHOLD"])
+          min_runs = int(float(os.environ["MIN_RUNS"]))
+          # Per-test path from JUnit histories.
+          outcomes = collections.defaultdict(list)  # test -> [pass/fail]
+          for path in glob.glob("reports/**/*.xml", recursive=True):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception:
+                  continue
+              for case in root.iter("testcase"):
+                  tid = f"{case.get('classname', '')}::{case.get('name', '')}"
+                  failed = case.find("failure") is not None or case.find("error") is not None
+                  outcomes[tid].append("fail" if failed else "pass")
+          flagged = []
+          for tid, obs in sorted(outcomes.items()):
+              if len(obs) < min_runs:
+                  continue
+              fails = obs.count("fail")
+              rate = fails / len(obs)
+              intermittent = 0 < fails < len(obs)
+              if intermittent and rate >= threshold:
+                  flagged.append({"test": tid, "runs": len(obs), "fails": fails,
+                                  "flake_rate": round(rate, 4), "source": "junit"})
+          # Expired entries already in the quarantine file.
+          expired = []
+          qpath = ".github/muse-quarantine.json"
+          today = datetime.date.today().isoformat()
+          if os.path.exists(qpath):
+              try:
+                  data = json.load(open(qpath, encoding="utf-8"))
+                  expired = [e for e in data.get("quarantined", []) if e.get("expiry", "9999") < today]
+              except Exception:
+                  expired = []
+          json.dump({"flagged": flagged, "expired": expired,
+                     "per_test_available": bool(outcomes)},
+                    open("flake-stats.json", "w", encoding="utf-8"), indent=2)
+          print(f"flagged={len(flagged)} expired={len(expired)} per_test={bool(outcomes)}")
+          PY
+
+      - name: Collect run-level flake signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          set -euo pipefail
+          since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+          gh api "repos/${{ github.repository }}/actions/runs?created=>=${since}&per_page=100" \
+            --jq '[.workflow_runs[] | {workflow: .name, head: .head_sha, conclusion: .conclusion}]' \
+            > runs.json || echo '[]' > runs.json
+          python3 - <<'PY'
+          import collections, json
+          runs = json.load(open("runs.json", encoding="utf-8"))
+          groups = collections.defaultdict(set)
+          counts = collections.Counter()
+          for r in runs:
+              key = (r["workflow"], r["head"])
+              if r["conclusion"]:
+                  groups[key].add(r["conclusion"])
+                  counts[key] += 1
+          mixed = [{"workflow": k[0], "head": k[1], "conclusions": sorted(v), "runs": counts[k]}
+                   for k, v in groups.items() if len(v) > 1]
+          stats = json.load(open("flake-stats.json", encoding="utf-8"))
+          stats["run_level_mixed_heads"] = mixed
+          json.dump(stats, open("flake-stats.json", "w", encoding="utf-8"), indent=2)
+          print(f"mixed-head groups={len(mixed)}")
+          PY
+
+      - name: Surface expired quarantines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          stats = json.load(open("flake-stats.json", encoding="utf-8"))
+          if not stats["expired"]:
+              raise SystemExit(0)
+          lines = ["Expired quarantine entries still present in .github/muse-quarantine.json:", ""]
+          for e in stats["expired"]:
+              lines.append(f"- {e.get('test')} (expired {e.get('expiry')}, issue {e.get('issue')})")
+          open("expired.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          PY
+          if [ -f expired.md ]; then
+            existing="$(gh issue list --state open --search "quarantine-expired in:title" \
+              --json number --jq '.[0].number // empty')"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body-file expired.md
+            else
+              gh issue create --title "quarantine-expired: entries past expiry" \
+                --label flake-quarantine --body-file expired.md || \
+              gh issue create --title "quarantine-expired: entries past expiry" --body-file expired.md
+            fi
+          fi
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          stats = json.load(open("flake-stats.json", encoding="utf-8"))
+          lines = [
+              "For each flagged test below, write a quarantine rationale and a diagnosis hypothesis.",
+              "Do NOT add or remove tests; the flagged list is deterministic and final.",
+              'Return ONE JSON object, no prose outside it, with key "rationales":',
+              'a list of {"test": string, "rationale": string, "hypothesis": string}.',
+              "", "FLAGGED:", json.dumps(stats["flagged"]),
+          ]
+          open("prompt.txt", "w", encoding="utf-8").write("\n".join(lines))
+          PY
+
+      - name: Run Muse
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt", encoding="utf-8").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end < start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              verdict = json.loads(raw[start:end + 1])
+          except json.JSONDecodeError as exc:
+              print(f"malformed JSON: {exc}"); sys.exit(1)
+          if not isinstance(verdict.get("rationales"), list):
+              print("missing rationales list"); sys.exit(1)
+          flagged = {f["test"] for f in json.load(open("flake-stats.json", encoding="utf-8"))["flagged"]}
+          got = {r.get("test") for r in verdict["rationales"]}
+          if got - flagged:
+              print(f"model invented tests, fail closed: {sorted(got - flagged)}"); sys.exit(1)
+          json.dump(verdict, open("verdict.json", "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Open tracking issues and quarantine PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRAMEWORK: ${{ inputs.framework }}
+          QUARANTINE_COMMAND: ${{ inputs.quarantine-command }}
+          QUARANTINE_DAYS: ${{ inputs.quarantine-days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+          stats = json.load(open("flake-stats.json", encoding="utf-8"))
+          if not stats["flagged"]:
+              print("nothing to quarantine"); raise SystemExit(0)
+          rationales = {r["test"]: r for r in json.load(open("verdict.json", encoding="utf-8"))["rationales"]}
+          expiry = (datetime.date.today() + datetime.timedelta(days=int(float(os.environ["QUARANTINE_DAYS"])))).isoformat()
+          qpath = ".github/muse-quarantine.json"
+          data = {"quarantined": []}
+          if os.path.exists(qpath):
+              data = json.load(open(qpath, encoding="utf-8"))
+          known = {e["test"] for e in data.get("quarantined", [])}
+          # Dedupe: a flagged test with an OPEN tracking issue reuses it -
+          # re-running this workflow must not open a fresh issue per test
+          # per run (review finding, PR #18).
+          listed = subprocess.run(["gh", "issue", "list", "--label", "flake-quarantine",
+                                   "--state", "open", "--json", "title,number"],
+                                  capture_output=True, text=True, check=False)
+          open_issues = {}
+          if listed.returncode == 0:
+              try:
+                  open_issues = {i["title"]: str(i["number"]) for i in json.loads(listed.stdout or "[]")}
+              except (json.JSONDecodeError, KeyError, TypeError):
+                  open_issues = {}
+          def porcelain_paths():
+              out = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, check=False)
+              paths = set()
+              for line in out.stdout.splitlines():
+                  p = line[3:]
+                  if " -> " in p:
+                      p = p.split(" -> ")[-1]
+                  paths.add(p.strip('"'))
+              return paths
+          before_paths = porcelain_paths()
+          branch_needed = False
+          for item in stats["flagged"]:
+              test = item["test"]
+              r = rationales.get(test, {})
+              body = (f"Flake rate {item['flake_rate']} over {item['runs']} runs.\n\n"
+                      f"Rationale: {r.get('rationale', 'see flake-stats artifact')}\n\n"
+                      f"Hypothesis: {r.get('hypothesis', 'not provided')}\n\nExpiry: {expiry}\n")
+              open("issue-body.md", "w", encoding="utf-8").write(body)
+              title = f"flake-quarantine: {test}"
+              if title in open_issues:
+                  number = open_issues[title]
+              else:
+                  out = subprocess.run(["gh", "issue", "create", "--title", title,
+                                        "--label", "flake-quarantine", "--body-file", "issue-body.md"],
+                                       capture_output=True, text=True, check=False)
+                  url = out.stdout.strip()
+                  number = url.rstrip("/").split("/")[-1] if url else ""
+              if test not in known:
+                  data.setdefault("quarantined", []).append(
+                      {"test": test, "issue": number, "expiry": expiry,
+                       "framework": os.environ["FRAMEWORK"], "flake_rate": item["flake_rate"]})
+                  branch_needed = True
+                  cmd = os.environ.get("QUARANTINE_COMMAND", "")
+                  if cmd:
+                      env = dict(os.environ, TEST_ID=test)
+                      subprocess.run(cmd, shell=True, env=env, check=False)
+          os.makedirs(".github", exist_ok=True)
+          json.dump(data, open(qpath, "w", encoding="utf-8"), indent=2)
+          open("branch-needed.txt", "w", encoding="utf-8").write("yes" if branch_needed else "")
+          # The quarantine PR stages the quarantine JSON plus exactly the
+          # paths the caller-owned quarantine-command changed - never
+          # git add -A (which would commit any unintended side effect),
+          # and never a path under .github/workflows/ (review finding,
+          # PR #18).
+          scratch = {"issue-body.md", "branch-needed.txt", "stage-paths.txt", qpath}
+          changed = porcelain_paths() - before_paths - scratch
+          refused = sorted(p for p in changed if p.startswith(".github/workflows/"))
+          stageable = sorted(p for p in changed if not p.startswith(".github/workflows/"))
+          if refused:
+              print(f"quarantine-command changed workflow files, NOT staged: {refused}")
+          open("stage-paths.txt", "w", encoding="utf-8").write("\n".join(stageable))
+          PY
+          if [ -s branch-needed.txt ]; then
+            branch="muse/flaky-quarantine-$(date +%Y%m%d)"
+            git config user.name "muse-ci"
+            git config user.email "muse-ci@users.noreply.github.com"
+            git checkout -B "$branch"
+            git add .github/muse-quarantine.json
+            while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
+            git commit -m "chore: quarantine flaky tests"
+            git push --force-with-lease origin "$branch"
+            gh pr create --head "$branch" --title "Quarantine flaky tests" \
+              --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry." || true
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Flaky Test Quarantine"
+            echo ""
+            echo '```json'
+            cat flake-stats.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: flaky-test-quarantine
+          path: |
+            flake-stats.json
+            verdict.json
+          retention-days: 30
+          if-no-files-found: warn

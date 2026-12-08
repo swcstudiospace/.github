@@ -1,0 +1,265 @@
+# Performance Regression Watch (reusable)
+#
+# What it does:
+#   Averages per-benchmark baselines from recent successful main runs of
+#   the caller's benchmark workflow, compares the current run's results
+#   file against them, asks Muse to assess plausibility (noise vs real
+#   regression, and which change in the range plausibly caused it), and
+#   opens ONE deduped issue per regression event. No issue is opened
+#   when everything is within threshold.
+#
+# DESIGN.md section: §13.4 Quality
+#
+# Claude/Det split:
+#   Det  - Artifact download, baseline averaging, threshold comparison,
+#          issue dedupe and creation.
+#   Muse - Plausibility assessment only; the regression list and the
+#          numbers are deterministic and cannot be edited by the model.
+#
+# Benchmark results shape (both baseline artifacts and current file):
+#   {"benchmarks": [{"name": "bench_x", "value": 12.3, "unit": "ms"}]}
+#   Direction is not assumed: a change whose absolute percent movement
+#   exceeds the threshold is flagged; Muse's assessment and the issue
+#   state the direction so a human judges whether it is a regression.
+#
+# Guardrails:
+#   - Dedupe by marker title prefix: an open issue for the same
+#     benchmark + workflow is commented on, not duplicated.
+#   - Baselines come only from successful main runs.
+name: Performance Regression Watch (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      benchmark-artifact:
+        description: Name of the artifact the caller benchmark job uploads
+        required: true
+        type: string
+      current-results-path:
+        description: Path (in the caller checkout) to the current results JSON
+        required: true
+        type: string
+      baseline-window:
+        description: Number of past successful main runs to average
+        required: false
+        default: 10
+        type: number
+      threshold-percent:
+        description: Percent movement beyond which a benchmark is flagged
+        required: false
+        default: 10
+        type: number
+      workflow-file:
+        description: Benchmark workflow file name in the caller repo, e.g. bench.yml
+        required: true
+        type: string
+      model:
+        description: Muse model id
+        required: false
+        default: muse-spark-1.3-contributor
+        type: string
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download baseline artifacts and compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_ARTIFACT: ${{ inputs.benchmark-artifact }}
+          CURRENT_PATH: ${{ inputs.current-results-path }}
+          BASELINE_WINDOW: ${{ inputs.baseline-window }}
+          THRESHOLD: ${{ inputs.threshold-percent }}
+          WORKFLOW_FILE: ${{ inputs.workflow-file }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/actions/workflows/${WORKFLOW_FILE}/runs?branch=main&status=success&per_page=${BASELINE_WINDOW}" \
+            --jq '.workflow_runs[].id' > run-ids.txt || true
+          mkdir -p baselines
+          idx=0
+          while IFS= read -r rid; do
+            [ -n "$rid" ] || continue
+            idx=$((idx + 1))
+            mkdir -p "baselines/${idx}"
+            gh run download "$rid" --name "$BENCH_ARTIFACT" --dir "baselines/${idx}" || true
+          done < run-ids.txt
+          python3 - <<'PY'
+          import collections, glob, json, os
+          def load(path):
+              try:
+                  data = json.load(open(path, encoding="utf-8"))
+                  return {b["name"]: float(b["value"]) for b in data.get("benchmarks", [])}
+              except Exception:
+                  return {}
+          samples = collections.defaultdict(list)
+          for path in glob.glob("baselines/**/*.json", recursive=True):
+              for name, value in load(path).items():
+                  samples[name].append(value)
+          baselines = {n: sum(v) / len(v) for n, v in samples.items() if v}
+          current = load(os.environ["CURRENT_PATH"])
+          threshold = float(os.environ["THRESHOLD"])
+          regressions = []
+          for name, value in sorted(current.items()):
+              base = baselines.get(name)
+              if not base:
+                  continue
+              pct = (value - base) / base * 100.0
+              if abs(pct) > threshold:
+                  regressions.append({"benchmark": name, "baseline_avg": round(base, 4),
+                                      "current": value, "change_percent": round(pct, 2),
+                                      "samples": len(samples[name])})
+          json.dump({"baselines": baselines, "regressions": regressions},
+                    open("regressions.json", "w", encoding="utf-8"), indent=2)
+          print(f"regressions={len(regressions)}")
+          PY
+
+      - name: Collect commit range for assessment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          gh api "repos/${{ github.repository }}/compare/HEAD~1...${head_sha}" \
+            --jq '[.commits[] | {sha: .sha, message: .commit.message}]' \
+            > commits.json || echo '[]' > commits.json
+          git log --oneline -20 > recent-commits.txt
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          data = json.load(open("regressions.json", encoding="utf-8"))
+          commits = open("recent-commits.txt", encoding="utf-8").read()
+          lines = [
+              "Assess each flagged benchmark movement: plausible noise or a real regression?",
+              "Name the commit in the range that most plausibly caused a real regression, if any.",
+              "Do NOT add or remove flagged benchmarks; the list is deterministic.",
+              'Return ONE JSON object, no prose outside it, with key "assessments":',
+              'a list of {"benchmark": string, "plausibility": "noise"|"likely-real"|"uncertain",',
+              '"suspect_commit": string, "rationale": string}.',
+              "", "REGRESSIONS:", json.dumps(data["regressions"]),
+              "", "RECENT COMMITS:", commits,
+          ]
+          open("prompt.txt", "w", encoding="utf-8").write("\n".join(lines))
+          PY
+
+      - name: Run Muse
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt", encoding="utf-8").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end < start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              verdict = json.loads(raw[start:end + 1])
+          except json.JSONDecodeError as exc:
+              print(f"malformed JSON: {exc}"); sys.exit(1)
+          if not isinstance(verdict.get("assessments"), list):
+              print("missing assessments list"); sys.exit(1)
+          flagged = {r["benchmark"] for r in json.load(open("regressions.json", encoding="utf-8"))["regressions"]}
+          got = {a.get("benchmark") for a in verdict["assessments"]}
+          if got - flagged:
+              print(f"model invented benchmarks, fail closed: {sorted(got - flagged)}"); sys.exit(1)
+          json.dump(verdict, open("verdict.json", "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Open or update regression issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_FILE: ${{ inputs.workflow-file }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          data = json.load(open("regressions.json", encoding="utf-8"))
+          if not data["regressions"]:
+              print("within threshold; no issue"); raise SystemExit(0)
+          verdict = {a["benchmark"]: a for a in json.load(open("verdict.json", encoding="utf-8"))["assessments"]}
+          rows = ["| Benchmark | Baseline avg | Current | Change % | Plausibility | Suspect |",
+                  "|---|---|---|---|---|---|"]
+          for r in data["regressions"]:
+              a = verdict.get(r["benchmark"], {})
+              rows.append(f"| {r['benchmark']} | {r['baseline_avg']} | {r['current']} | "
+                          f"{r['change_percent']} | {a.get('plausibility', '')} | {a.get('suspect_commit', '')} |")
+          notes = "\n".join(f"- {k}: {v.get('rationale', '')}" for k, v in verdict.items())
+          open("issue.md", "w", encoding="utf-8").write(
+              "Performance movement beyond threshold.\n\n" + "\n".join(rows) + "\n\n" + notes + "\n")
+          open("needs-issue.txt", "w", encoding="utf-8").write("yes")
+          PY
+          if [ -f needs-issue.txt ]; then
+            names="$(python3 -c "import json; print(','.join(r['benchmark'] for r in json.load(open('regressions.json'))['regressions']))")"
+            title="perf-regression: ${WORKFLOW_FILE}: ${names}"
+            existing="$(gh issue list --state open --search "$title in:title" \
+              --json number --jq '.[0].number // empty')"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body-file issue.md
+            else
+              gh issue create --title "$title" --body-file issue.md
+            fi
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Performance Regression Watch"
+            echo ""
+            echo '```json'
+            cat regressions.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: performance-regression-watch
+          path: |
+            regressions.json
+            verdict.json
+          retention-days: 30
+          if-no-files-found: warn

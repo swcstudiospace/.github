@@ -1,0 +1,299 @@
+# Test Gap Hunter (reusable)
+#
+# What it does:
+#   Inspects a merged range, finds source files that changed with no
+#   corresponding test change and no existing test file matching the
+#   source stem, asks Muse to draft characterisation tests for the
+#   top gaps, and opens ONE PR adding those tests as new files.
+#
+# DESIGN.md section: §13.4 Quality
+#
+# Claude/Det split:
+#   Det  - Changed-file computation, gap heuristic, PR creation.
+#   Muse - Drafting characterisation tests only, for gaps the
+#          deterministic step selected. Mutations come only from
+#          validated verdict fields, applied as new files only.
+#
+# Heuristic (documented as heuristic):
+#   A source file is a gap when (a) no test file changed in the range,
+#   and (b) no existing file matching the test globs shares the source
+#   file's stem (e.g. foo.ts vs foo.test.ts / test_foo.py). This misses
+#   indirect coverage through integration tests; the Review gate, not
+#   this workflow, is the judge of sufficiency.
+#
+# Guardrails:
+#   - Characterisation law: drafted tests pin CURRENT behaviour, are
+#     labelled as characterisation tests in a header comment, and must
+#     not change behaviour. The PR body states this for the Review gate.
+#   - New files only: an existing path in the verdict is skipped.
+name: Test Gap Hunter (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Base SHA of the merged range
+        required: true
+        type: string
+      head-sha:
+        description: Head SHA of the merged range
+        required: true
+        type: string
+      min-changed-lines:
+        description: Minimum changed lines for a source file to count as a gap candidate
+        required: false
+        default: 200
+        type: number
+      test-glob:
+        description: JSON array of globs identifying test files
+        required: true
+        type: string
+      source-glob:
+        description: JSON array of globs identifying source files
+        required: true
+        type: string
+      max-gaps:
+        description: Maximum gaps Muse drafts tests for
+        required: false
+        default: 3
+        type: number
+      model:
+        description: Muse model id
+        required: false
+        default: muse-spark-1.3-contributor
+        type: string
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  hunt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Compute gaps deterministically
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          MIN_LINES: ${{ inputs.min-changed-lines }}
+          TEST_GLOB: ${{ inputs.test-glob }}
+          SOURCE_GLOB: ${{ inputs.source-glob }}
+          MAX_GAPS: ${{ inputs.max-gaps }}
+        run: |
+          set -euo pipefail
+          git diff --numstat "$BASE_SHA" "$HEAD_SHA" > numstat.txt
+          git ls-files > all-files.txt
+          python3 - <<'PY'
+          import fnmatch, json, os, pathlib
+          test_globs = json.loads(os.environ["TEST_GLOB"])
+          source_globs = json.loads(os.environ["SOURCE_GLOB"])
+          min_lines = int(float(os.environ["MIN_LINES"]))
+          max_gaps = int(float(os.environ["MAX_GAPS"]))
+          def matches(path, globs):
+              return any(fnmatch.fnmatch(path, g) for g in globs)
+          all_files = [l.strip() for l in open("all-files.txt", encoding="utf-8") if l.strip()]
+          test_files = [f for f in all_files if matches(f, test_globs)]
+          test_stems = {pathlib.Path(f).stem.replace(".test", "").replace("test_", "").replace("_test", "")
+                        for f in test_files}
+          changed_tests, changed_sources = set(), []
+          for line in open("numstat.txt", encoding="utf-8"):
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) != 3:
+                  continue
+              added, deleted, path = parts
+              lines = (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+              if matches(path, test_globs):
+                  changed_tests.add(pathlib.Path(path).stem.replace(".test", "").replace("test_", "").replace("_test", ""))
+              elif matches(path, source_globs):
+                  changed_sources.append({"file": path, "changed_lines": lines})
+          gaps = []
+          for src in changed_sources:
+              stem = pathlib.Path(src["file"]).stem
+              if src["changed_lines"] < min_lines:
+                  continue
+              if stem in changed_tests or stem in test_stems:
+                  continue
+              gaps.append(src)
+          gaps.sort(key=lambda g: g["changed_lines"], reverse=True)
+          gaps = gaps[:max_gaps]
+          json.dump({"gaps": gaps, "changed_sources": changed_sources},
+                    open("gaps.json", "w", encoding="utf-8"), indent=2)
+          print(f"gaps={len(gaps)}")
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        env:
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          gaps = json.load(open("gaps.json", encoding="utf-8"))["gaps"]
+          head_sha = os.environ["HEAD_SHA"]
+          # Sources are read at the HEAD revision via git show: reading
+          # the working tree would analyse whatever the checkout happens
+          # to hold, not the change under review (review finding,
+          # PR #18).
+          def show(path):
+              if not re.fullmatch(r"[0-9a-f]{7,64}", head_sha or ""):
+                  return ""
+              if path.startswith(("/", "-")) or ".." in path.split("/"):
+                  return ""
+              out = subprocess.run(["git", "show", f"{head_sha}:{path}"],
+                                   capture_output=True, text=True, check=False)
+              return out.stdout[:20000] if out.returncode == 0 else ""
+          sources = {}
+          for gap in gaps:
+              sources[gap["file"]] = show(gap["file"])
+          lines = [
+              "Draft CHARACTERISATION tests for each gap file below.",
+              "Characterisation law: tests must assert what the code does TODAY,",
+              "pinning current behaviour including quirks. No behaviour change.",
+              "Each test file must start with a header comment labelling it a",
+              "characterisation test pinning current behaviour.",
+              'Return ONE JSON object, no prose outside it, with key "tests":',
+              'a list of {"source_file": string, "test_path": string, "test_content": string}.',
+              "test_path must be a NEW file path; do not target existing files.",
+              "", "GAPS AND SOURCES:", json.dumps({"gaps": gaps, "sources": sources}),
+          ]
+          open("prompt.txt", "w", encoding="utf-8").write("\n".join(lines))
+          PY
+
+      - name: Run Muse
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt", encoding="utf-8").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end < start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              verdict = json.loads(raw[start:end + 1])
+          except json.JSONDecodeError as exc:
+              print(f"malformed JSON: {exc}"); sys.exit(1)
+          if not isinstance(verdict.get("tests"), list):
+              print("missing tests list"); sys.exit(1)
+          gaps = {g["file"] for g in json.load(open("gaps.json", encoding="utf-8"))["gaps"]}
+          for item in verdict["tests"]:
+              for key in ("source_file", "test_path", "test_content"):
+                  if key not in item:
+                      print(f"test entry missing key: {key}"); sys.exit(1)
+              if item["source_file"] not in gaps:
+                  print(f"model drafted for non-gap file, fail closed: {item['source_file']}"); sys.exit(1)
+              if "characterisation" not in item["test_content"].lower():
+                  print(f"test for {item['source_file']} lacks characterisation label"); sys.exit(1)
+          json.dump(verdict, open("verdict.json", "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Open PR with drafted tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          verdict = json.load(open("verdict.json", encoding="utf-8"))
+          def test_path_ok(path):
+              """A model-proposed test path must be a NEW file in a
+              test-shaped location: confined to the repo, never under
+              .github/, and either inside a test directory or carrying a
+              test-shaped name - anything else lets the model create
+              arbitrary files (review finding, PR #18)."""
+              if not path or os.path.isabs(path):
+                  return False
+              parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+              if not parts or ".." in parts or parts[0] == ".github":
+                  return False
+              dirs, base = parts[:-1], parts[-1].lower()
+              if base.startswith(".") or "." not in base:
+                  return False
+              in_test_dir = any("test" in d.lower() or d.lower() in ("spec", "specs", "__tests__") for d in dirs)
+              test_name = base.startswith("test_") or ".test." in base or "_test." in base or ".spec." in base or base == "conftest.py"
+              return in_test_dir or test_name
+          written, skipped = [], []
+          for item in verdict["tests"]:
+              path = item["test_path"]
+              if os.path.exists(path) or not test_path_ok(path):
+                  skipped.append(path); continue
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(item["test_content"])
+              written.append(path)
+          open("written.txt", "w", encoding="utf-8").write("\n".join(written))
+          open("skipped.txt", "w", encoding="utf-8").write("\n".join(skipped))
+          print(f"written={written} skipped={skipped}")
+          PY
+          if [ -s written.txt ]; then
+            short="$(printf '%s' "$HEAD_SHA" | cut -c1-7)"
+            branch="muse/test-gaps-${short}"
+            git config user.name "muse-ci"
+            git config user.email "muse-ci@users.noreply.github.com"
+            git checkout -B "$branch"
+            while IFS= read -r f; do git add "$f"; done < written.txt
+            git commit -m "test: characterisation tests for uncovered changes"
+            git push --force-with-lease origin "$branch"
+            gh pr create --head "$branch" --title "Characterisation tests: ${short}" \
+              --body "These are CHARACTERISATION tests pinning current behaviour, drafted by test-gap-hunter for source files changed without tests. They assert what the code does today; the Review gate scores them. New files only." || true
+          fi
+
+      - name: Write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Test Gap Hunter"
+            echo ""
+            echo '```json'
+            cat gaps.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-gap-hunter-${{ inputs.head-sha }}
+          path: |
+            gaps.json
+            verdict.json
+            skipped.txt
+          retention-days: 30
+          if-no-files-found: warn
