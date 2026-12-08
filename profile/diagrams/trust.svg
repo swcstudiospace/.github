@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" role="img" aria-label="Why it can be trusted">
+<rect width="960" height="430" fill="#FFFFFF"/>
+<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
+<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
+<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
+<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Why it can be trusted</text>
+<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">The stack&#x27;s honesty machinery — the parts that make &#x27;done&#x27; mean done</text>
+<rect x="28" y="110" width="292" height="104" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="174.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Receipts or it didn&#x27;t happen</text>
+<text x="174.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">PD-1: every claim cites a</text>
+<text x="174.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">command + exit code</text>
+<rect x="336" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">No weakened gates</text>
+<text x="482.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">PD-3: fix at the root;</text>
+<text x="482.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">never soften a check</text>
+<rect x="644" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Human gates stay human</text>
+<text x="790.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">merges, licenses, live</text>
+<text x="790.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">money, first anchors</text>
+<rect x="28" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="174.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Fail-closed by default</text>
+<text x="174.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">unconfigured = refused,</text>
+<text x="174.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">with the reason named</text>
+<rect x="336" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Honest scorecards</text>
+<text x="482.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">built ≠ wired ≠ live,</text>
+<text x="482.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">stated distinctly, always</text>
+<rect x="644" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Secrets never move</text>
+<text x="790.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">credentials stay on the</text>
+<text x="790.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">VPS; referenced by name</text>
+</svg>

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" role="img" aria-label="The GSPL Loop">
+<rect width="960" height="430" fill="#FFFFFF"/>
+<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
+<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
+<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
+<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">The GSPL Loop</text>
+<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Graph State Phase Loops: every programme is a finite-state machine walked phase by phase, gate by gate</text>
+<rect x="28" y="150" width="140" height="96" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="98.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">1 · Uplift</text>
+<text x="98.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">prompt → XML spec</text>
+<text x="98.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">+ Graph of Thought</text>
+<line x1="168" y1="198" x2="180" y2="198" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="180" y="150" width="140" height="96" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="250.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">2 · Decompose</text>
+<text x="250.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">phases + plans</text>
+<text x="250.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">tracked issues</text>
+<line x1="320" y1="198" x2="332" y2="198" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="332" y="150" width="140" height="96" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="402.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">3 · Execute</text>
+<text x="402.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">poteto-mode inside</text>
+<text x="402.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">each plan</text>
+<line x1="472" y1="198" x2="484" y2="198" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="484" y="150" width="140" height="96" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="554.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">4 · Verify</text>
+<text x="554.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">tests · receipts</text>
+<text x="554.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">exit codes, not claims</text>
+<line x1="624" y1="198" x2="636" y2="198" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="636" y="150" width="140" height="96" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="706.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">5 · Gate</text>
+<text x="706.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">review 5/5 + green CI</text>
+<text x="706.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">or a human gate</text>
+<line x1="776" y1="198" x2="788" y2="198" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="788" y="150" width="140" height="96" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="858.0" y="174" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">6 · Record</text>
+<text x="858.0" y="194" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">memory + ledger</text>
+<text x="858.0" y="210" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">state for the next loop</text>
+<line x1="884" y1="246" x2="884" y2="300" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="884" y1="300" x2="96" y2="300" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="96" y1="300" x2="96" y2="246" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="480" y="292" font-size="12" fill="#047857" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">the loop repeats per phase — state lives in files and ledgers, never in conversation memory</text>
+<text x="480" y="352" font-size="12.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Fail-closed throughout: a red gate stops the loop; nothing is weakened to pass (PD-3). Human gates stay human.</text>
+</svg>

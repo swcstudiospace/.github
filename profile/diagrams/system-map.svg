@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-label="System map — how it all works together">
+<rect width="960" height="520" fill="#FFFFFF"/>
+<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
+<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
+<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
+<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">System map — how it all works together</text>
+<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">A task&#x27;s-eye view of the whole stack, end to end</text>
+<rect x="28" y="100" width="200" height="84" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="128.0" y="124" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Operator (Ove)</text>
+<text x="128.0" y="144" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">briefs, decisions,</text>
+<text x="128.0" y="160" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">human gates</text>
+<rect x="268" y="100" width="200" height="84" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="368.0" y="124" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Ultrathink</text>
+<text x="368.0" y="144" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">uplift → spec + graph</text>
+<text x="368.0" y="160" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">phases materialised</text>
+<rect x="508" y="100" width="200" height="84" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="608.0" y="124" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">GSD + poteto</text>
+<text x="608.0" y="144" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">outer loop / execution</text>
+<text x="608.0" y="160" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">in the VPS codebases</text>
+<rect x="748" y="100" width="184" height="84" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="840.0" y="124" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Realm sandboxes</text>
+<text x="840.0" y="144" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">one per project</text>
+<text x="840.0" y="160" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">where code runs</text>
+<line x1="228" y1="142" x2="268" y2="142" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="468" y1="142" x2="508" y2="142" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="708" y1="142" x2="748" y2="142" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="268" y="250" width="200" height="84" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="368.0" y="274" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Swarm</text>
+<text x="368.0" y="294" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">task graphs, waves,</text>
+<text x="368.0" y="310" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">signed gate proofs</text>
+<rect x="508" y="250" width="200" height="84" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="608.0" y="274" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">The gate</text>
+<text x="608.0" y="294" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Muse Review 5/5</text>
+<text x="608.0" y="310" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">+ all-green CI → merge</text>
+<rect x="748" y="250" width="184" height="84" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="840.0" y="274" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">GitHub org</text>
+<text x="840.0" y="294" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">.github estate:</text>
+<text x="840.0" y="310" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">templates + catalogue</text>
+<line x1="848" y1="184" x2="848" y2="250" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="708" y1="292" x2="748" y2="292" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="268" y="400" width="440" height="74" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="488.0" y="424" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Substrate — memory fabric</text>
+<text x="488.0" y="444" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">ledger · work orders · KB · HTIL bus — every step above leaves its record here</text>
+<line x1="368" y1="334" x2="368" y2="400" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="608" y1="334" x2="608" y2="400" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="268" y1="437" x2="120" y2="437" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="120" y1="437" x2="120" y2="184" stroke="#047857" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="86" y="330" font-size="11.5" fill="#047857" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">memory steers the next task</text>
+</svg>
