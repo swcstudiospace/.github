@@ -138,6 +138,15 @@ def matched_indices(rule_data, events):
         if isinstance(event, dict):  # a non-object event contributes no fields
             cols.update(event.keys())
     con = sqlite3.connect(":memory:")
+    # The pySigma sqlite backend renders the |re modifier with SQLite's
+    # REGEXP operator, which has no built-in implementation: Python's
+    # sqlite3 raises "no such function: REGEXP" unless one is registered.
+    # Register it (pattern first, per SQLite's operator convention) so
+    # regex rules evaluate in replay, sweep and evaluate alike. (Found by
+    # the Wave 4 seed corpus's vulnerable-version rule.)
+    con.create_function(
+        "REGEXP", 2,
+        lambda pattern, value: 1 if value is not None and re.search(pattern, str(value)) else 0)
     try:
         coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
         con.execute(f"CREATE TABLE logs ({coldefs})")
