@@ -101,12 +101,24 @@ def load_events_file(path: Path):
 
 
 def rule_queries(rule_data):
-    """Convert one rule to SQLite queries via pySigma. Raises on failure."""
+    """Convert one rule to SQLite queries via pySigma. Raises on failure.
+
+    Keyword selections (most SigmaHQ linux/auth rules are keyword-based)
+    need a fulltext field: the backend raises
+    SigmaFeatureNotSupportedByBackendError without one. The corpus
+    convention is that an event's raw text lives in its `message` field,
+    so the backend is configured with fulltext_field="message" — keyword
+    queries become LIKE searches over that column. Field-based rules are
+    unaffected. (Found by the Wave 4 seed corpus: before this, every
+    keyword rule failed both replay and compile.)
+    """
     from sigma.backends.sqlite import sqliteBackend
     from sigma.collection import SigmaCollection
 
     collection = SigmaCollection.from_dicts([rule_data])
-    return sqliteBackend().convert(collection)
+    backend = sqliteBackend()
+    backend.fulltext_field = "message"
+    return backend.convert(collection)
 
 
 def qident(name):
