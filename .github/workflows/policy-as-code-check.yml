@@ -170,18 +170,33 @@ jobs:
               path = root / rel
               if not path.is_file():
                   continue
-              doc = yaml.safe_load(path.read_text())
+              try:
+                  doc = yaml.safe_load(path.read_text())
+              except yaml.YAMLError as exc:
+                  # One unparseable workflow must not kill the whole
+                  # collection; GitHub cannot run it either. Warn + skip.
+                  print(f"::warning::{rel}: YAML parse failed, skipped: {exc}")
+                  continue
               if not isinstance(doc, dict):
                   continue
               on_value = doc.get("on", doc.get(True))  # YAML 1.1 parses `on` as True
+              raw_jobs = doc.get("jobs")
+              if not isinstance(raw_jobs, dict):
+                  # A truthy non-mapping `jobs:` (string/list) is malformed
+                  # workflow shape - treat as no jobs, never crash on
+                  # .items() (review finding, PR #16).
+                  raw_jobs = {}
               jobs = {}
-              for job_id, job in (doc.get("jobs") or {}).items():
+              for job_id, job in raw_jobs.items():
                   if not isinstance(job, dict):
                       continue
                   uses = []
                   if isinstance(job.get("uses"), str):
                       uses.append(job["uses"])
-                  for step in job.get("steps") or []:
+                  steps = job.get("steps")
+                  if not isinstance(steps, list):
+                      steps = []
+                  for step in steps:
                       if isinstance(step, dict) and isinstance(step.get("uses"), str):
                           uses.append(step["uses"])
                   jobs[str(job_id)] = {"permissions": norm_perms(job.get("permissions")), "uses": uses}

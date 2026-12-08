@@ -399,12 +399,16 @@ def cmd_coverage(corpus: Path, report, write: bool):
             continue
         status, _ = replay_rule(corpus, rule)
         product = logsource_product(rule["data"])
-        base_clean = True
+        # Quality 3 claims "baseline clean": that requires a baseline to
+        # exist AND sweep clean. No baseline for the product means the
+        # claim is unproven, so base_clean starts False (review finding,
+        # PR #16).
+        base_clean = False
         try:
             events = baseline_events(corpus, product)
         except ValueError as exc:  # malformed baseline: surface it, score untested
             print(f"::error::{exc}")
-            events, base_clean = [], False
+            events = []
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
