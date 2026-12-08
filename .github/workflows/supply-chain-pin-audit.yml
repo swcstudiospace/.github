@@ -131,10 +131,10 @@ jobs:
           existing="$(gh api "repos/${{ github.repository }}/issues?labels=supply-chain&state=open" \
             --jq "[.[] | select(.body | contains(\"$marker\")) | .number] | first // empty")"
           if [ -n "$existing" ]; then
-            gh issue edit "$existing" --body-file issue-body.md >/dev/null
+            gh issue edit "$existing" --repo "${{ github.repository }}" --body-file issue-body.md >/dev/null
           else
-            gh label create supply-chain --description "Supply-chain audit findings" --force >/dev/null 2>&1 || true
-            gh issue create --title "Supply-Chain Pin Audit — findings" --label supply-chain \
+            gh label create supply-chain --repo "${{ github.repository }}" --description "Supply-chain audit findings" --force >/dev/null 2>&1 || true
+            gh issue create --repo "${{ github.repository }}" --title "Supply-Chain Pin Audit — findings" --label supply-chain \
               --body-file issue-body.md >/dev/null
           fi
           cat issue-body.md >> "$GITHUB_STEP_SUMMARY"
