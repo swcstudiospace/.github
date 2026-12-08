@@ -89,9 +89,14 @@ def load_events_file(path: Path):
     text = path.read_text().strip()
     if not text:
         return []
-    if path.suffix == ".jsonl":
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
-    data = json.loads(text)
+    try:
+        if path.suffix == ".jsonl":
+            return [json.loads(line) for line in text.splitlines() if line.strip()]
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        # A malformed fixture/baseline/event file is a data verdict with the
+        # file named, never an unhandled traceback (review finding, PR #16).
+        raise ValueError(f"{path}: malformed JSON: {exc}") from exc
     return data if isinstance(data, list) else [data]
 
 
@@ -104,6 +109,13 @@ def rule_queries(rule_data):
     return sqliteBackend().convert(collection)
 
 
+def qident(name):
+    """Quote one SQLite identifier. Event field names come from untrusted
+    JSON (fixtures, baselines, live events), so an embedded double quote
+    must be escaped by doubling — never interpolated raw into DDL."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 def matched_indices(rule_data, events):
     """Indices of `events` the rule matches, via the SQLite backend."""
     queries = rule_queries(rule_data)
@@ -113,11 +125,11 @@ def matched_indices(rule_data, events):
     for event in events:
         cols.update(event.keys())
     con = sqlite3.connect(":memory:")
-    coldefs = ", ".join(f'"{c}" TEXT' for c in sorted(cols))
+    coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
     con.execute(f"CREATE TABLE logs ({coldefs})")
     keys = sorted(cols)
     marks = ", ".join("?" for _ in keys)
-    collist = ", ".join(f'"{k}"' for k in keys)
+    collist = ", ".join(qident(k) for k in keys)
     for event in events:
         con.execute(
             f"INSERT INTO logs ({collist}) VALUES ({marks})",
@@ -217,8 +229,11 @@ def cmd_conventions(corpus: Path, report):
 def replay_rule(corpus: Path, rule):
     """Returns (status, detail): status in pass|fail|untested|error."""
     data = rule["data"]
-    positives = fixtures_for(corpus, rule["stem"], "positive")
-    negatives = fixtures_for(corpus, rule["stem"], "negative")
+    try:
+        positives = fixtures_for(corpus, rule["stem"], "positive")
+        negatives = fixtures_for(corpus, rule["stem"], "negative")
+    except ValueError as exc:  # malformed fixture JSON is a verdict, not a crash
+        return "error", str(exc)
     if not positives and not negatives:
         return "untested", "no fixtures"
     try:
@@ -231,7 +246,13 @@ def replay_rule(corpus: Path, rule):
     if negatives and neg_hits > 0:
         return "fail", f"negative fixtures: {neg_hits}/{len(negatives)} wrongly matched"
     if not positives or not negatives:
-        return "fail", "fixtures must exist in BOTH directions for a tested rule"
+        # Both directions are mandatory for a TESTED rule (test/stable).
+        # An experimental rule replays what it has: one-direction fixtures
+        # are reported as untested, never a blocking fail (module docstring;
+        # review finding, PR #16).
+        if data.get("status") in ("test", "stable"):
+            return "fail", "fixtures must exist in BOTH directions for a tested rule"
+        return "untested", "fixtures in one direction only (experimental: reported, not blocking)"
     return "pass", f"{len(positives)} positive + {len(negatives)} negative fixtures behave"
 
 
@@ -267,7 +288,12 @@ def cmd_sweep(corpus: Path, report):
             continue
         product = (rule["data"].get("logsource") or {}).get("product", "")
         if product not in cache:
-            cache[product] = baseline_events(corpus, product)
+            try:
+                cache[product] = baseline_events(corpus, product)
+            except ValueError as exc:  # malformed baseline JSON is a verdict
+                failures.append(f"{rule['path']}: baseline load failed: {exc}")
+                cache[product] = []
+                continue
         events = cache[product]
         if not events:
             notes[rule["stem"]] = f"no baseline corpus for logsource product '{product}'"
@@ -333,7 +359,11 @@ def cmd_coverage(corpus: Path, report, write: bool):
         status, _ = replay_rule(corpus, rule)
         product = (rule["data"].get("logsource") or {}).get("product", "")
         base_clean = True
-        events = baseline_events(corpus, product)
+        try:
+            events = baseline_events(corpus, product)
+        except ValueError as exc:  # malformed baseline: surface it, score untested
+            print(f"::error::{exc}")
+            events, base_clean = [], False
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
@@ -390,14 +420,26 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     bindings = {"bindings": []}
     bindings_path = pack / "deploy" / "bindings.json"
     if bindings_path.is_file():
-        bindings = json.loads(bindings_path.read_text())
+        try:
+            bindings = json.loads(bindings_path.read_text())
+        except json.JSONDecodeError as exc:
+            print(f"::error::{bindings_path}: malformed JSON: {exc}")
+            return 2
     bound = {entry["id"]: entry for entry in bindings.get("bindings", [])}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
-    events = [
-        json.loads(line)
-        for line in events_path.read_text().splitlines()
-        if line.strip()
-    ] if events_path.is_file() else []
+    events = []
+    if events_path.is_file():
+        for lineno, line in enumerate(events_path.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                # One malformed event line is a data error with the line
+                # named — the evaluator must not die with a traceback
+                # mid-stream (review finding, PR #16).
+                print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
+                return 2
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={len(events)}")
     written = 0
     with verdicts_path.open("a") as out:

@@ -87,7 +87,10 @@ jobs:
                   if key in want_repo and meta.get(key) != want_repo[key]:
                       drift.append({"key": f"repository.{key}", "baseline": want_repo[key], "actual": meta.get(key)})
               sa = (meta.get("security_and_analysis") or {}).get("secret_scanning", {}).get("status")
-              want_sa = want_repo.get("security_and_analysis.secret_scanning.status")
+              # Baseline shape is fully nested, mirroring the API (see the
+              # baseline file's $comment) - a flat dotted key here silently
+              # disabled the review-count check until PR #16's review.
+              want_sa = ((want_repo.get("security_and_analysis") or {}).get("secret_scanning") or {}).get("status")
               if want_sa and sa != want_sa:
                   drift.append({"key": "repository.secret_scanning", "baseline": want_sa, "actual": sa})
               default_branch = meta.get("default_branch", "main")

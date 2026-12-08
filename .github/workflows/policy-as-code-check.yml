@@ -240,12 +240,18 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "You are the explanation step of a policy pipeline. policy-report.json"
-            echo "lists OPA policy violations in this repository's workflows. Write a"
-            echo "short plain-language explanation (markdown, at most 200 words) of what"
+            echo "You are the explanation step of a policy pipeline. The violations"
+            echo "below are the complete contents of policy-report.json, produced by"
+            echo "OPA evaluating this repository's workflows. Write a short"
+            echo "plain-language explanation (markdown, at most 200 words) of what"
             echo "each violated rule protects against and the smallest change that would"
             echo "satisfy it. Do not dispute the violations and do not suggest weakening"
             echo "the policy. Output only the explanation."
+            echo ""
+            echo "Violations (policy-report.json):"
+            echo '```json'
+            cat policy-report.json
+            echo '```'
           } > prompt.txt
           muse exec --model "$EXPLAIN_MODEL" "$(cat prompt.txt)" > explanation.md || true
 
