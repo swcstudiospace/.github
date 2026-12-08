@@ -47,6 +47,13 @@ forks, no reusable-workflow reimplementation. The driver reviews, runs the fix
 loop, posts the verdict as a check, and arms auto-merge only when the score is
 a genuine 5/5 **and** the PR's own CI is green on its own head.
 
+**Where the gate runs (2026-12-08):** the review job executes on the estate's
+own runners — `runs-on: [self-hosted, vps]` in the caller template — because
+GitHub-hosted runners are budget-blocked on this account. The VPS runner
+(`vps-1`, runner group `estate`) is primary: the gate must not depend on the
+weakest machine in the estate. Hosted-runner labels remain in the catalogue's
+reusable workflows, which migrate separately.
+
 ### The catalogue
 
 The full catalogue (35 entries) is designed in `DESIGN.md` §§11–14 of the
