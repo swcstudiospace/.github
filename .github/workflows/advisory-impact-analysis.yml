@@ -112,11 +112,14 @@ jobs:
               except json.JSONDecodeError: return None
 
           advisory_id = os.environ["ADVISORY_ID"]
-          # The id becomes a URL path segment below: only the OSV id
-          # shapes are legal, anything else is refused before it can
-          # reshape the request (review finding, PR #17).
-          if not re.fullmatch(r"(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,7})", advisory_id):
-              raise SystemExit(f"advisory-id is not a GHSA/CVE id: {advisory_id!r}")
+          # The id becomes a URL path segment below. OSV serves many id
+          # families (GHSA, CVE, RUSTSEC, PYSEC, GO, OSV, ...) - do not
+          # enumerate them; the safety property needed is only that the
+          # id cannot reshape the URL, so require the URL-safe id
+          # alphabet and quote the segment as well (review findings,
+          # PR #17).
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", advisory_id):
+              raise SystemExit(f"advisory-id contains characters unsafe for a URL segment: {advisory_id!r}")
           advisory = {}
           if os.environ.get("ADVISORY_JSON"):
               root = pathlib.Path("caller").resolve()
