@@ -148,16 +148,23 @@ jobs:
               cur_total = round(sum(cur.values()), 1)
               base_total = round(sum(base.values()), 1)
               base_weekly_avg = round(base_total / max(1.0, base_days / 7.0), 1) if base_days else 0.0
-              per_repo[repo] = {"current_minutes": cur, "current_total": cur_total, "baseline_total": base_total, "baseline_weekly_average": base_weekly_avg}
+              # Normalise the current window to a weekly average with
+              # the same convention as the baseline before comparing:
+              # the raw current totals span `days`, so comparing them
+              # directly against a weekly average was only correct
+              # when days == 7 (review finding, PR #19).
+              cur_weekly_avg = round(cur_total / max(1.0, days / 7.0), 1) if days else 0.0
+              per_repo[repo] = {"current_minutes": cur, "current_total": cur_total, "current_weekly_average": cur_weekly_avg, "baseline_total": base_total, "baseline_weekly_average": base_weekly_avg}
               for wf, mins in cur.items():
                   bw = base.get(wf, 0.0)
                   bw_weekly = bw / max(1.0, base_days / 7.0) if base_days else 0.0
-                  if bw_weekly > 0 and mins > factor * bw_weekly:
-                      anomalies.append({"type": "workflow_spike", "repo": repo, "workflow": wf, "current_minutes": mins, "baseline_weekly_average": round(bw_weekly, 1), "factor_threshold": factor})
+                  mins_weekly = mins / max(1.0, days / 7.0) if days else 0.0
+                  if bw_weekly > 0 and mins_weekly > factor * bw_weekly:
+                      anomalies.append({"type": "workflow_spike", "repo": repo, "workflow": wf, "current_minutes": mins, "current_weekly_average": round(mins_weekly, 1), "baseline_weekly_average": round(bw_weekly, 1), "factor_threshold": factor})
                   elif bw_weekly == 0 and mins > 0:
                       anomalies.append({"type": "new_workflow_usage", "repo": repo, "workflow": wf, "current_minutes": mins, "baseline_weekly_average": 0, "factor_threshold": factor})
-              if base_weekly_avg > 0 and cur_total > 1.5 * base_weekly_avg:
-                  anomalies.append({"type": "repo_trending_up", "repo": repo, "current_total": cur_total, "baseline_weekly_average": base_weekly_avg, "increase_percent_over_baseline_weekly": round(100.0 * (cur_total - base_weekly_avg) / base_weekly_avg, 1)})
+              if base_weekly_avg > 0 and cur_weekly_avg > 1.5 * base_weekly_avg:
+                  anomalies.append({"type": "repo_trending_up", "repo": repo, "current_total": cur_total, "current_weekly_average": cur_weekly_avg, "baseline_weekly_average": base_weekly_avg, "increase_percent_over_baseline_weekly": round(100.0 * (cur_weekly_avg - base_weekly_avg) / base_weekly_avg, 1)})
           pools = {"instrumented": False, "readings": [], "anomalies": []}
           usage_path = os.environ.get("MUSE_USAGE_PATH") or ""
           if usage_path and os.path.exists(usage_path):

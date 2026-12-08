@@ -148,7 +148,10 @@ jobs:
           # one package cannot be laundered onto another, and a range
           # operator cannot be widened in silence (review finding,
           # PR #19).
-          SPEC = re.compile(r"([~^><=]*)\s*v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
+          SPEC = re.compile(r"""
+              (?P<op>[~^><=]*)\s*v?
+              (?P<ver>\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)
+              """, re.VERBOSE)
           KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)[\"']?\s*[:=@]")
           def pairs(path):
               out = {"target": set(), "base": set()}
@@ -278,7 +281,10 @@ jobs:
           sets = json.load(open("../version-sets.json"))
           allowed_versions = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
           allowed_pairs = {tuple(p) for p in sets.get("target_pairs", [])} | {tuple(p) for p in sets.get("base_pairs", [])}
-          SPEC = re.compile(r"([~^><=]*)\s*v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
+          SPEC = re.compile(r"""
+              (?P<op>[~^><=]*)\s*v?
+              (?P<ver>\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)
+              """, re.VERBOSE)
           KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)[\"']?\s*[:=@]")
           text = open("../fix-manifest.diff").read()
           bad = set()

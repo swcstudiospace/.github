@@ -226,7 +226,7 @@ jobs:
           TO_SHORT="$(git rev-parse --short=8 "$TO_REF" 2>/dev/null || echo head)"
           echo "$TO_SHORT" > to-short.txt
           python3 - <<'PY'
-          import json, os
+          import json, os, sys
           v = json.load(open("verdict.json"))
           changelog = os.environ["CHANGELOG_PATH"]
           entries = [str(e) for e in v["changelog_entries"]]
@@ -246,10 +246,18 @@ jobs:
               globs = []
           if not isinstance(globs, list) or not globs:
               print("docs-glob input is not a non-empty JSON array"); sys.exit(1)
+          # Normalise the configured changelog path with the same
+          # rule applied to edit paths below, so the skip comparison
+          # is spelling-proof: the old raw `path == changelog` test
+          # let "./CHANGELOG.md" (or an equivalently spelled path)
+          # bypass the skip and overwrite the changelog wholesale
+          # via a doc edit instead of the managed insert (review
+          # finding, PR #19).
+          changelog_norm = "/".join(p for p in changelog.replace("\\", "/").split("/") if p not in ("", "."))
           for edit in v["doc_edits"]:
               path = str(edit["path"])
               parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
-              if path == changelog:
+              if "/".join(parts) == changelog_norm:
                   continue
               if os.path.isabs(path) or ".." in parts or not parts or "/".join(parts).startswith(".github/workflows/"):
                   print(f"doc edit path refused (unconfined or a workflow file): {path}"); sys.exit(1)
