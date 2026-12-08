@@ -265,7 +265,13 @@ jobs:
             # itself failed and the step fails; only exit 0 with no
             # violation file proceeds.
             rm -f ../range-violation.txt
-            git diff -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../fix-manifest.diff || true
+            # Capture every manifest change relative to HEAD: plain
+            # git diff misses staged changes, and git diff HEAD misses
+            # untracked files. Intent-to-add exposes new manifests to
+            # the HEAD diff without changing their contents (review
+            # finding, PR #19).
+            git ls-files --others --exclude-standard -z -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' | while IFS= read -r -d '' f; do git add -N -- "$f"; done
+            git diff HEAD -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../fix-manifest.diff || true
             set +e
             python3 - <<'PY'
           import json, re, sys

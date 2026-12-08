@@ -183,7 +183,11 @@ jobs:
           import re
           from urllib.parse import urlparse
           for u in cites["urls"]:
-              m = re.fullmatch(r"/([^/]+)/([^/]+)/(?:issues|pull)/(\d+)", urlparse(u).path)
+              # Match the issue/PR core of the URL while allowing a
+              # trailing slash or subordinate path (for example
+              # /pull/123/files); urlparse has already separated any
+              # query string or fragment from the path.
+              m = re.fullmatch(r"/([^/]+)/([^/]+)/(?:issues|pull)/(\d+)(?:/.*)?", urlparse(u).path)
               if m:
                   target = f"{m.group(1)}/{m.group(2)}"
                   r = subprocess.run(["gh", "api", f"repos/{target}/issues/{m.group(3)}", "--silent"], capture_output=True)

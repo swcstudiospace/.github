@@ -92,7 +92,10 @@ jobs:
           import json, os, re, subprocess, sys
           def git(args):
               r = subprocess.run(["git"] + args, capture_output=True, text=True)
-              return r.stdout if r.returncode == 0 else ""
+              if r.returncode != 0:
+                  print(f"git {' '.join(args)} failed: {(r.stderr or '').strip()}")
+                  sys.exit(1)
+              return r.stdout
           from_ref = os.environ["FROM_REF"]; to_ref = os.environ["TO_REF"]
           pr_number = int(os.environ.get("PR_NUMBER") or 0)
           commits = []
