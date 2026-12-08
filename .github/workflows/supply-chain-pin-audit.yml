@@ -1,0 +1,220 @@
+# Supply-Chain Pin Audit (org reusable): DESIGN.md section 13.1 + the section
+# 8 pinning law. Verifies, for every repo in scope, that each `uses:` ref in
+# its installed workflows (.github/workflows/**) is pinned to a full 40-hex
+# commit SHA - third-party actions AND org reusables alike. Mutable tags are
+# the supply-chain hole this closes; it is the action that would have caught
+# swarm's mutable @v4/@v5 tags without a human noticing.
+#
+# Deterministic only. Disposition: one report issue in the CALLER repo with
+# the full violation table (updated in place), plus - for violations in the
+# caller repo itself, where this token can write - one fix PR per repo is
+# NOT opened automatically: a pin change is a code change and goes through
+# the ordinary gate like any other, so the audit opens the fix PR only when
+# the caller opts in with fix-pr: true. Tag -> SHA resolution uses the git
+# refs API; an unresolvable ref is reported, never guessed.
+name: Supply-Chain Pin Audit (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      repositories:
+        description: "JSON array of owner/repo to audit (empty = the caller repo only)"
+        type: string
+        required: false
+        default: "[]"
+      fix-pr:
+        description: "Open a fix PR in the caller repo for its own violations (other repos are report-only)"
+        type: boolean
+        required: false
+        default: false
+      fail-on-violation:
+        description: "Fail the run when violations exist (default false: the issue is the signal)"
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      AUDIT_TOKEN:
+        description: "Optional token with read access across the audited repos (default: the caller's github.token, caller repo only)."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  pin-audit:
+    name: Pin audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.AUDIT_TOKEN || github.token }}
+      REPOSITORIES: ${{ inputs.repositories }}
+      CALLER_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout caller repo (fix-PR target)
+        if: inputs.fix-pr
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Scan every in-scope repo's workflows
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          def gh(*args):
+              out = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+              if out.returncode != 0:
+                  raise RuntimeError(f"gh api {' '.join(args)}: {out.stderr.strip()}")
+              return json.loads(out.stdout) if out.stdout.strip() else {}
+
+          repos = json.loads(os.environ["REPOSITORIES"] or "[]")
+          if not repos:
+              repos = [os.environ["CALLER_REPO"]]
+          uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.M)
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          violations, scanned = [], 0
+          for repo in repos:
+              try:
+                  tree = gh(f"repos/{repo}/git/trees/HEAD?recursive=1")
+              except RuntimeError as exc:
+                  violations.append({"repo": repo, "file": "", "uses": "", "problem": f"unreadable: {exc}"})
+                  continue
+              for item in tree.get("tree", []):
+                  path = item["path"]
+                  if not (path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))):
+                      continue
+                  scanned += 1
+                  content = gh(f"repos/{repo}/contents/{path}", "--jq", ".content")
+                  import base64
+                  text = base64.b64decode(content).decode("utf-8", "replace")
+                  for ref in uses_re.findall(text):
+                      if ref.startswith("./") or ref.startswith("docker://"):
+                          continue
+                      if "@" not in ref:
+                          violations.append({"repo": repo, "file": path, "uses": ref, "problem": "no ref at all"})
+                          continue
+                      pin = ref.rsplit("@", 1)[1]
+                      if not sha_re.match(pin):
+                          violations.append({"repo": repo, "file": path, "uses": ref, "problem": f"mutable ref '{pin}'"})
+          json.dump({"violations": violations, "files_scanned": scanned, "repos": repos},
+                    open("pin-audit.json", "w"), indent=2)
+          print(f"scanned {scanned} workflow files across {len(repos)} repos; {len(violations)} violations")
+          PY
+
+      - name: Resolve fixable pins in the caller repo
+        if: inputs.fix-pr
+        id: fix
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          data = json.load(open("pin-audit.json"))
+          caller = os.environ["CALLER_REPO"]
+          mine = [v for v in data["violations"] if v["repo"] == caller and v.get("uses")]
+          changed = []
+          for v in mine:
+              ref = v["uses"]
+              target, pin = ref.rsplit("@", 1)
+              action_repo = "/".join(target.split("/")[:2])
+              out = subprocess.run(["gh", "api", f"repos/{action_repo}/git/ref/tags/{pin}"],
+                                   capture_output=True, text=True)
+              if out.returncode != 0:
+                  print(f"unresolvable tag {ref}: {out.stderr.strip()}")
+                  continue
+              obj = json.loads(out.stdout)["object"]
+              sha = obj["sha"]
+              if obj["type"] == "tag":  # annotated tag: peel to the commit
+                  peeled = subprocess.run(["gh", "api", f"repos/{action_repo}/git/tags/{sha}"],
+                                          capture_output=True, text=True)
+                  if peeled.returncode == 0:
+                      sha = json.loads(peeled.stdout)["object"]["sha"]
+              path = v["file"]
+              text = open(path).read()
+              new_ref = target + "@" + sha
+              if ref in text:
+                  open(path, "w").write(text.replace(ref, new_ref))
+                  changed.append(f"{path}: {ref} -> {new_ref}")
+          json.dump(changed, open("pin-fixes.json", "w"))
+          print("\n".join(changed) if changed else "no fixable caller-repo violations")
+          PY
+          if [ -s pin-fixes.json ] && [ "$(cat pin-fixes.json)" != "[]" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the fix PR
+        if: inputs.fix-pr && steps.fix.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          branch="muse/pin-audit-fix-${{ github.run_id }}"
+          git config user.name "muse-code-review[bot]"
+          git config user.email "muse-code-review[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add .github/workflows
+          git commit -m "chore(ci): pin mutable action refs to full SHAs (Supply-Chain Pin Audit)"
+          git push origin "$branch"
+          {
+            echo "Automated fix from the Supply-Chain Pin Audit: every mutable"
+            echo "\`uses:\` ref in this repo's workflows is now pinned to the full"
+            echo "commit SHA the tag resolves to (DESIGN.md section 8)."
+            echo ""
+            echo '```'
+            cat pin-fixes.json
+            echo '```'
+          } > pr-body.md
+          gh pr create --title "chore(ci): pin mutable action refs to full SHAs" \
+            --body-file pr-body.md --head "$branch"
+
+      - name: File or update the audit issue
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          data = json.load(open("pin-audit.json"))
+          lines = ["<!-- muse-pin-audit -->",
+                   "## Supply-Chain Pin Audit",
+                   "",
+                   f"Scanned {data['files_scanned']} workflow files across "
+                   f"{len(data['repos'])} repo(s): {', '.join(data['repos'])}.",
+                   ""]
+          if data["violations"]:
+              lines += ["| Repo | File | uses | Problem |", "| --- | --- | --- | --- |"]
+              for v in data["violations"]:
+                  lines.append(f"| {v['repo']} | {v['file']} | `{v['uses']}` | {v['problem']} |")
+          else:
+              lines.append("No violations: every `uses:` ref is pinned to a full 40-hex SHA.")
+          open("issue-body.md", "w").write("\n".join(lines) + "\n")
+          print(f"violations={len(data['violations'])}")
+          PY
+          marker="<!-- muse-pin-audit -->"
+          existing="$(gh api "repos/${{ github.repository }}/issues?labels=supply-chain&state=open" \
+            --jq "[.[] | select(.body | contains(\"$marker\")) | .number] | first // empty")"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file issue-body.md >/dev/null
+          else
+            gh label create supply-chain --description "Supply-chain audit findings" --force >/dev/null 2>&1 || true
+            gh issue create --title "Supply-Chain Pin Audit — findings" --label supply-chain \
+              --body-file issue-body.md >/dev/null
+          fi
+          cat issue-body.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the audit report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pin-audit-${{ github.run_id }}
+          path: pin-audit.json
+          retention-days: 30
+
+      - name: Fail on violation (opt-in)
+        if: inputs.fail-on-violation
+        run: |
+          set -euo pipefail
+          count="$(jq '.violations | length' pin-audit.json)"
+          if [ "$count" != "0" ]; then
+            echo "::error::$count pin violations found and fail-on-violation is set"
+            exit 1
+          fi

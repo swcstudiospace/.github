@@ -1,0 +1,167 @@
+# Settings & Branch-Protection Drift (org reusable): DESIGN.md section
+# 13.2. Compares each in-scope repo's live settings - repository merge
+# posture, default-branch protection (required reviews, required status
+# checks), Actions permissions, secret-scanning status - against the org
+# baseline JSON shipped in this repo (org-settings-baseline.json) and opens
+# ONE drift issue per divergent repo in the caller repo, updated in place.
+#
+# REPORT-ONLY by law (section 14 decision 5 is the owner's and is not yet
+# taken): this action never writes a setting. It exists because on
+# 2026-12-08 the gate merged PRs over red CI in part because NO repo had
+# required checks configured and nothing watched that fact. The baseline
+# file itself is marked PROPOSED/unadopted until the owner adopts it; the
+# drift issues cite it as a proposal, not a standard.
+#
+# Deterministic only. Cross-repo reads need the optional AUDIT_TOKEN secret;
+# without it the audit covers the caller repo (github.token scope).
+name: Settings & Branch-Protection Drift (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      repositories:
+        description: "JSON array of owner/repo to audit (empty = the caller repo only)"
+        type: string
+        required: false
+        default: "[]"
+      baseline-path:
+        description: "Path to the baseline JSON inside the org CI home checkout"
+        type: string
+        required: false
+        default: "org-settings-baseline.json"
+    secrets:
+      AUDIT_TOKEN:
+        description: "Optional token with read access across the audited repos."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: Settings drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.AUDIT_TOKEN || github.token }}
+      REPOSITORIES: ${{ inputs.repositories }}
+      CALLER_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout org CI home (for the baseline)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Compare live settings against the baseline
+        run: |
+          set -euo pipefail
+          BASELINE_PATH=".org-ci/${{ inputs.baseline-path }}" python3 - <<'PY'
+          import json, os, subprocess
+
+          def gh(*args, ok_rc=(0,)):
+              out = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+              if out.returncode not in ok_rc:
+                  return None
+              try:
+                  return json.loads(out.stdout) if out.stdout.strip() else {}
+              except json.JSONDecodeError:
+                  return None
+
+          baseline = json.load(open(os.environ["BASELINE_PATH"]))
+          repos = json.loads(os.environ["REPOSITORIES"] or "[]") or [os.environ["CALLER_REPO"]]
+          report = {}
+          for repo in repos:
+              drift = []
+              meta = gh(f"repos/{repo}")
+              if meta is None:
+                  report[repo] = [{"key": "repo", "baseline": "readable", "actual": "unreadable (token scope?)"}]
+                  continue
+              want_repo = baseline.get("repository", {})
+              for key in ("allow_auto_merge", "allow_squash_merge", "allow_merge_commit", "delete_branch_on_merge"):
+                  if key in want_repo and meta.get(key) != want_repo[key]:
+                      drift.append({"key": f"repository.{key}", "baseline": want_repo[key], "actual": meta.get(key)})
+              sa = (meta.get("security_and_analysis") or {}).get("secret_scanning", {}).get("status")
+              want_sa = want_repo.get("security_and_analysis.secret_scanning.status")
+              if want_sa and sa != want_sa:
+                  drift.append({"key": "repository.secret_scanning", "baseline": want_sa, "actual": sa})
+              default_branch = meta.get("default_branch", "main")
+              prot = gh(f"repos/{repo}/branches/{default_branch}/protection")
+              want_bp = baseline.get("branch_protection", {})
+              if want_bp.get("required") and prot is None:
+                  drift.append({"key": "branch_protection", "baseline": "configured", "actual": "NOT configured"})
+              elif prot is not None:
+                  checks = (prot.get("required_status_checks") or {}).get("contexts", [])
+                  if want_bp.get("requires_status_checks") and not checks:
+                      drift.append({"key": "branch_protection.required_status_checks",
+                                    "baseline": "at least one required check", "actual": "none required"})
+                  reviews = prot.get("required_pull_request_reviews") or {}
+                  want_count = (want_bp.get("required_pull_request_reviews") or {}).get("required_approving_review_count")
+                  if want_count is not None and reviews.get("required_approving_review_count") != want_count:
+                      drift.append({"key": "branch_protection.review_count",
+                                    "baseline": want_count,
+                                    "actual": reviews.get("required_approving_review_count")})
+              perms = gh(f"repos/{repo}/actions/permissions")
+              want_actions = baseline.get("actions", {})
+              if perms is not None:
+                  for key in ("enabled", "allowed_actions"):
+                      if key in want_actions and perms.get(key) != want_actions[key]:
+                          drift.append({"key": f"actions.{key}", "baseline": want_actions[key], "actual": perms.get(key)})
+              report[repo] = drift
+          json.dump(report, open("settings-drift.json", "w"), indent=2)
+          total = sum(len(v) for v in report.values())
+          print(f"{total} drift item(s) across {len(repos)} repo(s)")
+          PY
+
+      - name: File or update one drift issue per divergent repo
+        run: |
+          set -euo pipefail
+          gh label create drift --description "Settings drift vs the proposed org baseline" --force >/dev/null 2>&1 || true
+          python3 - <<'PY'
+          import json, os, subprocess
+          caller = os.environ["CALLER_REPO"]
+          report = json.load(open("settings-drift.json"))
+          listed = subprocess.run(
+              ["gh", "api", f"repos/{caller}/issues?labels=drift&state=open&per_page=100"],
+              capture_output=True, text=True)
+          open_issues = json.loads(listed.stdout) if listed.returncode == 0 else []
+          for repo, drift in report.items():
+              if not drift:
+                  continue
+              marker = f"<!-- muse-settings-drift:{repo} -->"
+              lines = [marker, f"## Settings drift — {repo}", "",
+                       "Compared against the PROPOSED org baseline "
+                       "(`org-settings-baseline.json` in swcstudiospace/.github — "
+                       "report-only until the owner adopts a baseline, DESIGN.md 14.5).",
+                       "", "| Setting | Baseline | Actual |", "| --- | --- | --- |"]
+              for d in drift:
+                  lines.append(f"| {d['key']} | {d['baseline']} | {d['actual']} |")
+              open("drift-body.md", "w").write("\n".join(lines) + "\n")
+              found = next((str(i["number"]) for i in open_issues
+                            if marker in (i.get("body") or "")), None)
+              if found:
+                  subprocess.run(["gh", "issue", "edit", found, "--repo", caller,
+                                  "--body-file", "drift-body.md"], check=True)
+              else:
+                  subprocess.run(["gh", "issue", "create", "--repo", caller,
+                                  "--title", f"Settings drift — {repo}", "--label", "drift",
+                                  "--body-file", "drift-body.md"], check=True)
+              print(f"{repo}: {len(drift)} drift item(s) filed")
+          PY
+          {
+            echo "## Settings drift"
+            echo ""
+            jq -r 'to_entries[] | "- \(.key): \(.value | length) item(s)"' settings-drift.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the drift report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: settings-drift-${{ github.run_id }}
+          path: settings-drift.json
+          retention-days: 30
