@@ -89,9 +89,10 @@ it never spawns behind the host's back.
 
 *As of 2026-12-08: LIVE — 12 connector tools at parity, including signed
 assignments and gate verdicts. Its FSM programme completed 10/10; the
-workpool upgrade programme is in flight (its first PR is held, correctly, by
-the review gate on a pre-existing policy failure in that repo — the gate
-working as designed).*
+workpool upgrade programme is in flight — its first PRs have merged
+(#120 the workpool layer, #123 the caller sync carrying swarm's four
+repo-law policy deltas), and the policy failure that briefly held the
+queue is extinguished on main.*
 
 ### Realm — persistent sandboxes
 
