@@ -126,10 +126,24 @@ jobs:
               m = re.search(pattern, out.stdout)
               return m.group(1) if m else None
           def parse(v):
-              parts = []
-              for piece in re.split(r"[.\-+]", v or ""):
-                  parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
-              return parts
+              # Semver precedence: numeric core; a release outranks its
+              # prereleases; prerelease identifiers compare numerically
+              # when numeric and lexically otherwise, a longer prerelease
+              # list outranking a shorter one only among prereleases.
+              # (The previous list-compare judged 1.0.0-alpha GREATER
+              # than 1.0.0 - review finding, PR #18.) Build metadata is
+              # ignored, per semver.
+              core, _, _build = (v or "").partition("+")
+              core, dash, pre = core.partition("-")
+              nums = []
+              for piece in core.split("."):
+                  nums.append(int(piece) if piece.isdigit() else 0)
+              while len(nums) < 3:
+                  nums.append(0)
+              if not dash:
+                  return (tuple(nums), 1, ())
+              pre_key = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split("."))
+              return (tuple(nums), 0, pre_key)
           base_v = version_at(f"origin/{os.environ['BASE_REF']}")
           head_v = version_at(f"origin/{os.environ['HEAD_REF']}")
           checks = {}
@@ -139,7 +153,11 @@ jobs:
               changelog = open(os.environ["CHANGELOG_PATH"], encoding="utf-8").read()
           except OSError:
               changelog = ""
-          checks["changelog_has_version"] = bool(head_v and head_v in changelog)
+          # Bounded match, not substring: 1.2.0 must not be satisfied by
+          # 1.2.0.1, 11.2.0 or 1.2.09 elsewhere in the changelog
+          # (review finding, PR #18).
+          checks["changelog_has_version"] = bool(head_v and re.search(
+              r"(?<![0-9A-Za-z.])v?" + re.escape(head_v) + r"(?![0-9A-Za-z.])", changelog))
           blockers = json.load(open("blockers.json", encoding="utf-8"))
           checks["no_blockers"] = len(blockers) == 0
           att_required = os.environ["ATTESTATION_REQUIRED"] == "true"

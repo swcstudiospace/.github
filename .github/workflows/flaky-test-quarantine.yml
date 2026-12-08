@@ -124,10 +124,27 @@ jobs:
               gh api "repos/${{ github.repository }}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
             done < artifact-ids.txt
             python3 - <<'PY'
-          import glob, zipfile
+          import glob, pathlib, zipfile
           for z in glob.glob("reports/*.zip"):
+              # Safe extraction: artifact zips are downloaded content, so
+              # every member is resolved and confined to the destination
+              # (extractall would honour ../ members - ZipSlip; review
+              # finding, PR #18).
+              dest = pathlib.Path("reports") / pathlib.Path(z).stem
+              dest.mkdir(parents=True, exist_ok=True)
+              root = dest.resolve()
               try:
-                  zipfile.ZipFile(z).extractall("reports/" + z.split("/")[-1].replace(".zip", ""))
+                  with zipfile.ZipFile(z) as zf:
+                      for member in zf.infolist():
+                          target = (root / member.filename).resolve()
+                          if not target.is_relative_to(root):
+                              print(f"skip member escaping destination in {z}: {member.filename}")
+                              continue
+                          if member.is_dir():
+                              target.mkdir(parents=True, exist_ok=True)
+                          else:
+                              target.parent.mkdir(parents=True, exist_ok=True)
+                              target.write_bytes(zf.read(member))
               except Exception as exc:
                   print(f"skip {z}: {exc}")
           PY
@@ -302,6 +319,28 @@ jobs:
           if os.path.exists(qpath):
               data = json.load(open(qpath, encoding="utf-8"))
           known = {e["test"] for e in data.get("quarantined", [])}
+          # Dedupe: a flagged test with an OPEN tracking issue reuses it -
+          # re-running this workflow must not open a fresh issue per test
+          # per run (review finding, PR #18).
+          listed = subprocess.run(["gh", "issue", "list", "--label", "flake-quarantine",
+                                   "--state", "open", "--json", "title,number"],
+                                  capture_output=True, text=True, check=False)
+          open_issues = {}
+          if listed.returncode == 0:
+              try:
+                  open_issues = {i["title"]: str(i["number"]) for i in json.loads(listed.stdout or "[]")}
+              except (json.JSONDecodeError, KeyError, TypeError):
+                  open_issues = {}
+          def porcelain_paths():
+              out = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, check=False)
+              paths = set()
+              for line in out.stdout.splitlines():
+                  p = line[3:]
+                  if " -> " in p:
+                      p = p.split(" -> ")[-1]
+                  paths.add(p.strip('"'))
+              return paths
+          before_paths = porcelain_paths()
           branch_needed = False
           for item in stats["flagged"]:
               test = item["test"]
@@ -310,11 +349,15 @@ jobs:
                       f"Rationale: {r.get('rationale', 'see flake-stats artifact')}\n\n"
                       f"Hypothesis: {r.get('hypothesis', 'not provided')}\n\nExpiry: {expiry}\n")
               open("issue-body.md", "w", encoding="utf-8").write(body)
-              out = subprocess.run(["gh", "issue", "create", "--title", f"flake-quarantine: {test}",
-                                    "--label", "flake-quarantine", "--body-file", "issue-body.md"],
-                                   capture_output=True, text=True, check=False)
-              url = out.stdout.strip()
-              number = url.rstrip("/").split("/")[-1] if url else ""
+              title = f"flake-quarantine: {test}"
+              if title in open_issues:
+                  number = open_issues[title]
+              else:
+                  out = subprocess.run(["gh", "issue", "create", "--title", title,
+                                        "--label", "flake-quarantine", "--body-file", "issue-body.md"],
+                                       capture_output=True, text=True, check=False)
+                  url = out.stdout.strip()
+                  number = url.rstrip("/").split("/")[-1] if url else ""
               if test not in known:
                   data.setdefault("quarantined", []).append(
                       {"test": test, "issue": number, "expiry": expiry,
@@ -327,6 +370,18 @@ jobs:
           os.makedirs(".github", exist_ok=True)
           json.dump(data, open(qpath, "w", encoding="utf-8"), indent=2)
           open("branch-needed.txt", "w", encoding="utf-8").write("yes" if branch_needed else "")
+          # The quarantine PR stages the quarantine JSON plus exactly the
+          # paths the caller-owned quarantine-command changed - never
+          # git add -A (which would commit any unintended side effect),
+          # and never a path under .github/workflows/ (review finding,
+          # PR #18).
+          scratch = {"issue-body.md", "branch-needed.txt", "stage-paths.txt", qpath}
+          changed = porcelain_paths() - before_paths - scratch
+          refused = sorted(p for p in changed if p.startswith(".github/workflows/"))
+          stageable = sorted(p for p in changed if not p.startswith(".github/workflows/"))
+          if refused:
+              print(f"quarantine-command changed workflow files, NOT staged: {refused}")
+          open("stage-paths.txt", "w", encoding="utf-8").write("\n".join(stageable))
           PY
           if [ -s branch-needed.txt ]; then
             branch="muse/flaky-quarantine-$(date +%Y%m%d)"
@@ -334,7 +389,7 @@ jobs:
             git config user.email "muse-ci@users.noreply.github.com"
             git checkout -B "$branch"
             git add .github/muse-quarantine.json
-            git add -A
+            while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
             git commit -m "chore: quarantine flaky tests"
             git push --force-with-lease origin "$branch"
             gh pr create --head "$branch" --title "Quarantine flaky tests" \

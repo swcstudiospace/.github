@@ -115,18 +115,28 @@ jobs:
                      "--signer-workflow", expected]
               proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
               detail = (proc.stdout + proc.stderr).strip()
+              unpinned = False
               if proc.returncode != 0 and "unknown flag" in detail:
                   proc = subprocess.run(["gh", "attestation", "verify", path, "--repo", repo],
                                         capture_output=True, text=True, check=False)
                   detail = (proc.stdout + proc.stderr).strip()
-              verdict = "verified" if proc.returncode == 0 else "unverifiable"
-              # A verified cert for the wrong workflow is a mismatch.
-              if proc.returncode == 0 and expected not in detail and "signer-workflow" not in detail:
-                  # Verification passed cryptographically; workflow binding was
-                  # enforced by the flag when accepted, otherwise note it.
-                  detail += " (workflow binding via flag/fallback; see gh output)"
+                  unpinned = True
+              if proc.returncode == 0 and unpinned:
+                  # Cryptographically valid, but the signer workflow was
+                  # NOT checked (this gh lacks the flag): per the header
+                  # law that is "unverifiable", never "verified" - an
+                  # attestation from ANY workflow would otherwise pass
+                  # (review finding, PR #18).
+                  verdict = "unverifiable"
+                  detail += " (signer-workflow binding unproven: gh lacks --signer-workflow)"
+              else:
+                  verdict = "verified" if proc.returncode == 0 else "unverifiable"
               results.append({"asset": name, "verdict": verdict, "detail": detail[:2000]})
-          passed = bool(results) and all(r["verdict"] in ("verified", "bundle") for r in results)
+          non_bundle = [r for r in results if r["verdict"] != "bundle"]
+          # A release of only bundle assets has verified NOTHING: passing
+          # requires at least one verified artefact and no unverifiable
+          # non-bundle asset (review finding, PR #18).
+          passed = bool(non_bundle) and all(r["verdict"] == "verified" for r in non_bundle)
           json.dump({"tag": os.environ.get("TAG", ""), "expected_workflow": expected,
                      "assets": results, "passed": passed},
                     open("provenance-result.json", "w", encoding="utf-8"), indent=2)

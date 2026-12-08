@@ -156,14 +156,24 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json
+          import json, os, re, subprocess
           gaps = json.load(open("gaps.json", encoding="utf-8"))["gaps"]
+          head_sha = os.environ["HEAD_SHA"]
+          # Sources are read at the HEAD revision via git show: reading
+          # the working tree would analyse whatever the checkout happens
+          # to hold, not the change under review (review finding,
+          # PR #18).
+          def show(path):
+              if not re.fullmatch(r"[0-9a-f]{7,64}", head_sha or ""):
+                  return ""
+              if path.startswith(("/", "-")) or ".." in path.split("/"):
+                  return ""
+              out = subprocess.run(["git", "show", f"{head_sha}:{path}"],
+                                   capture_output=True, text=True, check=False)
+              return out.stdout[:20000] if out.returncode == 0 else ""
           sources = {}
           for gap in gaps:
-              try:
-                  sources[gap["file"]] = open(gap["file"], encoding="utf-8").read()[:20000]
-              except OSError:
-                  sources[gap["file"]] = ""
+              sources[gap["file"]] = show(gap["file"])
           lines = [
               "Draft CHARACTERISATION tests for each gap file below.",
               "Characterisation law: tests must assert what the code does TODAY,",
@@ -221,10 +231,27 @@ jobs:
           python3 - <<'PY'
           import json, os
           verdict = json.load(open("verdict.json", encoding="utf-8"))
+          def test_path_ok(path):
+              """A model-proposed test path must be a NEW file in a
+              test-shaped location: confined to the repo, never under
+              .github/, and either inside a test directory or carrying a
+              test-shaped name - anything else lets the model create
+              arbitrary files (review finding, PR #18)."""
+              if not path or os.path.isabs(path):
+                  return False
+              parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+              if not parts or ".." in parts or parts[0] == ".github":
+                  return False
+              dirs, base = parts[:-1], parts[-1].lower()
+              if base.startswith(".") or "." not in base:
+                  return False
+              in_test_dir = any("test" in d.lower() or d.lower() in ("spec", "specs", "__tests__") for d in dirs)
+              test_name = base.startswith("test_") or ".test." in base or "_test." in base or ".spec." in base or base == "conftest.py"
+              return in_test_dir or test_name
           written, skipped = [], []
           for item in verdict["tests"]:
               path = item["test_path"]
-              if os.path.exists(path) or path.startswith("/") or ".." in path.split("/"):
+              if os.path.exists(path) or not test_path_ok(path):
                   skipped.append(path); continue
               os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
               with open(path, "w", encoding="utf-8") as fh:
