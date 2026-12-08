@@ -1,0 +1,289 @@
+# Muse Bug Fix (reusable) — v1 platform
+# What it does: attempts a minimal fix for an issue labelled `muse:fix`,
+#   verifies it with the repo's own test command deterministically, and
+#   opens a PR through the ordinary Review gate.
+# Implements: DESIGN.md §4.3 platform (v1).
+# Claude/Det split: Muse works in the checkout and reports a JSON
+#   summary; Det re-runs the test command itself — the model's claim is
+#   never the verdict — then commits, pushes and opens the PR.
+# Guardrails: the `muse:fix` label IS the authorisation. A dispatch
+#   without the label requires maintainer-confirmed=true, else the run
+#   refuses. If the bug is not reproduced or no files change, Det comments
+#   the diagnostic and opens no PR. Bug-fix never merges its own PR.
+name: Muse Bug Fix (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      issue-number:
+        description: "Issue number to fix"
+        required: true
+        type: number
+      max-attempts:
+        description: "Maximum muse exec rounds"
+        required: false
+        type: number
+        default: 3
+      base-branch:
+        description: "Base branch (empty = repository default branch)"
+        required: false
+        type: string
+        default: ""
+      test-command:
+        description: "Repo CI test entrypoint the fix must pass in the runner"
+        required: true
+        type: string
+      setup-command:
+        description: "Optional setup command run before tests"
+        required: false
+        type: string
+        default: ""
+      maintainer-confirmed:
+        description: "Required true when dispatching without the muse:fix label"
+        required: false
+        type: boolean
+        default: false
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  bug-fix:
+    name: Attempt bug fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Guard — label is the authorisation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+          MAINTAINER_CONFIRMED: ${{ inputs.maintainer-confirmed }}
+        run: |
+          set -euo pipefail
+          gh issue view "$ISSUE_NUMBER" --json title,body,labels,url > issue.json
+          python3 - <<'PY'
+          import json, os, sys
+          issue = json.load(open("issue.json"))
+          labels = [x.get("name") for x in (issue.get("labels") or [])]
+          confirmed = os.environ.get("MAINTAINER_CONFIRMED") == "true"
+          if "muse:fix" not in labels and not confirmed:
+              msg = "Refused: issue lacks the muse:fix label and maintainer-confirmed is not true. The label is the authorisation."
+              print(msg)
+              open("refusal.txt", "w").write(msg + "\n")
+              sys.exit(1)
+          print(f"authorised: labels={labels} maintainer_confirmed={confirmed}")
+          PY
+
+      - name: Comment refusal on the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        run: |
+          set -euo pipefail
+          if [ -f refusal.txt ]; then
+            gh issue comment "$ISSUE_NUMBER" --body-file refusal.txt || true
+          fi
+
+      - name: Checkout caller repository on base branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.base-branch }}
+          persist-credentials: true
+          path: work
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Run setup command
+        if: ${{ inputs.setup-command != '' }}
+        working-directory: work
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: |
+          set -euo pipefail
+          bash -c "$SETUP_COMMAND"
+
+      - name: Attempt fix loop (Muse proposes, Det tests)
+        env:
+          MODEL: ${{ inputs.model }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+          TEST_COMMAND: ${{ inputs.test-command }}
+          MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd work
+          git config user.name "muse[bot]"
+          git config user.email "muse@users.noreply.github.com"
+          git checkout -b "muse/fix-${ISSUE_NUMBER}"
+          FEEDBACK=""
+          ATTEMPT=1
+          SUCCESS="false"
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            {
+              echo "You are working in the repository checkout in your current working directory."
+              echo "Issue record:"
+              cat ../issue.json
+              echo ""
+              echo "Reproduce the bug from the issue first. Then implement the smallest fix."
+              echo "Run this test command yourself before finishing: ${TEST_COMMAND}"
+              echo "Leave all changes UNCOMMITTED in the working tree. Do not push, do not open a PR."
+              echo "At the end print exactly one JSON object: {reproduced: bool, root_cause, files_changed: [], tests_run, tests_passed: bool}."
+              if [ -n "$FEEDBACK" ]; then
+                echo ""
+                echo "Previous attempt failed deterministic testing. Failure output:"
+                echo "$FEEDBACK"
+              fi
+            } > ../prompt.txt
+            muse exec --model "$MODEL" "$(cat ../prompt.txt)" > "../verdict-raw-${ATTEMPT}.txt" || true
+            python3 - "../verdict-raw-${ATTEMPT}.txt" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          start, end = raw.find("{"), raw.rfind("}")
+          v = {"reproduced": False, "root_cause": "no JSON summary from model", "files_changed": [], "tests_run": "", "tests_passed": False}
+          if start >= 0 and end > start:
+              try:
+                  parsed = json.loads(raw[start:end+1])
+                  if isinstance(parsed, dict):
+                      v = parsed
+              except Exception:
+                  pass
+          json.dump(v, open("../verdict.json", "w"), indent=2)
+          print(json.dumps(v, indent=2))
+          PY
+            CHANGED="$(git status --porcelain | wc -l | tr -d ' ')"
+            REPRODUCED="$(python3 -c 'import json; print(str(json.load(open("../verdict.json")).get("reproduced", False)).lower())')"
+            if [ "$REPRODUCED" != "true" ] || [ "$CHANGED" = "0" ]; then
+              echo "not reproduced or no files changed on attempt ${ATTEMPT}"
+              break
+            fi
+            set +e
+            bash -c "$TEST_COMMAND" > "../det-test-${ATTEMPT}.log" 2>&1
+            TEST_RC=$?
+            set -e
+            if [ "$TEST_RC" -eq 0 ]; then
+              SUCCESS="true"
+              echo "deterministic test run passed on attempt ${ATTEMPT}"
+              break
+            fi
+            FEEDBACK="$(tail -n 120 "../det-test-${ATTEMPT}.log")"
+            echo "deterministic test run failed on attempt ${ATTEMPT} (rc=${TEST_RC})"
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+          echo "$SUCCESS" > ../success.txt
+          echo "$ATTEMPT" > ../attempts.txt
+          git status --porcelain > ../changed-files.txt || true
+
+      - name: Comment diagnostic when no PR will be opened
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        run: |
+          set -euo pipefail
+          if [ -f success.txt ] && [ "$(cat success.txt)" = "true" ]; then
+            exit 0
+          fi
+          {
+            echo "Muse bug-fix attempt for this issue did not produce a verified fix, so no PR was opened."
+            echo ""
+            if [ -f verdict.json ]; then
+              echo "Model summary:"
+              echo '```json'
+              cat verdict.json
+              echo '```'
+            fi
+            echo ""
+            echo "Attempts used: $(cat attempts.txt 2>/dev/null || echo unknown)"
+          } > comment-body.md
+          gh issue comment "$ISSUE_NUMBER" --body-file comment-body.md
+
+      - name: Commit, push and open PR on verified fix
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        run: |
+          set -euo pipefail
+          if [ ! -f success.txt ] || [ "$(cat success.txt)" != "true" ]; then
+            echo "no verified fix — skipping PR"
+            exit 0
+          fi
+          cd work
+          # A model fix must never rewrite CI: refuse the PR if the
+          # worktree changes touch .github/workflows/ (the W3b/W3c
+          # staging-confinement class, applied pre-emptively).
+          if git status --porcelain | awk '{print $NF}' | grep -q '^\.github/workflows/'; then
+            echo "::error::the fix touched workflow files; refusing to open a PR from it"
+            exit 1
+          fi
+          git add -A
+          git commit -m "fix: muse fix for #${ISSUE_NUMBER}"
+          git push origin "muse/fix-${ISSUE_NUMBER}"
+          cd ..
+          {
+            echo "Closes #${ISSUE_NUMBER}"
+            echo ""
+            echo "Root cause (model summary, verified by a deterministic test run in the runner):"
+            echo '```json'
+            cat verdict.json
+            echo '```'
+            echo ""
+            echo "This PR goes through the ordinary Review gate. Bug-fix never merges its own PR."
+          } > pr-body.md
+          gh pr create --title "fix: #${ISSUE_NUMBER}" --body-file pr-body.md --head "muse/fix-${ISSUE_NUMBER}"
+
+      - name: Write step summary
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Muse Bug Fix"
+            echo "- Issue: #${ISSUE_NUMBER}"
+            echo "- Verified success: $(cat success.txt 2>/dev/null || echo unknown)"
+            echo "- Attempts: $(cat attempts.txt 2>/dev/null || echo unknown)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: muse-bug-fix-result
+          path: |
+            issue.json
+            verdict.json
+            verdict-raw-*.txt
+            det-test-*.log
+            changed-files.txt
+            success.txt
+          retention-days: 30
+          if-no-files-found: ignore

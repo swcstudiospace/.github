@@ -1,0 +1,269 @@
+# Engineering Digest (reusable)
+# What it does: gathers deterministic engineering stats for a window and
+#   opens (or updates) the weekly digest issue in the caller repo.
+# Implements: DESIGN.md §13.6 Knowledge.
+# Claude/Det split: Det gathers EVERY number into stats.json; Muse writes
+#   ONLY the narrative from stats.json.
+# Guardrails: the Det validator extracts every numeral from the narrative
+#   and asserts each appears in stats.json — an invented number fails the
+#   run. Org-wide stats need the optional `token` secret for cross-repo
+#   reads; without it, stats cover the caller repo only and say so.
+name: Engineering Digest (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      days:
+        description: "Window length in days"
+        required: false
+        type: number
+        default: 7
+      host-repo:
+        description: "Repo the digest describes (default: caller repo)"
+        required: false
+        type: string
+        default: ""
+      coverage-layer-path:
+        description: "Optional path to a detections layer JSON for coverage delta"
+        required: false
+        type: string
+        default: ""
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+      token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    name: Build engineering digest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      issues: write
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Gather stats deterministically
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          DAYS: ${{ inputs.days }}
+          HOST_REPO_INPUT: ${{ inputs.host-repo }}
+          CALLER_REPO: ${{ github.repository }}
+          COVERAGE_LAYER_PATH: ${{ inputs.coverage-layer-path }}
+          HAS_TOKEN: ${{ secrets.token != '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+          def gh(args):
+              r = subprocess.run(["gh"] + args, capture_output=True, text=True)
+              if r.returncode != 0:
+                  return None
+              try:
+                  return json.loads(r.stdout) if r.stdout.strip() else None
+              except Exception:
+                  return None
+          repo = os.environ.get("HOST_REPO_INPUT") or os.environ["CALLER_REPO"]
+          days = int(os.environ["DAYS"])
+          now = datetime.datetime.now(datetime.timezone.utc)
+          since = now - datetime.timedelta(days=days)
+          since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+          scope = "caller repo only" if os.environ.get("HAS_TOKEN") != "true" else "cross-repo token supplied; host repo queried"
+          # PRs merged in window
+          prs = gh(["api", f"repos/{repo}/pulls?state=closed&per_page=100", "--paginate"]) or []
+          merged = [p for p in prs if p.get("merged_at") and p["merged_at"] >= since_iso]
+          # Verdict checks observed on merged PRs (approximate, honestly labelled)
+          verdict_total = 0
+          verdict_success = 0
+          for p in merged:
+              sha = (p.get("merge_commit_sha") or "")
+              if not sha:
+                  continue
+              checks = gh(["api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"]) or {}
+              for cr in checks.get("check_runs") or []:
+                  name = (cr.get("name") or "").lower()
+                  if "muse" in name and "review" in name or "verdict" in name:
+                      verdict_total += 1
+                      if cr.get("conclusion") == "success":
+                          verdict_success += 1
+          # Escalations: muse:session-lane issues opened in window
+          issues = gh(["api", f"repos/{repo}/issues?state=all&labels=muse:session-lane&since={since_iso}&per_page=100", "--paginate"]) or []
+          escalations = len([i for i in issues if "pull_request" not in i])
+          # Flake signals: runs with attempt > 1 in window
+          runs_data = gh(["api", f"repos/{repo}/actions/runs?created=>={since.date().isoformat()}&per_page=100", "--paginate"]) or {}
+          runs = runs_data.get("workflow_runs") or [] if isinstance(runs_data, dict) else []
+          flakes = len([r for r in runs if (r.get("run_attempt") or 1) > 1])
+          # Actions minutes: wall-clock sum, labelled as approximate
+          minutes = 0.0
+          for r in runs:
+              try:
+                  a = datetime.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                  b = datetime.datetime.fromisoformat(r["updated_at"].replace("Z", "+00:00"))
+                  minutes += max(0.0, (b - a).total_seconds() / 60.0)
+              except Exception:
+                  pass
+          # Drift findings
+          drift = 0
+          for label in ("drift", "settings-drift", "detection-drift"):
+              found = gh(["api", f"repos/{repo}/issues?state=open&labels={label}&per_page=100"]) or []
+              drift += len([i for i in found if "pull_request" not in i])
+          # Coverage delta
+          coverage = "not available"
+          coverage_detail = {}
+          layer = os.environ.get("COVERAGE_LAYER_PATH") or ""
+          if layer and os.path.exists(layer):
+              try:
+                  cur = json.load(open(layer))
+                  techs = cur.get("techniques") or cur.get("technique_ids") or []
+                  coverage_detail = {"current_technique_count": len(techs)}
+                  coverage = f"current technique count {len(techs)}; previous pack comparison requires a prior layer file in the repo history and is reported only when found"
+              except Exception as e:
+                  coverage = f"not available ({e})"
+          stats = {
+              "repo": repo, "window_days": days, "since": since_iso,
+              "scope_note": scope,
+              "prs_merged": len(merged),
+              "verdict_checks_observed": verdict_total,
+              "verdict_checks_success": verdict_success,
+              "escalations_opened": escalations,
+              "flake_signal_runs_with_attempt_gt_1": flakes,
+              "workflow_runs_in_window": len(runs),
+              "actions_minutes_wall_clock_approx": round(minutes, 1),
+              "drift_open_issues": drift,
+              "detection_coverage": coverage,
+              "detection_coverage_detail": coverage_detail,
+          }
+          json.dump(stats, open("stats.json", "w"), indent=2)
+          print(json.dumps(stats, indent=2))
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          {
+            echo "Write the narrative for an engineering digest from stats.json below."
+            echo "Return exactly one JSON object: {narrative_markdown}."
+            echo "Prompt law: you may not introduce any number that is not in stats.json. No invented counts, percentages or durations."
+            echo ""
+            cat stats.json
+          } > prompt.txt
+
+      - name: Run Muse for narrative only
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate narrative numbers trace to stats
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, sys
+          raw = open("verdict-raw.txt").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end <= start:
+              print("no JSON object"); sys.exit(1)
+          v = json.loads(raw[start:end+1])
+          if "narrative_markdown" not in v:
+              print("missing narrative_markdown"); sys.exit(1)
+          stats_blob = json.dumps(json.load(open("stats.json")))
+          # Numbers present in stats, normalised as strings without trailing .0 variants.
+          allowed = set(re.findall(r"\d+(?:\.\d+)?", stats_blob))
+          allowed |= {str(int(float(x))) for x in list(allowed) if "." in x}
+          # Dates / ISO week numbers in the narrative are handled by Det, not Muse;
+          # flag any numeral in the narrative that is not traceable.
+          narrative = str(v["narrative_markdown"])
+          bad = []
+          for num in re.findall(r"\d+(?:\.\d+)?", narrative):
+              if num not in allowed and num.rstrip("0").rstrip(".") not in allowed:
+                  bad.append(num)
+          if bad:
+              print(f"invented numbers in narrative: {sorted(set(bad))}"); sys.exit(1)
+          json.dump(v, open("verdict.json", "w"), indent=2)
+          print("all narrative numerals trace to stats.json")
+          PY
+
+      - name: Open or update digest issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json
+          stats = json.load(open("stats.json"))
+          v = json.load(open("verdict.json"))
+          today = datetime.date.today()
+          iso = today.isocalendar()
+          marker = f"<!-- muse-digest week={iso.year}-W{iso.week:02d} -->"
+          title = f"Engineering digest — {today.isoformat()}"
+          body = marker + "\n\n" + str(v["narrative_markdown"]) + "\n\n## Stats (deterministic)\n\n```json\n" + json.dumps(stats, indent=2) + "\n```\n"
+          open("digest-title.txt", "w").write(title)
+          open("digest-body.md", "w").write(body)
+          open("digest-marker.txt", "w").write(marker)
+          PY
+          MARKER="$(cat digest-marker.txt)"
+          TITLE="$(cat digest-title.txt)"
+          EXISTING="$(gh issue list --label digest --state open --json number,body --jq "[.[] | select(.body | contains(\"${MARKER}\"))][0].number // empty")"
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file digest-body.md
+            echo "updated digest issue #$EXISTING"
+          else
+            gh issue create --title "$TITLE" --body-file digest-body.md --label digest
+          fi
+
+      - name: Write step summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Engineering Digest"
+            if [ -f stats.json ]; then
+              cat stats.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engineering-digest-result
+          path: |
+            stats.json
+            verdict.json
+            digest-body.md
+          retention-days: 30
+          if-no-files-found: ignore

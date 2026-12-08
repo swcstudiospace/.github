@@ -1,0 +1,341 @@
+# Muse Dependabot Fix (reusable) — v1 platform
+# What it does: fixes a failing Dependabot PR with the minimal compatibility
+#   change, on the Dependabot branch itself, verified by the caller-named
+#   test command.
+# Implements: DESIGN.md §4.5 platform (v1).
+# Claude/Det split: Muse diagnoses the failure and applies a minimal fix
+#   in the working tree; Det validates the diff, re-runs the test command,
+#   and only then commits and pushes.
+# Guardrails: PR author must be dependabot[bot], else refuse. The fix must
+#   not widen any version range beyond the Dependabot proposal — a
+#   fix-introduced version differing from both base and Dependabot's target
+#   is refused. On red after max-attempts rounds, Det posts an assessment
+#   and stops: a major migration is a human decision.
+name: Muse Dependabot Fix (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: "Dependabot PR number with failing checks"
+        required: true
+        type: number
+      test-command:
+        description: "Local equivalent of the failing checks, run in the runner"
+        required: true
+        type: string
+      setup-command:
+        description: "Optional setup command run before tests"
+        required: false
+        type: string
+        default: ""
+      max-attempts:
+        description: "Maximum muse exec rounds"
+        required: false
+        type: number
+        default: 2
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  dependabot-fix:
+    name: Fix failing Dependabot PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Guard — author must be dependabot[bot], capture failing checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          gh pr view "$PR_NUMBER" --json author,title,url,headRefName,baseRefName,body > pr.json
+          gh pr checks "$PR_NUMBER" --json name,state,bucket > checks.json || echo "[]" > checks.json
+          python3 - <<'PY'
+          import json, sys
+          pr = json.load(open("pr.json"))
+          author = ((pr.get("author") or {}).get("login") or "")
+          if author != "dependabot[bot]":
+              print(f"Refused: PR author is {author!r}, not dependabot[bot]")
+              open("refusal.txt", "w").write(f"Refused: this workflow only fixes Dependabot PRs; author is {author}.\n")
+              sys.exit(1)
+          try:
+              checks = json.load(open("checks.json"))
+          except Exception:
+              checks = []
+          failing = [c for c in checks if (c.get("bucket") in ("fail", "cancel") or c.get("state") in ("FAILURE", "CANCELLED"))]
+          json.dump({"pr": pr, "failing_checks": failing}, open("guard.json", "w"), indent=2)
+          print(f"head={pr.get('headRefName')} failing_checks={[c.get('name') for c in failing]}")
+          PY
+
+      - name: Comment refusal
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          if [ -f refusal.txt ]; then
+            gh pr comment "$PR_NUMBER" --body-file refusal.txt || true
+          fi
+
+      - name: Checkout Dependabot PR head branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          path: work
+
+      - name: Record Dependabot proposed versions and base versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          cd work
+          HEAD_REF="$(python3 -c 'import json; print(json.load(open("../pr.json"))["headRefName"])')"
+          BASE_REF="$(python3 -c 'import json; print(json.load(open("../pr.json"))["baseRefName"])')"
+          git checkout "$HEAD_REF"
+          echo "$HEAD_REF" > ../head-ref.txt
+          # Manifest diff introduced by the Dependabot PR itself (base..head)
+          git diff "origin/${BASE_REF}...HEAD" -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../dependabot-manifest.diff || true
+          git diff "origin/${BASE_REF}...HEAD" > ../dependabot-full.diff || true
+          cd ..
+          python3 - <<'PY'
+          import re
+          def versions(path):
+              text = open(path).read() if path else ""
+              added, removed = set(), set()
+              for line in text.splitlines():
+                  vals = re.findall(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?", line)
+                  if line.startswith("+") and not line.startswith("+++"):
+                      added.update(vals)
+                  elif line.startswith("-") and not line.startswith("---"):
+                      removed.update(vals)
+              return added, removed
+          dep_added, dep_removed = versions("dependabot-manifest.diff")
+          json_data = {"dependabot_target_versions": sorted(dep_added), "base_versions": sorted(dep_removed)}
+          import json
+          json.dump(json_data, open("version-sets.json", "w"), indent=2)
+          print(json_data)
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Run setup command
+        if: ${{ inputs.setup-command != '' }}
+        working-directory: work
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: |
+          set -euo pipefail
+          bash -c "$SETUP_COMMAND"
+
+      - name: Capture initial failure tail
+        working-directory: work
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          set -euo pipefail
+          set +e
+          bash -c "$TEST_COMMAND" > ../initial-test.log 2>&1
+          echo "rc=$?" > ../initial-test-rc.txt
+          set -e
+          tail -n 150 ../initial-test.log > ../failure-tail.txt || true
+
+      - name: Attempt fix loop (Muse proposes, Det validates and tests)
+        env:
+          MODEL: ${{ inputs.model }}
+          TEST_COMMAND: ${{ inputs.test-command }}
+          MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          cd work
+          git config user.name "muse[bot]"
+          git config user.email "muse@users.noreply.github.com"
+          FEEDBACK="$(cat ../failure-tail.txt)"
+          ATTEMPT=1
+          SUCCESS="false"
+          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+            {
+              echo "You are in the checkout of a Dependabot PR branch in your current working directory."
+              echo "PR record:"
+              cat ../pr.json
+              echo ""
+              echo "Failing checks:"
+              cat ../guard.json
+              echo ""
+              echo "Failure output tail:"
+              echo "$FEEDBACK"
+              echo ""
+              echo "Apply the MINIMAL compatibility fix for this failure. Do not widen any version range beyond what Dependabot proposed. Do not perform a major migration."
+              echo "Leave changes UNCOMMITTED. At the end print exactly one JSON object: {diagnosis, files_changed: [], range_widened: false}."
+            } > ../prompt.txt
+            muse exec --model "$MODEL" "$(cat ../prompt.txt)" > "../verdict-raw-${ATTEMPT}.txt" || true
+            python3 - "../verdict-raw-${ATTEMPT}.txt" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          start, end = raw.find("{"), raw.rfind("}")
+          v = {"diagnosis": "no JSON summary from model", "files_changed": [], "range_widened": False}
+          if start >= 0 and end > start:
+              try:
+                  parsed = json.loads(raw[start:end+1])
+                  if isinstance(parsed, dict):
+                      v = parsed
+              except Exception:
+                  pass
+          json.dump(v, open("../verdict.json", "w"), indent=2)
+          print(json.dumps(v, indent=2))
+          PY
+            if [ "$(python3 -c 'import json; print(str(json.load(open("../verdict.json")).get("range_widened", False)).lower())')" = "true" ]; then
+              echo "model reports range_widened=true — refusing"
+              break
+            fi
+            # Det validator: no fix-introduced version outside base ∪ Dependabot target sets.
+            git diff -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../fix-manifest.diff || true
+            python3 - <<'PY'
+          import json, re, sys
+          sets = json.load(open("../version-sets.json"))
+          allowed = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
+          text = open("../fix-manifest.diff").read()
+          introduced = set()
+          for line in text.splitlines():
+              if line.startswith("+") and not line.startswith("+++"):
+                  introduced.update(re.findall(r"\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?", line))
+          # Only flag versions that appear on a changed manifest line naming a version field;
+          # a conservative check: any introduced version not in the allowed set fails.
+          bad = sorted(v for v in introduced if v not in allowed)
+          if bad:
+              print(f"fix introduces versions beyond Dependabot proposal: {bad}")
+              open("../range-violation.txt", "w").write(", ".join(bad))
+              sys.exit(1)
+          print("version-range validator passed")
+          PY
+            if [ -f ../range-violation.txt ]; then
+              echo "range violation — refusing to proceed"
+              break
+            fi
+            set +e
+            bash -c "$TEST_COMMAND" > "../det-test-${ATTEMPT}.log" 2>&1
+            TEST_RC=$?
+            set -e
+            if [ "$TEST_RC" -eq 0 ]; then
+              SUCCESS="true"
+              echo "deterministic test run passed on attempt ${ATTEMPT}"
+              break
+            fi
+            FEEDBACK="$(tail -n 150 "../det-test-${ATTEMPT}.log")"
+            ATTEMPT=$((ATTEMPT + 1))
+          done
+          echo "$SUCCESS" > ../success.txt
+          echo "$ATTEMPT" > ../attempts.txt
+          git status --porcelain > ../changed-files.txt || true
+
+      - name: Push fix to Dependabot branch on verified green
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          if [ ! -f success.txt ] || [ "$(cat success.txt)" != "true" ]; then
+            echo "not green — no push"
+            exit 0
+          fi
+          cd work
+          # A model fix must never rewrite CI: refuse the push if the
+          # worktree changes touch .github/workflows/.
+          if git status --porcelain | awk '{print $NF}' | grep -q '^\.github/workflows/'; then
+            echo "::error::the fix touched workflow files; refusing to push it"
+            exit 1
+          fi
+          git add -A
+          git commit -m "fix: compatibility fix for Dependabot PR #${PR_NUMBER}"
+          git push origin "HEAD:$(cat ../head-ref.txt)"
+
+      - name: Post assessment and stop when not green
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          if [ -f success.txt ] && [ "$(cat success.txt)" = "true" ]; then
+            exit 0
+          fi
+          {
+            echo "Muse Dependabot-fix assessment: no verified fix was pushed."
+            echo ""
+            if [ -f range-violation.txt ]; then
+              echo "Stopped: the proposed fix introduced versions beyond the Dependabot proposal: $(cat range-violation.txt)"
+              echo ""
+            fi
+            if [ -f verdict.json ]; then
+              echo '```json'
+              cat verdict.json
+              echo '```'
+              echo ""
+            fi
+            echo "Attempts used: $(cat attempts.txt 2>/dev/null || echo unknown). If this needs a major migration, that is a human decision."
+          } > assessment.md
+          gh pr comment "$PR_NUMBER" --body-file assessment.md
+
+      - name: Write step summary
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Muse Dependabot Fix"
+            echo "- PR: #${PR_NUMBER}"
+            echo "- Verified success: $(cat success.txt 2>/dev/null || echo unknown)"
+            echo "- Attempts: $(cat attempts.txt 2>/dev/null || echo unknown)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: muse-dependabot-fix-result
+          path: |
+            pr.json
+            guard.json
+            version-sets.json
+            verdict.json
+            verdict-raw-*.txt
+            det-test-*.log
+            initial-test.log
+            success.txt
+            assessment.md
+          retention-days: 30
+          if-no-files-found: ignore

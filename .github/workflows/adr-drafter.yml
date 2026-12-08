@@ -1,0 +1,260 @@
+# ADR Drafter (reusable)
+# What it does: drafts an Architecture Decision Record from a merged PR
+#   labelled `decision` and opens a docs PR adding it under the ADR dir.
+# Implements: DESIGN.md §13.6 Knowledge.
+# Claude/Det split: Det gathers the PR record and verifies citations and
+#   numbering; Muse only drafts the ADR text and slug from that record.
+# Guardrails: an unresolvable cited PR/issue link fails the run (fail
+#   closed); the ADR number is assigned deterministically by scanning the
+#   ADR directory, never by the model; no merge is performed here.
+name: ADR Drafter (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: "Merged PR number labelled decision"
+        required: true
+        type: number
+      adr-dir:
+        description: "Directory holding ADR markdown files"
+        required: false
+        type: string
+        default: "docs/adr"
+      adr-index-path:
+        description: "Optional path to an ADR index file (recorded, not edited)"
+        required: false
+        type: string
+        default: ""
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  draft-adr:
+    name: Draft ADR from merged decision PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Gather PR record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          gh pr view "$PR_NUMBER" --json title,body,author,mergedAt,labels,url > pr-core.json
+          gh pr view "$PR_NUMBER" --json comments,reviews > pr-discussion.json
+          gh pr diff "$PR_NUMBER" --patch > pr.diff || true
+          gh pr view "$PR_NUMBER" --json files > pr-files.json
+          python3 - <<'PY'
+          import json, subprocess
+          core = json.load(open("pr-core.json"))
+          disc = json.load(open("pr-discussion.json"))
+          files = json.load(open("pr-files.json"))
+          comments = disc.get("comments") or []
+          reviews = disc.get("reviews") or []
+          record = {
+              "pr": core,
+              "comments": [{"author": (c.get("author") or {}).get("login"), "body": c.get("body", "")} for c in comments],
+              "reviews": [{"author": (r.get("author") or {}).get("login"), "state": r.get("state"), "body": r.get("body", "")} for r in reviews],
+              "files": files.get("files") or [],
+              "diff_stat": {"files_changed": len(files.get("files") or [])},
+          }
+          json.dump(record, open("pr-record.json", "w"), indent=2)
+          labels = [x.get("name") for x in (core.get("labels") or [])]
+          print(f"labels={labels} mergedAt={core.get('mergedAt')}")
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        env:
+          ADR_DIR: ${{ inputs.adr-dir }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You draft an Architecture Decision Record from the PR record below."
+            echo "Return exactly one JSON object, no prose outside it, with keys:"
+            echo "filename_slug (kebab-case, no number, no extension), adr_markdown (full markdown), cited_links (array of strings: #N references or URLs cited)."
+            echo "The ADR must contain Context, Decision, Consequences, and Dissent sections."
+            echo "Include a Dissent section only if dissent is present in the record; otherwise write 'None recorded.'"
+            echo "Cite only PRs, issues or URLs that appear in the record. Do not invent citations."
+            echo ""
+            echo "PR record (pr-record.json):"
+            cat pr-record.json
+          } > prompt.txt
+
+      - name: Run Muse to draft ADR
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict and verify citations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, sys
+          raw = open("verdict-raw.txt").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end <= start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              v = json.loads(raw[start:end+1])
+          except Exception as e:
+              print(f"invalid JSON: {e}"); sys.exit(1)
+          for k in ("filename_slug", "adr_markdown", "cited_links"):
+              if k not in v:
+                  print(f"missing key {k}"); sys.exit(1)
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(v["filename_slug"])):
+              print("filename_slug is not kebab-case"); sys.exit(1)
+          if not isinstance(v["cited_links"], list):
+              print("cited_links must be a list"); sys.exit(1)
+          md = str(v["adr_markdown"])
+          refs = set(re.findall(r"#(\d+)", md))
+          urls = set(re.findall(r"https?://[^\s)\]]+", md))
+          for link in v["cited_links"]:
+              s = str(link)
+              m = re.fullmatch(r"#(\d+)", s)
+              if m:
+                  refs.add(m.group(1))
+              elif s.startswith("http"):
+                  urls.add(s)
+              else:
+                  print(f"unrecognised citation form: {s}"); sys.exit(1)
+          json.dump({"refs": sorted(refs, key=int), "urls": sorted(urls)}, open("citations.json", "w"), indent=2)
+          json.dump(v, open("verdict.json", "w"), indent=2)
+          print(f"refs={sorted(refs)} urls={len(urls)}")
+          PY
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          repo = os.environ["REPO"]
+          cites = json.load(open("citations.json"))
+          # Every #N must resolve as an issue or PR in this repo.
+          for n in cites["refs"]:
+              r = subprocess.run(["gh", "api", f"repos/{repo}/issues/{n}", "--silent"], capture_output=True)
+              if r.returncode != 0:
+                  print(f"citation #{n} does not resolve in {repo}"); sys.exit(1)
+          # URLs that point at this repo's issues/pulls must also resolve.
+          for u in cites["urls"]:
+              import re
+              m = re.search(r"/(?:issues|pull)/(\d+)", u)
+              if m and repo in u:
+                  r = subprocess.run(["gh", "api", f"repos/{repo}/issues/{m.group(1)}", "--silent"], capture_output=True)
+                  if r.returncode != 0:
+                      print(f"citation URL {u} does not resolve"); sys.exit(1)
+              elif u.startswith("http"):
+                  print(f"external citation recorded without verification: {u}")
+          print("all in-repo citations resolve")
+          PY
+
+      - name: Assign next ADR number and write file
+        env:
+          ADR_DIR: ${{ inputs.adr-dir }}
+          ADR_INDEX_PATH: ${{ inputs.adr-index-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ADR_DIR"
+          python3 - <<'PY'
+          import glob, json, os, re
+          adr_dir = os.environ["ADR_DIR"]
+          nums = []
+          for p in glob.glob(os.path.join(adr_dir, "[0-9]*-*.md")):
+              m = re.match(r"(\d+)-", os.path.basename(p))
+              if m:
+                  nums.append(int(m.group(1)))
+          nxt = (max(nums) + 1) if nums else 1
+          v = json.load(open("verdict.json"))
+          slug = v["filename_slug"]
+          name = f"{nxt:04d}-{slug}.md"
+          path = os.path.join(adr_dir, name)
+          with open(path, "w") as f:
+              f.write(v["adr_markdown"].rstrip() + "\n")
+          meta = {"number": nxt, "slug": slug, "path": path, "branch": f"muse/adr-{nxt:04d}-{slug}", "index_path": os.environ.get("ADR_INDEX_PATH", "")}
+          json.dump(meta, open("adr-meta.json", "w"), indent=2)
+          print(path)
+          PY
+
+      - name: Open docs PR with the ADR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          BRANCH="$(python3 -c 'import json; print(json.load(open("adr-meta.json"))["branch"])')"
+          ADR_PATH="$(python3 -c 'import json; print(json.load(open("adr-meta.json"))["path"])')"
+          git config user.name "muse[bot]"
+          git config user.email "muse@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add "$ADR_PATH"
+          git commit -m "docs(adr): add ADR from PR #${PR_NUMBER}"
+          git push origin "$BRANCH"
+          {
+            echo "Drafted from merged decision PR #${PR_NUMBER}."
+            echo ""
+            echo "Citations were verified deterministically against the repository before this PR was opened."
+          } > pr-body.txt
+          gh pr create --title "docs(adr): ADR from PR #${PR_NUMBER}" --body-file pr-body.txt --head "$BRANCH"
+
+      - name: Write step summary
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## ADR Drafter"
+            if [ -f adr-meta.json ]; then
+              echo "- ADR file: $(python3 -c 'import json; print(json.load(open("adr-meta.json"))["path"])')"
+            fi
+            echo "- Source PR: #${PR_NUMBER}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: adr-drafter-result
+          path: |
+            pr-record.json
+            verdict.json
+            citations.json
+            adr-meta.json
+          retention-days: 30
+          if-no-files-found: ignore
