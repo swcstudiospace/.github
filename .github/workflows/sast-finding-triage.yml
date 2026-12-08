@@ -105,17 +105,24 @@ jobs:
           set -euo pipefail
           python3 - <<'PYEOF'
           import json, os, pathlib
-          sarif_path = pathlib.Path("caller") / os.environ["SARIF_PATH"]
+          root = pathlib.Path("caller").resolve()
+          sarif_path = (root / os.environ["SARIF_PATH"]).resolve()
+          if not sarif_path.is_relative_to(root):
+              raise SystemExit("sarif-path escapes the caller checkout")
           max_findings = int(os.environ["MAX_FINDINGS"])
           data = json.loads(sarif_path.read_text(encoding="utf-8"))
           findings = []
+          capped = False
           for run in data.get("runs", []):
+              if capped:
+                  break
               rules = {}
               tool = run.get("tool", {}).get("driver", {})
               for rule in tool.get("rules", []) or []:
                   rules[rule.get("id", "")] = rule
               for result in run.get("results", []) or []:
                   if len(findings) >= max_findings:
+                      capped = True
                       break
                   locations = result.get("locations", []) or []
                   phys = {}
@@ -215,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
-          import datetime, json, os, pathlib, subprocess
+          import datetime, json, os, pathlib, posixpath, subprocess
 
           def run(cmd, cwd=None, check=False):
               return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=check)
@@ -250,9 +257,14 @@ jobs:
                       continue
                   if p == "/dev/null":
                       continue
-                  if p.startswith("/") or ".." in p.split("/") or p.startswith(".github/workflows/"):
+                  # Judge the NORMALIZED path: ./, // and internal ..
+                  # segments must not smuggle a protected path past the
+                  # prefix check (review finding, PR #17).
+                  norm = posixpath.normpath(p)
+                  parts = norm.split("/")
+                  if p.startswith("/") or norm == ".." or norm.startswith("../") or parts[:2] == [".github", "workflows"]:
                       return None
-                  paths.append(p)
+                  paths.append(norm)
               return paths or None
 
           for item in verdict["verdicts"]:

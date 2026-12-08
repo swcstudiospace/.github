@@ -98,7 +98,10 @@ jobs:
           set -euo pipefail
           python3 - <<'PYEOF'
           import json, os, pathlib
-          path = pathlib.Path("caller") / os.environ["RESULTS_PATH"]
+          root = pathlib.Path("caller").resolve()
+          path = (root / os.environ["RESULTS_PATH"]).resolve()
+          if not path.is_relative_to(root):
+              raise SystemExit("results-path escapes the caller checkout")
           scanner = os.environ["SCANNER"]
           max_findings = int(os.environ["MAX_FINDINGS"])
           data = json.loads(path.read_text(encoding="utf-8"))
@@ -194,7 +197,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
-          import datetime, json, os, pathlib, subprocess
+          import datetime, json, os, pathlib, posixpath, subprocess
           def run(cmd, cwd=None):
               return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
           findings = {f["finding_index"]: f for f in json.loads(pathlib.Path("findings.json").read_text(encoding="utf-8"))}
@@ -234,9 +237,14 @@ jobs:
                       continue
                   if p == "/dev/null":
                       continue
-                  if p.startswith("/") or ".." in p.split("/") or p.startswith(".github/workflows/"):
+                  # Judge the NORMALIZED path: ./, // and internal ..
+                  # segments must not smuggle a protected path past the
+                  # prefix check (review finding, PR #17).
+                  norm = posixpath.normpath(p)
+                  parts = norm.split("/")
+                  if p.startswith("/") or norm == ".." or norm.startswith("../") or parts[:2] == [".github", "workflows"]:
                       return None
-                  paths.append(p)
+                  paths.append(norm)
               return paths or None
           for item in verdict["verdicts"]:
               f = findings[item["finding_index"]]
@@ -277,6 +285,8 @@ jobs:
                       # extra ignores (review finding, PR #17).
                       rationale_line = " ".join(str(item["rationale"]).split())
                       id_line = " ".join(str(f["id"]).split())
+                      if existing and not existing.endswith("\n"):
+                          existing += "\n"
                       target.write_text(existing + f"# muse: {rationale_line} (expires {expiry})\n{id_line}\n", encoding="utf-8")
                       rel = ".trivyignore"
                   else:

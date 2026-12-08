@@ -102,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
-          import base64, json, os, pathlib, subprocess, urllib.request
+          import base64, json, os, pathlib, re, subprocess, urllib.parse, urllib.request
 
           def gh_api(path):
               out = subprocess.run(["gh", "api", path], text=True, capture_output=True)
@@ -112,11 +112,20 @@ jobs:
               except json.JSONDecodeError: return None
 
           advisory_id = os.environ["ADVISORY_ID"]
+          # The id becomes a URL path segment below: only the OSV id
+          # shapes are legal, anything else is refused before it can
+          # reshape the request (review finding, PR #17).
+          if not re.fullmatch(r"(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-\d{4}-\d{4,7})", advisory_id):
+              raise SystemExit(f"advisory-id is not a GHSA/CVE id: {advisory_id!r}")
           advisory = {}
           if os.environ.get("ADVISORY_JSON"):
-              advisory = json.loads((pathlib.Path("caller") / os.environ["ADVISORY_JSON"]).read_text(encoding="utf-8"))
+              root = pathlib.Path("caller").resolve()
+              target = (root / os.environ["ADVISORY_JSON"]).resolve()
+              if not target.is_relative_to(root):
+                  raise SystemExit("advisory-json escapes the caller checkout")
+              advisory = json.loads(target.read_text(encoding="utf-8"))
           else:
-              url = f"https://api.osv.dev/v1/vulns/{advisory_id}"
+              url = f"https://api.osv.dev/v1/vulns/{urllib.parse.quote(advisory_id, safe='')}"
               with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310 - fixed OSV host, id from caller
                   advisory = json.loads(resp.read().decode("utf-8"))
           package = advisory.get("package", "")

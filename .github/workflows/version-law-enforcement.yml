@@ -106,6 +106,18 @@ jobs:
           changelog = os.environ["CHANGELOG_PATH"]
           base_sha = os.environ["BASE_SHA"]
           head_sha = os.environ["HEAD_SHA"] or os.environ.get("GITHUB_SHA", "")
+          # SHAs and paths reach git as single arguments below; validate
+          # their shapes so a caller value cannot become a git option or
+          # a range/path trick (review finding, PR #17).
+          for label, sha in (("base-sha", base_sha), ("head-sha", head_sha)):
+              if not re.fullmatch(r"[0-9a-f]{7,64}", sha or ""):
+                  print(f"::error::{label} is not a hex SHA: {sha!r}")
+                  sys.exit(2)
+          for label, path in (("version-file", version_file), ("changelog-path", changelog)):
+              parts = path.replace("\\", "/").split("/")
+              if path.startswith(("/", "-")) or ".." in parts:
+                  print(f"::error::{label} is not a safe relative path: {path!r}")
+                  sys.exit(2)
           base_version = extract(git_show(base_sha, version_file), pattern)
           head_version = extract(git_show(head_sha, version_file), pattern)
           checks = []
@@ -119,7 +131,12 @@ jobs:
           changelog_changed = bool(diff.stdout.strip())
           checks.append({"check": "changelog changed", "pass": changelog_changed, "detail": changelog})
           changelog_text = git_show(head_sha, changelog) or ""
-          contains = bool(head_version) and head_version in changelog_text
+          # Bounded match, not a substring test: "1.2" must not be
+          # satisfied by "1.2.3", "11.2" or "1.20" in the changelog
+          # (review finding, PR #17).
+          contains = bool(head_version) and re.search(
+              r"(?<![0-9A-Za-z.])v?" + re.escape(head_version) + r"(?![0-9A-Za-z.])",
+              changelog_text) is not None
           checks.append({"check": "changelog contains new version", "pass": bool(contains), "detail": head_version or ""})
           passed = all(c["pass"] for c in checks)
           result = {"base_version": base_version, "head_version": head_version, "checks": checks, "pass": passed}

@@ -99,7 +99,11 @@ jobs:
           import json, os, pathlib
           if not os.environ.get("LICENCES_PATH"):
               raise SystemExit("licences-path is required (directly, or as the output of licences-command)")
-          entries = json.loads((pathlib.Path("caller") / os.environ["LICENCES_PATH"]).read_text(encoding="utf-8"))
+          root = pathlib.Path("caller").resolve()
+          licences_file = (root / os.environ["LICENCES_PATH"]).resolve()
+          if not licences_file.is_relative_to(root):
+              raise SystemExit("licences-path escapes the caller checkout")
+          entries = json.loads(licences_file.read_text(encoding="utf-8"))
           if not isinstance(entries, list):
               raise SystemExit("licences JSON must be a list of {name, version, license}")
           allowlist = {str(x).strip() for x in json.loads(os.environ["ALLOWLIST"])}
@@ -206,7 +210,11 @@ jobs:
               "", "## Remediation options (draft — no exception is granted by this issue)", "", options, "",
           ])
           pathlib.Path("issue-body.md").write_text(body, encoding="utf-8")
-          subprocess.run(["gh", "issue", "create", "--title", f"Licence compliance: {len(result['violations'])} violation(s) ({result['ecosystem']})", "--body-file", "issue-body.md"], cwd="caller", text=True, capture_output=True)
+          created = subprocess.run(["gh", "issue", "create", "--title", f"Licence compliance: {len(result['violations'])} violation(s) ({result['ecosystem']})", "--body-file", "issue-body.md"], cwd="caller", text=True, capture_output=True)
+          if created.returncode != 0:
+              # The issue is the action's output: failing to open it must
+              # fail the step, not pass silently (review finding, PR #17).
+              raise SystemExit(f"gh issue create failed: {created.stderr.strip()}")
           PYEOF
           {
             echo "## Licence compliance"
