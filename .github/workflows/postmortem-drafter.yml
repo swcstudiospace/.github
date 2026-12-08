@@ -162,6 +162,15 @@ jobs:
           for k in ("timeline", "impact", "root_cause", "what_fixed_it", "followups"):
               if k not in v:
                   print(f"missing key {k}"); sys.exit(1)
+          # The follow-up issue step indexes f["title"] / f["detail"]
+          # directly: a followup without both must fail validation here,
+          # not crash (or open an empty issue) downstream (review
+          # finding, PR #19).
+          if not isinstance(v["followups"], list):
+              print("followups is not a list"); sys.exit(1)
+          for f in v["followups"]:
+              if not isinstance(f, dict) or not str(f.get("title") or "").strip() or not str(f.get("detail") or "").strip():
+                  print(f"followup missing title/detail: {f!r}"); sys.exit(1)
           gathered = json.load(open("gathered.json"))
           blob = json.dumps(gathered)
           timestamps = set(re.findall(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?", blob))

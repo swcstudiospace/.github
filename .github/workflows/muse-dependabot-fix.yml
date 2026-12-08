@@ -221,8 +221,14 @@ jobs:
               break
             fi
             # Det validator: no fix-introduced version outside base ∪ Dependabot target sets.
+            # The validator signals via range-violation.txt + exit 1; under
+            # set -e a bare call would kill the step before the refusal
+            # path (and the success/attempts bookkeeping) can run, so the
+            # call is guarded and the file check below decides (review
+            # finding, PR #19).
+            rm -f ../range-violation.txt
             git diff -- '*.json' '*.toml' '*.yaml' '*.yml' '*.lock' '*.txt' '*.mod' '*.sum' > ../fix-manifest.diff || true
-            python3 - <<'PY'
+            python3 - <<'PY' || true
           import json, re, sys
           sets = json.load(open("../version-sets.json"))
           allowed = set(sets["dependabot_target_versions"]) | set(sets["base_versions"])
@@ -273,8 +279,24 @@ jobs:
           fi
           cd work
           # A model fix must never rewrite CI: refuse the push if the
-          # worktree changes touch .github/workflows/.
-          if git status --porcelain | awk '{print $NF}' | grep -q '^\.github/workflows/'; then
+          # worktree changes touch .github/workflows/. Porcelain is
+          # parsed NUL-separated: whitespace-splitting (awk $NF) would
+          # let a spaced workflow path evade the guard (review
+          # findings, PR #19).
+          if python3 - <<'PY'
+          import subprocess, sys
+          raw = subprocess.run(["git", "status", "--porcelain=v1", "-z"], capture_output=True).stdout
+          paths = []
+          for entry in raw.split(b"\0"):
+              if not entry:
+                  continue
+              if len(entry) > 3 and entry[2:3] == b" ":
+                  paths.append(entry[3:].decode("utf-8", "replace"))
+              else:
+                  paths.append(entry.decode("utf-8", "replace"))
+          sys.exit(0 if any(p.startswith(".github/workflows/") for p in paths) else 1)
+          PY
+          then
             echo "::error::the fix touched workflow files; refusing to push it"
             exit 1
           fi

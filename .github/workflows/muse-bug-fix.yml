@@ -238,9 +238,24 @@ jobs:
           fi
           cd work
           # A model fix must never rewrite CI: refuse the PR if the
-          # worktree changes touch .github/workflows/ (the W3b/W3c
-          # staging-confinement class, applied pre-emptively).
-          if git status --porcelain | awk '{print $NF}' | grep -q '^\.github/workflows/'; then
+          # worktree changes touch .github/workflows/. Porcelain is
+          # parsed NUL-separated: whitespace-splitting (awk $NF) would
+          # let a spaced workflow path evade the guard (review
+          # findings, PR #19).
+          if python3 - <<'PY'
+          import subprocess, sys
+          raw = subprocess.run(["git", "status", "--porcelain=v1", "-z"], capture_output=True).stdout
+          paths = []
+          for entry in raw.split(b"\0"):
+              if not entry:
+                  continue
+              if len(entry) > 3 and entry[2:3] == b" ":
+                  paths.append(entry[3:].decode("utf-8", "replace"))
+              else:
+                  paths.append(entry.decode("utf-8", "replace"))
+          sys.exit(0 if any(p.startswith(".github/workflows/") for p in paths) else 1)
+          PY
+          then
             echo "::error::the fix touched workflow files; refusing to open a PR from it"
             exit 1
           fi
