@@ -269,8 +269,14 @@ jobs:
                       run(["git", "checkout", "-b", branch], cwd=tmp)
                       for rel in edited: run(["git", "add", rel], cwd=tmp)
                       run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix(deps): bump {package} to {fixed} ({advisory['id']})"], cwd=tmp)
-                      run(["git", "push", "origin", branch], cwd=tmp)
-                      run(["gh", "pr", "create", "--repo", repo, "--head", branch, "--title", f"fix(deps): bump {package} to {fixed}", "--body", f"Advisory {advisory['id']}.\n\n{item['rationale']}"])
+                      push = run(["git", "push", "origin", branch], cwd=tmp)
+                      if push.returncode != 0:
+                          # Never record a PR outcome for a push that
+                          # failed (review finding, PR #17).
+                          outcomes.append({"repo": repo, "outcome": "bump-push-failed", "branch": branch}); continue
+                      pr = run(["gh", "pr", "create", "--repo", repo, "--head", branch, "--title", f"fix(deps): bump {package} to {fixed}", "--body", f"Advisory {advisory['id']}.\n\n{item['rationale']}"])
+                      if pr.returncode != 0:
+                          outcomes.append({"repo": repo, "outcome": "bump-pr-create-failed", "branch": branch}); continue
                       outcomes.append({"repo": repo, "outcome": "bump-pr", "branch": branch})
                   elif item["verdict"] == "ignore":
                       is_cargo = (work / "Cargo.toml").exists()
@@ -282,7 +288,12 @@ jobs:
                                   existing = re.sub(r"(ignore\s*=\s*\[)", rf'\1"{advisory["id"]}", ', existing, count=1)
                               else:
                                   existing = existing.rstrip() + f'\n[advisories]\nignore = ["{advisory["id"]}"]\n'
-                          existing = existing.rstrip() + f'\n# muse: {item["evidence"]} (expires {expiry})\n'
+                          # Model evidence is free text: collapse ALL
+                          # whitespace so it can only ever be ONE comment
+                          # line - a newline here would inject arbitrary
+                          # lines into audit.toml (review finding, PR #17).
+                          evidence_line = " ".join(str(item["evidence"]).split())
+                          existing = existing.rstrip() + f'\n# muse: {evidence_line} (expires {expiry})\n'
                           target.write_text(existing, encoding="utf-8"); rel = ".cargo/audit.toml"
                       else:
                           target = work / ".github" / "muse-suppressions" / "advisories.json"; target.parent.mkdir(parents=True, exist_ok=True)
@@ -295,8 +306,12 @@ jobs:
                       run(["git", "checkout", "-b", branch + "-ignore"], cwd=tmp)
                       run(["git", "add", rel], cwd=tmp)
                       run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: ignore {advisory['id']} until {expiry}"], cwd=tmp)
-                      run(["git", "push", "origin", branch + "-ignore"], cwd=tmp)
-                      run(["gh", "pr", "create", "--repo", repo, "--head", branch + "-ignore", "--title", f"chore: ignore {advisory['id']} (expires {expiry})", "--body", f"Reachability evidence: {item['evidence']}\n\n{item['rationale']}"])
+                      push = run(["git", "push", "origin", branch + "-ignore"], cwd=tmp)
+                      if push.returncode != 0:
+                          outcomes.append({"repo": repo, "outcome": "ignore-push-failed", "branch": branch + "-ignore"}); continue
+                      pr = run(["gh", "pr", "create", "--repo", repo, "--head", branch + "-ignore", "--title", f"chore: ignore {advisory['id']} (expires {expiry})", "--body", f"Reachability evidence: {item['evidence']}\n\n{item['rationale']}"])
+                      if pr.returncode != 0:
+                          outcomes.append({"repo": repo, "outcome": "ignore-pr-create-failed", "branch": branch + "-ignore"}); continue
                       outcomes.append({"repo": repo, "outcome": "ignore-pr", "expires": expiry})
                   else:
                       run(["gh", "issue", "create", "--repo", repo, "--label", "muse:session-lane", "--title", f"Advisory {advisory['id']}: session-lane analysis for {package}", "--body", f"Evidence: {item.get('evidence','')}\n\n{item['rationale']}"])

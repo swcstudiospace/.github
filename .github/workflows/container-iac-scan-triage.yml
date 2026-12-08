@@ -260,7 +260,14 @@ jobs:
                   if scanner == "trivy":
                       target = repo_dir / ".trivyignore"
                       existing = target.read_text(encoding="utf-8") if target.exists() else ""
-                      target.write_text(existing + f"# muse: {item['rationale']} (expires {expiry})\n{f['id']}\n", encoding="utf-8")
+                      # .trivyignore is line-oriented and model text is
+                      # free-form: collapse all whitespace so the rationale
+                      # can only ever be one comment line and the id one
+                      # entry line - a newline would inject arbitrary
+                      # extra ignores (review finding, PR #17).
+                      rationale_line = " ".join(str(item["rationale"]).split())
+                      id_line = " ".join(str(f["id"]).split())
+                      target.write_text(existing + f"# muse: {rationale_line} (expires {expiry})\n{id_line}\n", encoding="utf-8")
                       rel = ".trivyignore"
                   else:
                       target = repo_dir / ".github" / "muse-suppressions" / "iac.json"
