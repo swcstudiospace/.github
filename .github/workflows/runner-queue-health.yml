@@ -1,0 +1,177 @@
+# Runner & Queue Health (org reusable): DESIGN.md section 13.5. Sweeps the
+# in-scope repos for queued runs older than the queue threshold, in-progress
+# runs older than the stuck threshold, and queue-time growth (average wait
+# of runs started in the last 24h vs the prior 6 days). Posts ONE health
+# note (an issue in the caller repo, updated in place) when a threshold
+# trips - and is silent otherwise, because a health action that cries on a
+# schedule trains everyone to ignore it.
+#
+# It exists because on 2026-12-08 removal PRs sat in a runner backlog
+# unnoticed. Deterministic only; cross-repo reads need the optional
+# AUDIT_TOKEN secret, without which the sweep covers the caller repo.
+name: Runner & Queue Health (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      repositories:
+        description: "JSON array of owner/repo to sweep (empty = the caller repo only)"
+        type: string
+        required: false
+        default: "[]"
+      queued-threshold-minutes:
+        description: "A queued run older than this is an offender"
+        type: number
+        required: false
+        default: 30
+      stuck-threshold-minutes:
+        description: "An in-progress run older than this is an offender"
+        type: number
+        required: false
+        default: 120
+    secrets:
+      AUDIT_TOKEN:
+        description: "Optional token with actions:read across the swept repos."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    name: Runner & queue health
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      issues: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.AUDIT_TOKEN || github.token }}
+      REPOSITORIES: ${{ inputs.repositories }}
+      CALLER_REPO: ${{ github.repository }}
+      QUEUED_THRESHOLD: ${{ inputs.queued-threshold-minutes }}
+      STUCK_THRESHOLD: ${{ inputs.stuck-threshold-minutes }}
+    steps:
+      - name: Sweep queued and in-progress runs
+        id: sweep
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from datetime import datetime, timezone, timedelta
+
+          api_failures, api_calls = [], 0
+
+          def gh(path):
+              # None on failure, recorded in api_failures: an API failure
+              # (token scope, outage) must never masquerade as an empty,
+              # healthy queue (review finding, PR #16).
+              nonlocal api_calls
+              api_calls += 1
+              out = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+              if out.returncode != 0:
+                  api_failures.append({"path": path, "error": (out.stderr or "").strip().splitlines()[:1]})
+                  return None
+              return json.loads(out.stdout) if out.stdout.strip() else {}
+
+          def parse(ts):
+              return datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
+
+          now = datetime.now(timezone.utc)
+          q_thresh = timedelta(minutes=float(os.environ["QUEUED_THRESHOLD"]))
+          s_thresh = timedelta(minutes=float(os.environ["STUCK_THRESHOLD"]))
+          repos = json.loads(os.environ["REPOSITORIES"] or "[]") or [os.environ["CALLER_REPO"]]
+          offenders, growth = [], {}
+          for repo in repos:
+              for status, thresh, kind in (("queued", q_thresh, "queued"), ("in_progress", s_thresh, "stuck")):
+                  data = gh(f"repos/{repo}/actions/runs?status={status}&per_page=50")
+                  for run in (data or {}).get("workflow_runs", []):
+                      created = parse(run["created_at"])
+                      age = now - created if created else timedelta(0)
+                      if age > thresh:
+                          offenders.append({
+                              "repo": repo, "kind": kind, "run_id": run["id"],
+                              "workflow": run["name"], "age_minutes": round(age.total_seconds() / 60),
+                              "url": run["html_url"],
+                          })
+              # Queue-time growth: mean created->updated proxy is not a wait
+              # time; use run_started_at when present (Actions API field).
+              recent = gh(f"repos/{repo}/actions/runs?per_page=100&created=>{(now - timedelta(days=7)).date()}")
+              waits_recent, waits_prior = [], []
+              for run in (recent or {}).get("workflow_runs", []):
+                  started = parse(run.get("run_started_at"))
+                  created = parse(run["created_at"])
+                  if started and created:
+                      wait = (started - created).total_seconds() / 60
+                      if created > now - timedelta(days=1):
+                          waits_recent.append(wait)
+                      else:
+                          waits_prior.append(wait)
+              if waits_recent and waits_prior:
+                  growth[repo] = {
+                      "mean_wait_24h_min": round(sum(waits_recent) / len(waits_recent), 1),
+                      "mean_wait_prior_min": round(sum(waits_prior) / len(waits_prior), 1),
+                  }
+          growth_flags = {r: g for r, g in growth.items()
+                          if g["mean_wait_prior_min"] > 0 and g["mean_wait_24h_min"] > 2 * g["mean_wait_prior_min"]}
+          for failure in api_failures:
+              print(f"::warning::GitHub API call failed: {failure['path']}: {failure['error']}")
+          if api_failures and len(api_failures) >= api_calls:
+              # Every call failed: the sweep saw nothing, so it must not
+              # report a healthy queue - fail loudly instead.
+              print("::error::all GitHub API calls failed; queue health is UNKNOWN, not healthy")
+              sys.exit(1)
+          report = {"offenders": offenders, "growth": growth, "growth_flags": growth_flags,
+                    "repos": repos, "tripped": bool(offenders or growth_flags),
+                    "api_failures": api_failures}
+          json.dump(report, open("runner-health.json", "w"), indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"tripped={'true' if report['tripped'] else 'false'}\n")
+          print(f"offenders={len(offenders)} growth_flags={len(growth_flags)}")
+          PY
+
+      - name: Post or update the health note (only when tripped)
+        if: steps.sweep.outputs.tripped == 'true'
+        run: |
+          set -euo pipefail
+          gh label create runner-health --description "Runner and queue health notes" --force >/dev/null 2>&1 || true
+          python3 - <<'PY'
+          import json, os, subprocess
+          caller = os.environ["CALLER_REPO"]
+          report = json.load(open("runner-health.json"))
+          marker = "<!-- muse-runner-health -->"
+          lines = [marker, "## Runner & queue health", ""]
+          if report["offenders"]:
+              lines += ["| Repo | Kind | Workflow | Run | Age (min) |", "| --- | --- | --- | --- | --- |"]
+              for o in report["offenders"]:
+                  lines.append(f"| {o['repo']} | {o['kind']} | {o['workflow']} | [{o['run_id']}]({o['url']}) | {o['age_minutes']} |")
+              lines.append("")
+          for repo, g in report["growth_flags"].items():
+              lines.append(f"- Queue-time growth in {repo}: mean wait {g['mean_wait_prior_min']} min "
+                           f"(prior 6d) -> {g['mean_wait_24h_min']} min (last 24h).")
+          open("health-body.md", "w").write("\n".join(lines) + "\n")
+          listed = subprocess.run(["gh", "api", f"repos/{caller}/issues?labels=runner-health&state=open&per_page=50"],
+                                  capture_output=True, text=True)
+          open_issues = json.loads(listed.stdout) if listed.returncode == 0 else []
+          found = next((str(i["number"]) for i in open_issues if marker in (i.get("body") or "")), None)
+          if found:
+              subprocess.run(["gh", "issue", "edit", found, "--repo", caller, "--body-file", "health-body.md"], check=True)
+          else:
+              subprocess.run(["gh", "issue", "create", "--repo", caller, "--title",
+                              "Runner & queue health — thresholds tripped", "--label", "runner-health",
+                              "--body-file", "health-body.md"], check=True)
+          PY
+
+      - name: Record a quiet sweep
+        if: steps.sweep.outputs.tripped != 'true'
+        run: |
+          set -euo pipefail
+          echo "No thresholds tripped; no health note posted (silent by design)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the health report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runner-health-${{ github.run_id }}
+          path: runner-health.json
+          retention-days: 30

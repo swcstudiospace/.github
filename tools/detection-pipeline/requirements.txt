@@ -1,0 +1,12 @@
+# Detection pipeline toolchain (org-pinned). Verified as a set by a clean
+# pip resolve + install on Python 3.12 on 2026-12-08 (Wave 3 validation):
+# sigma-cli 4.1.2 drives pySigma 2.4.0; the SQLite backend is the
+# evaluator's matcher (DESIGN.md section 12.4, T1/T2 evaluator) - the same
+# conversion path proves fixtures in CI and evaluates events on the VPS,
+# so a rule that passes here behaves identically there. NOTE: PyYAML is
+# pinned at 6.0.4 because pySigma requires pyyaml>=6.0.4,<7.0.0 - an
+# earlier 6.0.3 pin made this file unresolvable.
+sigma-cli==4.1.2
+pysigma-backend-sqlite==2.3.0
+PyYAML==6.0.4
+yamllint==1.37.1

@@ -1,0 +1,209 @@
+# Detection Pipeline (org reusable): DESIGN.md section 12.3 stages 1-6, the
+# deterministic gauntlet every detection rule passes before it may merge in
+# swcstudiospace/detections. NO Muse step gates a rule (section 12.10):
+# lint and schema, sigma check plus org conventions, fixture replay in both
+# directions, the baseline false-positive sweep, compile proof for every
+# bound backend, and the ATT&CK coverage artefact.
+#
+# The harness is tools/detection-pipeline/pipeline.py in this repo - the
+# same code the VPS evaluator runs - driven here stage by stage so a failure
+# names its stage. The corpus under test is the CALLER's repository (the
+# detections repo), checked out at corpus-ref; this reusable's own repo is
+# checked out beside it for the harness and the pinned requirements.
+#
+# Callers bind pull_request with path filters (rules/**, tests/**,
+# baselines/**, intel/**, deploy/**) in their own thin workflow and pass the
+# PR head SHA as corpus-ref plus the PR number for the coverage comment.
+name: Detection Pipeline (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      corpus-ref:
+        description: "Ref of the caller (detections) repository to check out as the corpus under test"
+        type: string
+        required: true
+      corpus-repository:
+        description: "owner/repo of the corpus (empty = the caller's repository)"
+        type: string
+        required: false
+        default: ""
+      pr-number:
+        description: "Pull request number for the coverage-delta comment (0 = no comment)"
+        type: number
+        required: false
+        default: 0
+      python-version:
+        description: "Python for the harness"
+        type: string
+        required: false
+        default: "3.12"
+    outputs:
+      pack-hash:
+        description: "SHA-256 over the corpus rules + bindings (the evaluator reports the same hash for a deployed pack)"
+        value: ${{ jobs.pipeline.outputs.pack-hash }}
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    name: Detection pipeline (stages 1-6)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      pack-hash: ${{ steps.pack.outputs.hash }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # PIPELINE_OUT is set by the toolchain step via $GITHUB_ENV: the
+      # `runner` context is not available in job-level env (actionlint
+      # expression check), only inside steps.
+    steps:
+      - name: Checkout the corpus under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.corpus-repository != '' && inputs.corpus-repository || github.repository }}
+          ref: ${{ inputs.corpus-ref }}
+          path: corpus
+          persist-credentials: false
+
+      - name: Checkout org CI home (harness + pinned toolchain)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install the pinned toolchain
+        run: |
+          set -euo pipefail
+          echo "PIPELINE_OUT=${RUNNER_TEMP}/pipeline-reports" >> "$GITHUB_ENV"
+          python3 -m pip install --quiet -r .org-ci/tools/detection-pipeline/requirements.txt
+          mkdir -p "${RUNNER_TEMP}/pipeline-reports"
+          sigma version
+
+      # Stage 1 - lint & schema: YAML/JSON parse, intel + bindings shape.
+      - name: "Stage 1: lint & schema"
+        run: |
+          set -euo pipefail
+          # Lint exactly the corpus dirs that exist, once, with errors
+          # visible: the earlier `... 2>/dev/null || <subset>` form hid
+          # yamllint's stderr and let a tests/ lint failure pass whenever
+          # rules/ alone was clean (review finding, PR #16).
+          targets=()
+          for d in corpus/rules corpus/tests; do
+            if [ -d "$d" ]; then targets+=("$d"); fi
+          done
+          if [ "${#targets[@]}" -gt 0 ]; then
+            yamllint -d relaxed "${targets[@]}"
+          fi
+          python3 .org-ci/tools/detection-pipeline/pipeline.py lint corpus \
+            --report "$PIPELINE_OUT/lint.json"
+
+      # Stage 2 - sigma validation + org conventions (section 12.2).
+      - name: "Stage 2: sigma check + org conventions"
+        run: |
+          set -euo pipefail
+          sigma check --fail-on-error --fail-on-issues corpus/rules
+          python3 .org-ci/tools/detection-pipeline/pipeline.py conventions corpus \
+            --report "$PIPELINE_OUT/conventions.json"
+
+      # Stage 3 - unit tests, both directions (the stage most teams skip).
+      - name: "Stage 3: fixture replay (both directions)"
+        run: |
+          set -euo pipefail
+          python3 .org-ci/tools/detection-pipeline/pipeline.py replay corpus \
+            --report "$PIPELINE_OUT/replay.json"
+
+      # Stage 4 - baseline false-positive sweep over benign corpora.
+      - name: "Stage 4: baseline FP sweep"
+        run: |
+          set -euo pipefail
+          python3 .org-ci/tools/detection-pipeline/pipeline.py sweep corpus \
+            --report "$PIPELINE_OUT/sweep.json"
+
+      # Stage 5 - compile proof for every backend the bindings name.
+      - name: "Stage 5: compile proof"
+        run: |
+          set -euo pipefail
+          python3 .org-ci/tools/detection-pipeline/pipeline.py compile corpus \
+            --report "$PIPELINE_OUT/compile.json"
+
+      # Stage 6 - ATT&CK coverage artefact (quality scale, never raw %).
+      - name: "Stage 6: coverage artefact"
+        id: coverage
+        run: |
+          set -euo pipefail
+          python3 .org-ci/tools/detection-pipeline/pipeline.py coverage corpus \
+            --report "$PIPELINE_OUT/coverage.json" > "$PIPELINE_OUT/coverage-summary.json"
+          cp "$PIPELINE_OUT/coverage.json" coverage-report.json
+          python3 - <<'PY'
+          import json, os
+          report = json.load(open("coverage-report.json"))
+          layer = report["layer"]
+          lines = [
+              "### Detection coverage (Navigator layer regenerated)",
+              "",
+              f"Techniques with a rule: {len(layer['techniques'])} "
+              f"(quality 3 = tested: {sum(1 for t in layer['techniques'] if t['score'] == 3)}, "
+              f"quality 2 = untested: {sum(1 for t in layer['techniques'] if t['score'] == 2)})",
+              "",
+              "Quality scale per DESIGN.md 12.3 stage 6 — no raw-percentage coverage claims.",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          with open("coverage-comment.md", "w") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Compute the pack hash
+        id: pack
+        run: |
+          set -euo pipefail
+          hash="$(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, ".org-ci/tools/detection-pipeline")
+          from pathlib import Path
+          from pipeline import pack_hash
+          print(pack_hash(Path("corpus")))
+          PY
+          )"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "Pack hash: $hash" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post the coverage comment
+        if: inputs.pr-number != 0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          marker="<!-- muse-detection-pipeline -->"
+          {
+            echo "$marker"
+            cat coverage-comment.md
+          } > comment.md
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            --jq "[.[] | select(.body | contains(\"$marker\")) | .id] | first // empty")"
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@comment.md >/dev/null
+          else
+            gh issue comment "${PR_NUMBER}" --body-file comment.md
+          fi
+
+      - name: Upload pipeline reports + coverage layer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: detection-pipeline-${{ github.run_id }}
+          path: |
+            ${{ env.PIPELINE_OUT }}/*.json
+            coverage-report.json
+          retention-days: 30

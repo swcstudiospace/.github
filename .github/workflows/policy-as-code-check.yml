@@ -1,0 +1,337 @@
+# Policy-as-Code Check (org reusable): DESIGN.md section 13.2. Runs an
+# OPA/Rego policy set over a pull request's workflow/config changes and
+# reports violations as {rule, file, detail} on the PR. The seed policy is
+# ultrathink's policy/workflows.rego (package ultrathink.policy: W-R1 SHA
+# pinning, W-R2 read-only top level, W-R3 no pull_request_target, W-R4
+# job-scoped write grants) - the input document mirrors ultrathink's
+# policy/collect.ts contract ({workflows: [{file, on, permissions, jobs}]}),
+# produced here by a small Python collector.
+#
+# Split: OPA decides (deterministic); Muse's only role is explaining a
+# denial in plain language in the same comment - it cannot flip a verdict,
+# and the job fails on violations whether or not the explanation ran.
+#
+# Honest limits, in the open: the seed's W-R4 grant table names ultrathink's
+# own files, so against another repo W-R4 flags that repo's legitimate job
+# grants until the repo supplies its own policy set (policy-dir input,
+# evaluated instead of the seed). W-R1/W-R2/W-R3 are repo-independent. The
+# OPA binary is the seed repo's own pin (policy/opa-pin.json: v1.21.3,
+# sha256-verified before it runs - a mismatch aborts the run).
+name: Policy-as-Code Check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: "Pull request to check (0 = evaluate every workflow file in the checkout)"
+        type: number
+        required: false
+        default: 0
+      policy-repository:
+        description: "Repository hosting the seed policy set"
+        type: string
+        required: false
+        default: "swcstudiospace/ultrathink"
+      policy-ref:
+        description: "Deliberate pin (full SHA) of the seed policy repository"
+        type: string
+        required: false
+        default: "e0fce51ce9bce9e049cc06bfac2cf0bfd1c0b979"
+      policy-dir:
+        description: "Policy directory inside the CALLER repo to evaluate instead of the seed (empty = seed)"
+        type: string
+        required: false
+        default: ""
+      policy-files:
+        description: "JSON array of .rego file names inside the policy dir"
+        type: string
+        required: false
+        default: "[\"workflows.rego\"]"
+      eval-query:
+        description: "Rego query producing the violations set"
+        type: string
+        required: false
+        default: "data.ultrathink.policy.violations"
+      explain:
+        description: "Ask Muse to explain denials in plain language (decision stays OPA's)"
+        type: boolean
+        required: false
+        default: true
+      model:
+        description: "Muse model for the explanation step"
+        type: string
+        required: false
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        description: "Enrolled Muse credentials (only for the explanation step; the check runs without it)."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Policy-as-Code check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ inputs.pr-number }}
+      OPA_VERSION: "v1.21.3"
+      OPA_SHA256: "add7c9dcf56e1ce1538426a6ee595ea1cc7ee830bbedd4c23219825b02b19a79"
+    steps:
+      - name: Checkout caller repo (PR head when a PR is named)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # When a PR is named, evaluate ITS tree, not the default branch:
+          # refs/pull/<n>/head is the PR head in the caller repo. Without
+          # this the policy silently judged main (review finding, PR #16).
+          ref: ${{ inputs.pr-number != 0 && format('refs/pull/{0}/head', inputs.pr-number) || '' }}
+          path: target
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout the seed policy set
+        if: inputs.policy-dir == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.policy-repository }}
+          ref: ${{ inputs.policy-ref }}
+          path: .policy-src
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Install the pinned OPA (sha256-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/open-policy-agent/opa/releases/download/${OPA_VERSION}/opa_linux_amd64_static" \
+            -o "$RUNNER_TEMP/opa"
+          echo "$OPA_SHA256  $RUNNER_TEMP/opa" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/opa"
+          "$RUNNER_TEMP/opa" version | head -1
+          # The Collect step parses workflow YAML with PyYAML; a clean
+          # runner does not guarantee it, so pin-install it here (the
+          # org pin, same as the detection toolchain).
+          python3 -m pip install --quiet 'PyYAML==6.0.4'
+
+      - name: Collect the policy input document
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          import yaml
+
+          root = Path("target")
+          pr = int(os.environ["PR_NUMBER"])
+          if pr:
+              out = subprocess.run(["gh", "pr", "view", str(pr), "--json", "files"],
+                                   capture_output=True, text=True, check=True)
+              files = [f["path"] for f in json.loads(out.stdout)["files"]
+                       if f["path"].startswith(".github/workflows/")
+                       and f["path"].endswith((".yml", ".yaml"))]
+          else:
+              files = sorted(str(p.relative_to(root))
+                             for p in (root / ".github" / "workflows").glob("*.y*ml"))
+
+          def norm_perms(value):
+              if value is None:
+                  return None
+              if isinstance(value, str):
+                  return value
+              if isinstance(value, dict):
+                  return {str(k): str(v) for k, v in value.items()}
+              return None
+
+          def norm_events(value):
+              if value is None:
+                  return []
+              if isinstance(value, str):
+                  return [value]
+              if isinstance(value, list):
+                  return [str(v) for v in value]
+              if isinstance(value, dict):
+                  return list(value.keys())
+              return []
+
+          workflows = []
+          for rel in files:
+              path = root / rel
+              if not path.is_file():
+                  continue
+              try:
+                  doc = yaml.safe_load(path.read_text())
+              except yaml.YAMLError as exc:
+                  # One unparseable workflow must not kill the whole
+                  # collection; GitHub cannot run it either. Warn + skip.
+                  print(f"::warning::{rel}: YAML parse failed, skipped: {exc}")
+                  continue
+              if not isinstance(doc, dict):
+                  continue
+              on_value = doc.get("on", doc.get(True))  # YAML 1.1 parses `on` as True
+              raw_jobs = doc.get("jobs")
+              if not isinstance(raw_jobs, dict):
+                  # A truthy non-mapping `jobs:` (string/list) is malformed
+                  # workflow shape - treat as no jobs, never crash on
+                  # .items() (review finding, PR #16).
+                  raw_jobs = {}
+              jobs = {}
+              for job_id, job in raw_jobs.items():
+                  if not isinstance(job, dict):
+                      continue
+                  uses = []
+                  if isinstance(job.get("uses"), str):
+                      uses.append(job["uses"])
+                  steps = job.get("steps")
+                  if not isinstance(steps, list):
+                      steps = []
+                  for step in steps:
+                      if isinstance(step, dict) and isinstance(step.get("uses"), str):
+                          uses.append(step["uses"])
+                  jobs[str(job_id)] = {"permissions": norm_perms(job.get("permissions")), "uses": uses}
+              workflows.append({
+                  "file": rel,
+                  "on": norm_events(on_value),
+                  "permissions": norm_perms(doc.get("permissions")),
+                  "jobs": jobs,
+              })
+          json.dump({"source": "static", "workflows": workflows}, open("policy-input.json", "w"), indent=2)
+          print(f"collected {len(workflows)} workflow file(s)")
+          PY
+
+      - name: Evaluate the policy (OPA decides)
+        id: eval
+        env:
+          # Caller-supplied inputs reach the shell ONLY via env, never by
+          # expression interpolation into the script (injection class;
+          # review finding, PR #16).
+          POLICY_DIR: ${{ inputs.policy-dir }}
+          POLICY_FILES: ${{ inputs.policy-files }}
+          EVAL_QUERY: ${{ inputs.eval-query }}
+        run: |
+          set -euo pipefail
+          if [ -n "$POLICY_DIR" ]; then
+            POLICY_HOME="target/${POLICY_DIR}"
+          else
+            POLICY_HOME=".policy-src/policy"
+          fi
+          files=()
+          while IFS= read -r f; do files+=("$POLICY_HOME/$f"); done \
+            < <(jq -r '.[]' <<< "$POLICY_FILES")
+          data_args=()
+          for f in "${files[@]}"; do data_args+=(--data "$f"); done
+          "$RUNNER_TEMP/opa" check --strict "${files[@]}"
+          "$RUNNER_TEMP/opa" eval --format json \
+            "${data_args[@]}" \
+            --input policy-input.json \
+            "$EVAL_QUERY" > eval-result.json
+          python3 - <<'PY'
+          import json, os
+          result = json.load(open("eval-result.json"))
+          violations = []
+          try:
+              violations = result["result"][0]["expressions"][0]["value"] or []
+          except (KeyError, IndexError, TypeError):
+              violations = []
+          violations = sorted(violations, key=lambda v: (v.get("file", ""), v.get("rule", "")))
+          json.dump({"violations": violations}, open("policy-report.json", "w"), indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"count={len(violations)}\n")
+          for v in violations:
+              print(f"::error::{v.get('rule')}: {v.get('file')}: {v.get('detail')}")
+          print(f"{len(violations)} violation(s)")
+          PY
+
+      - name: Install Muse binary
+        if: inputs.explain && steps.eval.outputs.count != '0'
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        if: inputs.explain && steps.eval.outputs.count != '0'
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Explain the denials (Muse explains, OPA decided)
+        if: inputs.explain && steps.eval.outputs.count != '0'
+        env:
+          EXPLAIN_MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You are the explanation step of a policy pipeline. The violations"
+            echo "below are the complete contents of policy-report.json, produced by"
+            echo "OPA evaluating this repository's workflows. Write a short"
+            echo "plain-language explanation (markdown, at most 200 words) of what"
+            echo "each violated rule protects against and the smallest change that would"
+            echo "satisfy it. Do not dispute the violations and do not suggest weakening"
+            echo "the policy. Output only the explanation."
+            echo ""
+            echo "Violations (policy-report.json):"
+            echo '```json'
+            cat policy-report.json
+            echo '```'
+          } > prompt.txt
+          muse exec --model "$EXPLAIN_MODEL" "$(cat prompt.txt)" > explanation.md || true
+
+      - name: Post the verdict comment
+        if: inputs.pr-number != 0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          marker="<!-- muse-policy-check -->"
+          {
+            echo "$marker"
+            if [ "${{ steps.eval.outputs.count }}" = "0" ]; then
+              echo "## Policy-as-Code check: pass"
+              echo ""
+              echo "No violations under the evaluated policy set."
+            else
+              echo "## Policy-as-Code check: ${{ steps.eval.outputs.count }} violation(s)"
+              echo ""
+              echo "| Rule | File | Detail |"
+              echo "| --- | --- | --- |"
+              jq -r '.violations[] | "| \(.rule) | \(.file) | \(.detail) |"' policy-report.json
+              if [ -s explanation.md ]; then
+                echo ""
+                echo "### In plain language"
+                echo ""
+                cat explanation.md
+              fi
+            fi
+          } > comment.md
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            --jq "[.[] | select(.body | contains(\"$marker\")) | .id] | first // empty")"
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@comment.md >/dev/null
+          else
+            gh issue comment "${PR_NUMBER}" --body-file comment.md
+          fi
+
+      - name: Upload the policy report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: policy-check-${{ github.run_id }}
+          path: |
+            policy-input.json
+            policy-report.json
+          retention-days: 30
+
+      - name: Fail on violations
+        if: steps.eval.outputs.count != '0'
+        run: |
+          set -euo pipefail
+          echo "::error::Policy-as-Code check found ${{ steps.eval.outputs.count }} violation(s)"
+          exit 1
