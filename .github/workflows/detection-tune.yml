@@ -1,0 +1,158 @@
+name: Detection Tune (reusable)
+# Implements: DESIGN.md section 13.1 (Detection Tune) + 12.6 step 6.
+#
+# Split: Det clusters the verdicts - Muse drafts the tuning
+# proposals - the owner decides. This action changes NO rule and NO
+# binding: a tuning proposal is an issue the owner (or a drafting
+# session) turns into a PR, and that PR must re-prove the rule's
+# positive fixtures in the pipeline like any detection change (a tune
+# that kills the detection fails CI there, not here).
+#
+# Inputs are the alert issues in the detections repo labelled
+# `detection-alert`; the owner's verdicts are the labels
+# `true-positive` / `false-positive` on those issues, and each alert
+# body names its rule id (the evaluator's verdict format carries it).
+
+on:
+  workflow_call:
+    inputs:
+      fp-threshold:
+        description: "False-positive verdicts in the window that trigger a tuning proposal"
+        required: false
+        type: number
+        default: 3
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tune:
+    name: Cluster verdicts and draft tuning proposals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Cluster alert verdicts per rule (deterministic)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh issue list --label detection-alert --state all --limit 200 \
+            --json number,title,body,labels,state > alerts.json
+          python3 - <<'PY'
+          import json, re
+          alerts = json.load(open("alerts.json"))
+          clusters = {}
+          for a in alerts:
+              m = re.search(r'"rule_id":\s*"([0-9a-f-]{36})"', a.get("body") or "")
+              if not m:
+                  continue
+              labels = {x["name"] for x in a.get("labels") or []}
+              c = clusters.setdefault(m.group(1), {"rule_id": m.group(1), "alerts": 0,
+                                                   "false_positive": 0, "true_positive": 0,
+                                                   "issues": []})
+              c["alerts"] += 1
+              c["issues"].append(a["number"])
+              if "false-positive" in labels:
+                  c["false_positive"] += 1
+              if "true-positive" in labels:
+                  c["true_positive"] += 1
+          json.dump(sorted(clusters.values(), key=lambda c: -c["false_positive"]),
+                    open("clusters.json", "w"), indent=2)
+          print(f"{len(alerts)} alert issues, {len(clusters)} rules with verdicts")
+          PY
+
+      - name: Draft tuning proposals (Muse)
+        env:
+          MODEL: ${{ inputs.model }}
+          FP_THRESHOLD: ${{ inputs.fp-threshold }}
+        run: |
+          set -euo pipefail
+          cat > prompt.md <<'EOF'
+          Read clusters.json: per-rule alert verdict counts for the
+          org's detection corpus. For every rule whose false_positive
+          count is at least the FP_THRESHOLD environment value, draft
+          ONE tuning proposal: the likely false-positive mechanism, the
+          narrowest change that addresses it (a scoped exclusion with
+          an owner and a 90-day expiry, a field constraint, or a level
+          change - in that order of preference), and the risk the
+          change blinds us to something real. Rules under the threshold
+          get no proposal. Do not propose deleting a rule for noise
+          alone.
+
+          Output a JSON verdict as your final message:
+          {"proposals": [{"rule_id": "...", "mechanism": "...",
+                          "change": "...", "risk": "..."}]}
+          EOF
+          FP_THRESHOLD="$FP_THRESHOLD" muse exec --model "$MODEL" \
+            --output-format json --prompt-file prompt.md > muse-out.json
+          python3 - <<'PY'
+          import json
+          out = json.load(open("muse-out.json"))
+          text = out.get("result") or out.get("output") or ""
+          start, end = text.find("{"), text.rfind("}")
+          json.dump(json.loads(text[start:end + 1]), open("proposals.json", "w"), indent=2)
+          print("proposals drafted")
+          PY
+
+      - name: File the tune report (deterministic)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          clusters = json.load(open("clusters.json"))
+          proposals = json.load(open("proposals.json")).get("proposals", [])
+          lines = ["<!-- muse-detection-tune -->", "## Detection tune report", "",
+                   "| Rule | Alerts | False-positive | True-positive |",
+                   "| --- | --- | --- | --- |"]
+          for c in clusters:
+              lines.append(f"| `{c['rule_id']}` | {c['alerts']} | {c['false_positive']} | {c['true_positive']} |")
+          if proposals:
+              lines += ["", "## Tuning proposals (drafts - a proposal becomes a change only as a human-merged PR that re-proves the rule's fixtures)", ""]
+              for p in proposals:
+                  lines += [f"### `{p['rule_id']}`", "",
+                            f"- Mechanism: {p['mechanism']}",
+                            f"- Proposed change: {p['change']}",
+                            f"- Blinding risk: {p['risk']}", ""]
+          else:
+              lines += ["", "No rule crossed the false-positive threshold this cycle."]
+          open("tune-body.md", "w").write("\n".join(lines) + "\n")
+          print("report built")
+          PY
+          gh label create detection-tune --description "Detection tune reports" --force >/dev/null 2>&1 || true
+          existing="$(gh issue list --label detection-tune --state open --json number,body --jq "[.[] | select(.body | contains(\"<!-- muse-detection-tune -->\")) | .number] | first // empty")"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file tune-body.md >/dev/null
+          else
+            gh issue create --title "Detection tune report" --label detection-tune --body-file tune-body.md >/dev/null
+          fi

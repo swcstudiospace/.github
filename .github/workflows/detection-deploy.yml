@@ -1,0 +1,173 @@
+name: Detection Deploy & Promote (reusable)
+# Implements: DESIGN.md section 13.1 (Detection Deploy & Promote) +
+# 12.3 stages 7-10.
+#
+# Split: all deterministic - no model anywhere in deploy or promote.
+#   mode=deploy: verifies the pack on main (compile proof via the org
+#     harness), computes the pack hash with the harness evaluator over
+#     an empty event stream, and records it on the standing
+#     "deployed pack" issue. The VPS evaluator deploys by pulling main;
+#     this record is how drift (stage 10) becomes visible: if the
+#     evaluator's logged hash and this issue disagree, the estate is
+#     not running what the repo says.
+#   mode=promote-check: for each shadow binding whose rule has been
+#     unchanged on main for at least the soak window, opens a PR
+#     flipping the binding to live. NOTE the recorded tension: 12.6
+#     step 5 calls promote PRs the one auto-merge-eligible detection
+#     change, but the detections repo's merge law (owner-directed) is
+#     human-merge-only with auto-merge disabled - the merge law wins;
+#     these PRs wait for the owner's click like every detection PR.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "deploy (record the pack) or promote-check (soak scan)"
+        required: false
+        type: string
+        default: "deploy"
+      soak-days:
+        description: "Shadow soak window in days before a promote PR opens"
+        required: false
+        type: number
+        default: 14
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy & promote (deterministic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout org CI home (for the harness)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo at main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install the harness
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/pip install -q -r .org-ci/tools/detection-pipeline/requirements.txt
+
+      - name: Compile proof + pack hash (deploy mode)
+        if: inputs.mode == 'deploy'
+        run: |
+          set -euo pipefail
+          .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py compile work
+          : > empty.jsonl
+          .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py evaluate work empty.jsonl verdicts.jsonl | tee evaluate.out
+          grep -o "pack_hash=[a-f0-9]*" evaluate.out | head -1 > pack-hash.txt
+          cat pack-hash.txt
+
+      - name: Record the deployed pack (deploy mode)
+        if: inputs.mode == 'deploy'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          hash="$(cut -d= -f2 pack-hash.txt)"
+          rules="$(find work/rules -name '*.yml' | wc -l)"
+          {
+            echo "<!-- muse-deployed-pack -->"
+            echo "## Deployed pack"
+            echo ""
+            echo "- pack_hash: \`$hash\`"
+            echo "- rules: $rules"
+            echo "- recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ) from main @ ${GITHUB_SHA}"
+            echo ""
+            echo "Drift check (12.3 stage 10): the VPS evaluator logs its loaded pack hash on every run. If it disagrees with the hash above, the estate is not running what this repo says - treat as an incident, not a nuisance."
+          } > pack-body.md
+          gh label create deployed-pack --description "Deployed pack record (Detection Deploy)" --force >/dev/null 2>&1 || true
+          existing="$(gh issue list --label deployed-pack --state open --json number,body --jq "[.[] | select(.body | contains(\"<!-- muse-deployed-pack -->\")) | .number] | first // empty")"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file pack-body.md >/dev/null
+          else
+            gh issue create --title "Deployed pack record" --label deployed-pack --body-file pack-body.md >/dev/null
+          fi
+
+      - name: Promote check (deterministic soak scan)
+        if: inputs.mode == 'promote-check'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOAK_DAYS: ${{ inputs.soak-days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          soak = int(os.environ["SOAK_DAYS"])
+          bindings = json.load(open("work/deploy/bindings.json"))["bindings"]
+          def git(*args):
+              return subprocess.run(["git", "-C", "work"] + list(args),
+                                    text=True, capture_output=True, check=True).stdout.strip()
+          import glob
+          import yaml
+          by_id = {}
+          for path in glob.glob("work/rules/*/*.yml"):
+              data = yaml.safe_load(open(path))
+              by_id[str(data["id"])] = path
+          now = int(git("log", "-1", "--format=%ct", "main"))
+          ripe = []
+          for b in bindings:
+              if b.get("mode") != "shadow":
+                  continue
+              path = by_id.get(str(b.get("id")))
+              if not path:
+                  continue
+              changed = int(git("log", "-1", "--format=%ct", "main", "--", path.replace("work/", "", 1)))
+              age_days = (now - changed) // 86400
+              print(f"{b['id']}: shadow for {age_days}d (soak {soak}d)")
+              if age_days >= soak:
+                  ripe.append(b["id"])
+          json.dump(ripe, open("ripe.json", "w"))
+          print(f"{len(ripe)} binding(s) ripe for promotion")
+          PY
+          count="$(python3 -c "import json; print(len(json.load(open('ripe.json'))))")"
+          if [ "$count" = "0" ]; then
+            echo "nothing ripe; no PR"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          ripe = set(json.load(open("ripe.json")))
+          path = "work/deploy/bindings.json"
+          data = json.load(open(path))
+          for b in data["bindings"]:
+              if str(b.get("id")) in ripe:
+                  b["mode"] = "live"
+          json.dump(data, open(path, "w"), indent=2)
+          open(path, "a").write("\n")
+          PY
+          cd work
+          git config user.name "Muse Detection Deploy"
+          git config user.email "muse-detection-deploy@localhost"
+          branch="muse/promote-$(date -u +%Y%m%d)"
+          git checkout -b "$branch"
+          git add deploy/bindings.json
+          git commit -m "detections: promote soaked shadow bindings to live"
+          git push origin "$branch"
+          {
+            echo "Promote check: the bindings in this PR have soaked in shadow for at least the configured window with their rules unchanged on main."
+            echo ""
+            echo "**Human-merge-only** (the repo merge law overrides 12.6 step 5's auto-merge eligibility - recorded in docs/catalogue.md). Promoting a binding changes what the evaluator enforces; the owner's click is the approval."
+          } > ../promote-body.md
+          gh pr create --title "detections: promote soaked bindings to live" --body-file ../promote-body.md --head "$branch"

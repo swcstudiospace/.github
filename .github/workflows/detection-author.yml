@@ -1,0 +1,196 @@
+name: Detection Author (reusable)
+# Implements: DESIGN.md section 13.1 (Detection Author) + 12.6 steps 2-3.
+# Triggered from swcstudiospace/detections when an intel JSON lands
+# (human drop, Intel Intake, or repository_dispatch) or by dispatch.
+#
+# Split: Muse drafts (rule + fixtures + ATT&CK mapping + shadow
+# binding) - the pipeline validates on the resulting PR - the owner
+# merges. Lane law (12.10): this action never deploys, never promotes,
+# and its PR is human-merge-only like every detection change.
+#
+# Guardrails:
+#   - The draft must parse and carry the org's required fields before
+#     any PR opens (deterministic pre-flight, no model trust).
+#   - A rule id that already exists in the corpus is refused (the model
+#     may not silently replace a live detection).
+#   - Bindings are drafted at shadow, always.
+
+on:
+  workflow_call:
+    inputs:
+      intel-path:
+        description: "Path (in the detections checkout) of the intel JSON to draft from"
+        required: true
+        type: string
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    name: Draft detection from intel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Gather corpus index (deterministic)
+        env:
+          INTEL_PATH: ${{ inputs.intel-path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, sys
+          import yaml
+          intel_path = os.path.join("work", os.environ["INTEL_PATH"])
+          if not os.path.isfile(intel_path):
+              print(f"intel file not found: {intel_path}")
+              sys.exit(1)
+          intel = json.load(open(intel_path))
+          json.dump(intel, open("intel.json", "w"), indent=2)
+          index = []
+          for path in sorted(glob.glob("work/rules/*/*.yml")):
+              data = yaml.safe_load(open(path))
+              index.append({"id": str(data.get("id")), "title": data.get("title"),
+                            "path": path.replace("work/", "", 1)})
+          json.dump(index, open("corpus-index.json", "w"), indent=2)
+          print(f"intel loaded; corpus holds {len(index)} rules")
+          PY
+
+      - name: Draft rule, fixtures and binding (Muse)
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          cat > prompt.md <<'EOF'
+          You are drafting a detection for the org's Detection-as-Code
+          corpus (Sigma). Read intel.json (the threat-intel drop) and
+          corpus-index.json (the existing rules - do not duplicate one).
+
+          Write into the work/ checkout, and nowhere else:
+          1. ONE Sigma rule at work/rules/<platform>/<stem>.yml where
+             <platform> is the intel's logsource product (github, linux
+             or stack). The rule carries: title, a fresh UUID id,
+             status: test, description, references, author
+             "Spectrum Web Co (Detection Author)", today's date, ATT&CK
+             tags from the intel, logsource, detection, falsepositives,
+             level. Detection logic must match the intel's indicators
+             literally - invent no indicator that is not in the intel.
+          2. Fixtures at work/tests/<stem>/positive/001.json and
+             work/tests/<stem>/negative/001.json: flat JSON events; the
+             positive is built from the intel's sample events or the
+             technique's known shape; the negative is a plausible benign
+             near-miss. Keyword-based rules carry the raw line in the
+             event's "message" field. Never place a real credential in
+             a fixture - public documentation examples only.
+          3. Append one binding to work/deploy/bindings.json:
+             {"id": <the rule id>, "target": "vps-evaluator",
+              "mode": "shadow", "backends": ["sqlite"]}.
+
+          Output a JSON verdict as your final message:
+          {"rule_path": "...", "stem": "...", "summary": "..."}
+          EOF
+          (cd work && muse exec --model "$MODEL" --output-format json \
+            --prompt-file ../prompt.md > ../muse-out.json 2> ../muse-err.log) \
+            || { echo "muse exec failed"; tail -20 muse-err.log; exit 1; }
+          python3 - <<'PY'
+          import json
+          out = json.load(open("muse-out.json"))
+          text = out.get("result") or out.get("output") or ""
+          start, end = text.find("{"), text.rfind("}")
+          verdict = json.loads(text[start:end + 1])
+          json.dump(verdict, open("verdict.json", "w"), indent=2)
+          print(json.dumps(verdict, indent=2))
+          PY
+
+      - name: Pre-flight the draft (deterministic)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          import yaml
+          verdict = json.load(open("verdict.json"))
+          rule_path = "work/" + verdict["rule_path"].removeprefix("work/")
+          data = yaml.safe_load(open(rule_path))
+          for field in ("title", "id", "status", "description", "author",
+                        "date", "tags", "logsource", "detection", "level"):
+              if not data.get(field):
+                  print(f"draft rule missing required field: {field}")
+                  sys.exit(1)
+          if not any(str(t).startswith("attack.") for t in data["tags"]):
+              print("draft rule carries no ATT&CK tag")
+              sys.exit(1)
+          index = {entry["id"] for entry in json.load(open("corpus-index.json"))}
+          if str(data["id"]) in index:
+              print("draft rule id already exists in the corpus - refused")
+              sys.exit(1)
+          stem = verdict["stem"]
+          for kind in ("positive", "negative"):
+              path = f"work/tests/{stem}/{kind}/001.json"
+              event = json.load(open(path))
+              if not isinstance(event, dict):
+                  print(f"fixture {path} is not a JSON object")
+                  sys.exit(1)
+          bindings = json.load(open("work/deploy/bindings.json"))
+          mine = [b for b in bindings["bindings"] if b.get("id") == str(data["id"])]
+          if len(mine) != 1 or mine[0].get("mode") != "shadow":
+              print("binding missing or not shadow")
+              sys.exit(1)
+          print("draft pre-flight ok")
+          PY
+
+      - name: Open the draft PR (human-merge-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          stem="$(python3 -c "import json; print(json.load(open('verdict.json'))['stem'])")"
+          summary="$(python3 -c "import json; print(json.load(open('verdict.json'))['summary'])")"
+          branch="muse/detection-$stem"
+          cd work
+          git config user.name "Muse Detection Author"
+          git config user.email "muse-detection-author@localhost"
+          git checkout -b "$branch"
+          git add rules tests deploy/bindings.json
+          git commit -m "detection: draft $stem from intel (Detection Author)"
+          git push origin "$branch"
+          {
+            echo "Drafted by the Detection Author action from the intel drop. $summary"
+            echo ""
+            echo "The pipeline on this PR is the validator (fixture replay in both directions, baseline sweep, compile proof). **Human-merge-only**: no auto-merge, per the repo's merge law and DESIGN 12.10 lane law - the action drafts, it never deploys or promotes."
+          } > ../pr-body.md
+          gh pr create --title "detection: $stem (drafted from intel)" --body-file ../pr-body.md --head "$branch"
