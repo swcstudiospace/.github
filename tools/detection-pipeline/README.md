@@ -53,7 +53,10 @@ The detections repo layout (§12.12):
 Fixture events are **flat JSON objects**; field names match the rule's
 logsource fields verbatim (dotted names are literal keys). Sample logs are
 scrubbed fixtures — a real credential in a fixture is a pipeline failure,
-not a finding (§12.7).
+not a finding (§12.7). **Keyword selections** (most SigmaHQ linux/auth
+rules) search the event's `message` field: the harness configures the
+SQLite backend with `fulltext_field="message"`, so an event for a
+keyword-based rule carries its raw log line in `message`.
 
 ## Dependencies
 
