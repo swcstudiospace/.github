@@ -126,24 +126,29 @@ def matched_indices(rule_data, events):
         if isinstance(event, dict):  # a non-object event contributes no fields
             cols.update(event.keys())
     con = sqlite3.connect(":memory:")
-    coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
-    con.execute(f"CREATE TABLE logs ({coldefs})")
-    keys = sorted(cols)
-    marks = ", ".join("?" for _ in keys)
-    collist = ", ".join(qident(k) for k in keys)
-    for event in events:
-        if not isinstance(event, dict):
-            event = {}
-        con.execute(
-            f"INSERT INTO logs ({collist}) VALUES ({marks})",
-            ["" if event.get(k) is None else str(event.get(k, "")) for k in keys],
-        )
-    matched = set()
-    for query in queries:
-        for row in con.execute(query.replace("SELECT *", "SELECT rowid, *", 1)):
-            matched.add(row[0] - 1)
-    con.close()
-    return matched
+    try:
+        coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
+        con.execute(f"CREATE TABLE logs ({coldefs})")
+        keys = sorted(cols)
+        marks = ", ".join("?" for _ in keys)
+        collist = ", ".join(qident(k) for k in keys)
+        for event in events:
+            if not isinstance(event, dict):
+                event = {}
+            con.execute(
+                f"INSERT INTO logs ({collist}) VALUES ({marks})",
+                ["" if event.get(k) is None else str(event.get(k, "")) for k in keys],
+            )
+        matched = set()
+        for query in queries:
+            for row in con.execute(query.replace("SELECT *", "SELECT rowid, *", 1)):
+                matched.add(row[0] - 1)
+        return matched
+    finally:
+        # Conversion/evaluation errors are verdicts upstream; the
+        # connection must still close on that path (review finding,
+        # PR #16).
+        con.close()
 
 
 def logsource_product(data):
