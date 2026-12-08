@@ -1,0 +1,257 @@
+# Release Gatekeeper (reusable)
+#
+# What it does:
+#   Runs deterministic release checks on a release PR (version bumped vs
+#   base, changelog contains the new version, no open blocker issues,
+#   attestation presence when required), asks Muse to summarise the
+#   checklist as a go/no-go comment, posts ONE marker comment updated in
+#   place, and fails the job when any required check fails.
+#
+# DESIGN.md section: §13.3 Release
+#
+# Claude/Det split:
+#   Det  - All checks, version comparison, comment upsert, job pass/fail.
+#   Muse - Wording of the summary only. Muse may not flip a failed
+#          check: the validator asserts the stated verdict matches the
+#          computed checks and fails closed on any mismatch.
+#
+# Guardrails:
+#   - It is a gate: a failed required check fails the job, after posting.
+#   - Attestation check is an honest presence check on release assets
+#     (*.intoto.jsonl), not a cryptographic verification (see
+#     provenance-verify.yml for verification).
+name: Release Gatekeeper (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: Release PR number
+        required: true
+        type: number
+      version-file:
+        description: Path to the file carrying the version string
+        required: true
+        type: string
+      version-pattern:
+        description: Regex with one capture group extracting the version
+        required: true
+        type: string
+      changelog-path:
+        description: Path to the changelog file
+        required: false
+        default: CHANGELOG.md
+        type: string
+      attestation-required:
+        description: Require an attestation asset on the release for tag
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: Release tag to inspect when attestation is required
+        required: false
+        default: ''
+        type: string
+      blocker-label:
+        description: Label marking release-blocking open issues
+        required: false
+        default: release-blocker
+        type: string
+      model:
+        description: Muse model id
+        required: false
+        default: muse-spark-1.3-contributor
+        type: string
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run deterministic checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          VERSION_FILE: ${{ inputs.version-file }}
+          VERSION_PATTERN: ${{ inputs.version-pattern }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          BLOCKER_LABEL: ${{ inputs.blocker-label }}
+          ATTESTATION_REQUIRED: ${{ inputs.attestation-required }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          base_ref="$(gh pr view "$PR_NUMBER" --json baseRefName --jq '.baseRefName')"
+          head_ref="$(gh pr view "$PR_NUMBER" --json headRefName --jq '.headRefName')"
+          echo "base=$base_ref head=$head_ref"
+          git fetch origin "$base_ref" "$head_ref"
+          gh issue list --label "$BLOCKER_LABEL" --state open --json number,title > blockers.json
+          if [ "$ATTESTATION_REQUIRED" = "true" ] && [ -n "$TAG" ]; then
+            gh release view "$TAG" --json assets > release.json || echo '{"assets":[]}' > release.json
+          else
+            echo '{"assets":[]}' > release.json
+          fi
+          BASE_REF="$base_ref" HEAD_REF="$head_ref" python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          pattern = os.environ["VERSION_PATTERN"]
+          vfile = os.environ["VERSION_FILE"]
+          def version_at(ref):
+              out = subprocess.run(["git", "show", f"{ref}:{vfile}"],
+                                   capture_output=True, text=True, check=False)
+              if out.returncode != 0:
+                  return None
+              m = re.search(pattern, out.stdout)
+              return m.group(1) if m else None
+          def parse(v):
+              parts = []
+              for piece in re.split(r"[.\-+]", v or ""):
+                  parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+              return parts
+          base_v = version_at(f"origin/{os.environ['BASE_REF']}")
+          head_v = version_at(f"origin/{os.environ['HEAD_REF']}")
+          checks = {}
+          checks["version_bumped"] = bool(base_v and head_v and parse(head_v) > parse(base_v))
+          changelog = ""
+          try:
+              changelog = open(os.environ["CHANGELOG_PATH"], encoding="utf-8").read()
+          except OSError:
+              changelog = ""
+          checks["changelog_has_version"] = bool(head_v and head_v in changelog)
+          blockers = json.load(open("blockers.json", encoding="utf-8"))
+          checks["no_blockers"] = len(blockers) == 0
+          att_required = os.environ["ATTESTATION_REQUIRED"] == "true"
+          if att_required:
+              rel = json.load(open("release.json", encoding="utf-8"))
+              names = [a.get("name", "") for a in rel.get("assets", [])]
+              checks["attestation_present"] = any(n.endswith(".intoto.jsonl") for n in names)
+          else:
+              checks["attestation_present"] = True
+          result = {"base_version": base_v, "head_version": head_v,
+                    "checks": checks, "blockers": blockers,
+                    "passed": all(checks.values())}
+          json.dump(result, open("checks.json", "w", encoding="utf-8"), indent=2)
+          print(json.dumps(result, indent=2))
+          PY
+          cp checks.json gate-checks.json
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          checks = json.load(open("checks.json", encoding="utf-8"))
+          lines = [
+              "Summarise these deterministic release checks as a go/no-go comment.",
+              "You may NOT change any check result. State verdict GO only if passed is true, else NO-GO.",
+              'Return ONE JSON object, no prose outside it, with keys:',
+              '"verdict" ("GO" or "NO-GO"), "comment_markdown" (string).',
+              "", "CHECKS:", json.dumps(checks),
+          ]
+          open("prompt.txt", "w", encoding="utf-8").write("\n".join(lines))
+          PY
+
+      - name: Run Muse
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict against computed checks
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt", encoding="utf-8").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end < start:
+              print("no JSON object in model output"); sys.exit(1)
+          try:
+              verdict = json.loads(raw[start:end + 1])
+          except json.JSONDecodeError as exc:
+              print(f"malformed JSON: {exc}"); sys.exit(1)
+          for key in ("verdict", "comment_markdown"):
+              if key not in verdict:
+                  print(f"missing key: {key}"); sys.exit(1)
+          checks = json.load(open("checks.json", encoding="utf-8"))
+          expected = "GO" if checks["passed"] else "NO-GO"
+          if verdict["verdict"] != expected:
+              print(f"verdict mismatch: model={verdict['verdict']} computed={expected}; fail closed")
+              sys.exit(1)
+          json.dump(verdict, open("verdict.json", "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Post or update marker comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          verdict = json.load(open("verdict.json", encoding="utf-8"))
+          body = "<!-- muse-release-gatekeeper -->\n" + verdict["comment_markdown"]
+          open("comment.md", "w", encoding="utf-8").write(body)
+          PY
+          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            --jq '[.[] | select(.body | contains("<!-- muse-release-gatekeeper -->"))][0].id // empty')"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/${existing}" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file comment.md
+          fi
+
+      - name: Write summary and enforce gate
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release Gatekeeper"
+            echo ""
+            echo '```json'
+            cat checks.json 2>/dev/null || echo '{}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import json,sys; sys.exit(0 if json.load(open('checks.json'))['passed'] else 1)"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-gatekeeper-${{ inputs.pr-number }}
+          path: |
+            checks.json
+            verdict.json
+          retention-days: 30
+          if-no-files-found: warn
