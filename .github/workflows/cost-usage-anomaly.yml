@@ -159,7 +159,10 @@ jobs:
                   cap = float(item.get("cap") or 0); used = float(item.get("used") or 0)
                   if cap > 0 and used / cap >= 0.9:
                       pools["anomalies"].append({"pool": item.get("pool"), "used": used, "cap": cap, "ratio": round(used / cap, 3)})
-                  anomalies.extend([{"type": "pool_near_cap", **a} for a in pools["anomalies"]])
+              # Once, after the loop: extending inside it re-added every
+              # accumulated pool anomaly per reading (review finding,
+              # PR #19).
+              anomalies.extend([{"type": "pool_near_cap", **a} for a in pools["anomalies"]])
           stats = {"scope_note": scope, "days": days, "baseline_days": base_days, "anomaly_factor": factor, "per_repo": per_repo, "pools": pools, "anomalies": anomalies, "anomaly_count": len(anomalies)}
           json.dump(stats, open("stats.json", "w"), indent=2)
           print(json.dumps(stats, indent=2))

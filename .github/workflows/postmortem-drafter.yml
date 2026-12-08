@@ -48,7 +48,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
+          # This checkout is the push target for the drafted PR branch:
+          # credentials must persist or the later git push cannot
+          # authenticate (review finding, PR #19). The org CI checkout
+          # stays persist-credentials: false.
+          persist-credentials: true
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

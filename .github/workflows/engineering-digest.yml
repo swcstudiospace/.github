@@ -107,7 +107,7 @@ jobs:
               checks = gh(["api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"]) or {}
               for cr in checks.get("check_runs") or []:
                   name = (cr.get("name") or "").lower()
-                  if "muse" in name and "review" in name or "verdict" in name:
+                  if "muse" in name and ("review" in name or "verdict" in name):
                       verdict_total += 1
                       if cr.get("conclusion") == "success":
                           verdict_success += 1

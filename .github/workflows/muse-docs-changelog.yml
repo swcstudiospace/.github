@@ -65,7 +65,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
+          # This checkout is the push target for the drafted PR branch:
+          # credentials must persist or the later git push cannot
+          # authenticate (review finding, PR #19). The org CI checkout
+          # stays persist-credentials: false.
+          persist-credentials: true
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,16 +220,25 @@ jobs:
           changelog = os.environ["CHANGELOG_PATH"]
           entries = [str(e) for e in v["changelog_entries"]]
           proposals = []
-          # Apply doc edits as full-file replacements
+          changed = []
+          # Apply doc edits as full-file replacements. Model-proposed
+          # paths are confined: relative, no .., never .github/workflows/
+          # (review findings, PR #19 - an unconfined path would let the
+          # model rewrite arbitrary files, including CI).
           for edit in v["doc_edits"]:
               path = str(edit["path"])
+              parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
               if path == changelog:
+                  continue
+              if os.path.isabs(path) or ".." in parts or not parts or parts[0] == ".github":
+                  proposals.append({"path": path, "applied": False, "reason": "path refused (outside the confined doc set)"})
                   continue
               parent = os.path.dirname(path)
               if parent:
                   os.makedirs(parent, exist_ok=True)
               with open(path, "w") as f:
                   f.write(str(edit["new_content_markdown"]).rstrip() + "\n")
+              changed.append(path)
           # Changelog: insert under Unreleased/next ## heading, else create it after first heading
           if entries:
               bullets = "\n".join(f"- {e}" for e in entries)
@@ -255,20 +268,24 @@ jobs:
                   open(changelog, "w").write("\n".join(out).rstrip() + "\n")
               else:
                   open(changelog, "w").write("# Changelog\n\n## Unreleased\n\n" + bullets + "\n")
+          if entries:
+              changed.append(changelog)
           json.dump({"proposals": proposals}, open("proposals.json", "w"), indent=2)
-          print(f"applied {len(v['doc_edits'])} doc edits, {len(entries)} changelog entries")
+          # The PR stages exactly these paths - never git add -A, which
+          # would sweep this workflow's own scratch files (prompt.txt,
+          # verdict.json, ...) from the checkout root into the docs PR
+          # (review finding, PR #19).
+          open("changed-paths.txt", "w").write("\n".join(sorted(set(changed))))
+          print(f"applied {len(changed)} file changes, {len(entries)} changelog entries")
           PY
           BRANCH="muse/docs-${TO_SHORT}"
           git config user.name "muse[bot]"
           git config user.email "muse@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          # Docs edits must never rewrite CI: refuse if the changes
-          # touch .github/workflows/.
-          if git status --porcelain | awk '{print $NF}' | grep -q '^\.github/workflows/'; then
-            echo "::error::the doc edits touched workflow files; refusing to propose them"
-            exit 1
-          fi
-          git add -A
+          # Stage exactly the files the apply step wrote (changed-paths.txt);
+          # git add -A here would sweep the workflow's own scratch files
+          # from the checkout root into the PR (review finding, PR #19).
+          while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < changed-paths.txt
           if git diff --cached --quiet; then
             echo "no changes to propose"
             echo "false" > has-changes.txt
