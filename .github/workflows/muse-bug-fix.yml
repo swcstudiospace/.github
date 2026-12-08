@@ -76,6 +76,7 @@ jobs:
       - name: Guard — label is the authorisation
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue-number }}
           MAINTAINER_CONFIRMED: ${{ inputs.maintainer-confirmed }}
         run: |
@@ -98,6 +99,7 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue-number }}
         run: |
           set -euo pipefail
@@ -205,6 +207,7 @@ jobs:
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue-number }}
         run: |
           set -euo pipefail
@@ -229,6 +232,7 @@ jobs:
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue-number }}
         run: |
           set -euo pipefail
