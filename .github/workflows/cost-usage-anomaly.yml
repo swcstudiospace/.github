@@ -1,0 +1,291 @@
+# Cost / Usage Anomaly (reusable)
+# What it does: sweeps Actions usage per workflow over a current window vs
+#   a baseline, flags anomalies, and opens/updates one issue only when
+#   anomalies exist.
+# Implements: DESIGN.md §13.5 Operations.
+# Claude/Det split: Det computes every usage number; Muse only narrates
+#   the anomaly note from Det stats (same no-invented-numbers validator
+#   as the engineering digest).
+# Guardrails: silent when there are no anomalies (step summary only);
+#   cross-repo sweeps need the optional `token` secret — without it only
+#   the caller repo is swept and the note says so. Muse pool readings are
+#   only used when the caller supplies muse-usage-path; otherwise pools
+#   are reported as not instrumented, never estimated.
+name: Cost Usage Anomaly (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      days:
+        description: "Current window in days"
+        required: false
+        type: number
+        default: 7
+      baseline-days:
+        description: "Baseline window in days"
+        required: false
+        type: number
+        default: 28
+      anomaly-factor:
+        description: "Flag a workflow at N x its baseline weekly average"
+        required: false
+        type: number
+        default: 3
+      repos:
+        description: "JSON array of owner/repo to sweep (empty = caller repo only)"
+        required: false
+        type: string
+        default: "[]"
+      muse-usage-path:
+        description: "Optional path to a JSON file with pool readings [{pool, used, cap}]"
+        required: false
+        type: string
+        default: ""
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+      token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  anomaly:
+    name: Detect cost and usage anomalies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      issues: write
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Gather usage stats deterministically
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          DAYS: ${{ inputs.days }}
+          BASELINE_DAYS: ${{ inputs.baseline-days }}
+          ANOMALY_FACTOR: ${{ inputs.anomaly-factor }}
+          REPOS_JSON: ${{ inputs.repos }}
+          CALLER_REPO: ${{ github.repository }}
+          MUSE_USAGE_PATH: ${{ inputs.muse-usage-path }}
+          HAS_TOKEN: ${{ secrets.token != '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+          def runs_for(repo, since_date):
+              # None on failure - an API error must never read as "zero
+              # usage" in the anomaly stats (review finding, PR #19).
+              r = subprocess.run(["gh", "api", f"repos/{repo}/actions/runs?created=>={since_date}&per_page=100", "--paginate"], capture_output=True, text=True)
+              if r.returncode != 0:
+                  return None
+              try:
+                  data = json.loads(r.stdout)
+              except Exception:
+                  return None
+              return data.get("workflow_runs") or [] if isinstance(data, dict) else []
+          def minutes_by_workflow(runs):
+              agg = {}
+              for run in runs:
+                  try:
+                      a = datetime.datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+                      b = datetime.datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+                      mins = max(0.0, (b - a).total_seconds() / 60.0)
+                  except Exception:
+                      mins = 0.0
+                  name = run.get("name") or str(run.get("workflow_id"))
+                  agg[name] = round(agg.get(name, 0.0) + mins, 1)
+              return agg
+          days = int(os.environ["DAYS"]); base_days = int(os.environ["BASELINE_DAYS"])
+          factor = float(os.environ["ANOMALY_FACTOR"])
+          try:
+              repos = json.loads(os.environ.get("REPOS_JSON") or "[]")
+          except Exception:
+              repos = []
+          if not repos or os.environ.get("HAS_TOKEN") != "true":
+              repos = [os.environ["CALLER_REPO"]]
+              scope = "caller repo only (no cross-repo token, or no repos input)"
+          else:
+              scope = "repos input swept with supplied token"
+          today = datetime.date.today()
+          cur_since = (today - datetime.timedelta(days=days)).isoformat()
+          base_since = (today - datetime.timedelta(days=days + base_days)).isoformat()
+          anomalies = []
+          per_repo = {}
+          for repo in repos:
+              all_runs = runs_for(repo, base_since)
+              if all_runs is None:
+                  # Collection failed: mark the repo incomplete and keep
+                  # it OUT of the anomaly maths entirely (review
+                  # finding, PR #19).
+                  per_repo[repo] = {"collection_error": True}
+                  print(f"collection failed for {repo}; excluded from anomaly stats")
+                  continue
+              cur_runs = [r for r in all_runs if (r.get("created_at") or "")[:10] >= cur_since]
+              base_runs = [r for r in all_runs if (r.get("created_at") or "")[:10] < cur_since]
+              cur = minutes_by_workflow(cur_runs)
+              base = minutes_by_workflow(base_runs)
+              cur_total = round(sum(cur.values()), 1)
+              base_total = round(sum(base.values()), 1)
+              base_weekly_avg = round(base_total / max(1.0, base_days / 7.0), 1) if base_days else 0.0
+              # Normalise the current window to a weekly average with
+              # the same convention as the baseline before comparing:
+              # the raw current totals span `days`, so comparing them
+              # directly against a weekly average was only correct
+              # when days == 7 (review finding, PR #19).
+              cur_weekly_avg = round(cur_total / max(1.0, days / 7.0), 1) if days else 0.0
+              per_repo[repo] = {"current_minutes": cur, "current_total": cur_total, "current_weekly_average": cur_weekly_avg, "baseline_total": base_total, "baseline_weekly_average": base_weekly_avg}
+              for wf, mins in cur.items():
+                  bw = base.get(wf, 0.0)
+                  bw_weekly = bw / max(1.0, base_days / 7.0) if base_days else 0.0
+                  mins_weekly = mins / max(1.0, days / 7.0) if days else 0.0
+                  if bw_weekly > 0 and mins_weekly > factor * bw_weekly:
+                      anomalies.append({"type": "workflow_spike", "repo": repo, "workflow": wf, "current_minutes": mins, "current_weekly_average": round(mins_weekly, 1), "baseline_weekly_average": round(bw_weekly, 1), "factor_threshold": factor})
+                  elif bw_weekly == 0 and mins > 0:
+                      anomalies.append({"type": "new_workflow_usage", "repo": repo, "workflow": wf, "current_minutes": mins, "baseline_weekly_average": 0, "factor_threshold": factor})
+              if base_weekly_avg > 0 and cur_weekly_avg > 1.5 * base_weekly_avg:
+                  anomalies.append({"type": "repo_trending_up", "repo": repo, "current_total": cur_total, "current_weekly_average": cur_weekly_avg, "baseline_weekly_average": base_weekly_avg, "increase_percent_over_baseline_weekly": round(100.0 * (cur_weekly_avg - base_weekly_avg) / base_weekly_avg, 1)})
+          pools = {"instrumented": False, "readings": [], "anomalies": []}
+          usage_path = os.environ.get("MUSE_USAGE_PATH") or ""
+          if usage_path and os.path.exists(usage_path):
+              readings = json.load(open(usage_path))
+              pools["instrumented"] = True
+              pools["readings"] = readings
+              for item in readings:
+                  cap = float(item.get("cap") or 0); used = float(item.get("used") or 0)
+                  if cap > 0 and used / cap >= 0.9:
+                      pools["anomalies"].append({"pool": item.get("pool"), "used": used, "cap": cap, "ratio": round(used / cap, 3)})
+              # Once, after the loop: extending inside it re-added every
+              # accumulated pool anomaly per reading (review finding,
+              # PR #19).
+              anomalies.extend([{"type": "pool_near_cap", **a} for a in pools["anomalies"]])
+          stats = {"scope_note": scope, "days": days, "baseline_days": base_days, "anomaly_factor": factor, "per_repo": per_repo, "pools": pools, "anomalies": anomalies, "anomaly_count": len(anomalies)}
+          json.dump(stats, open("stats.json", "w"), indent=2)
+          print(json.dumps(stats, indent=2))
+          PY
+
+      - name: Install Muse binary
+        if: ${{ always() }}
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          {
+            echo "Narrate a cost/usage anomaly note from stats.json below."
+            echo "Return exactly one JSON object: {narrative_markdown}."
+            echo "You may not introduce any number not in stats.json. If pools.instrumented is false, state pools are not instrumented."
+            echo ""
+            cat stats.json
+          } > prompt.txt
+
+      - name: Run Muse for anomaly narrative
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate narrative numbers trace to stats
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, sys
+          raw = open("verdict-raw.txt").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end <= start:
+              print("no JSON object"); sys.exit(1)
+          v = json.loads(raw[start:end+1])
+          if "narrative_markdown" not in v:
+              print("missing narrative_markdown"); sys.exit(1)
+          blob = json.dumps(json.load(open("stats.json")))
+          def canon(num):
+              # Canonical numeric form: strip trailing zeros ONLY in
+              # the fractional part (3.0 -> 3, 3.50 -> 3.5). The old
+              # whole-string rstrip("0") turned "30" into "3", letting
+              # invented numbers pass against a stats value of 3
+              # (review finding, PR #19).
+              if "." in num:
+                  num = num.rstrip("0").rstrip(".")
+              return num or "0"
+          allowed = {canon(x) for x in re.findall(r"\d+(?:\.\d+)?", blob)}
+          bad = [n for n in re.findall(r"\d+(?:\.\d+)?", str(v["narrative_markdown"])) if canon(n) not in allowed]
+          if bad:
+              print(f"invented numbers: {sorted(set(bad))}"); sys.exit(1)
+          json.dump(v, open("verdict.json", "w"), indent=2)
+          print("narrative numerals verified")
+          PY
+
+      - name: Open or update anomaly issue only when anomalies exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          COUNT="$(python3 -c 'import json; print(json.load(open("stats.json"))["anomaly_count"])')"
+          if [ "$COUNT" = "0" ]; then
+            echo "no anomalies — silent by design" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          stats = json.load(open("stats.json"))
+          v = json.load(open("verdict.json"))
+          body = "<!-- muse-cost-usage -->\n\n" + str(v["narrative_markdown"]) + "\n\n## Stats (deterministic)\n\n```json\n" + json.dumps(stats, indent=2) + "\n```\n"
+          open("anomaly-body.md", "w").write(body)
+          PY
+          EXISTING="$(gh issue list --label cost-anomaly --state open --json number,body --jq '[.[] | select(.body | contains("<!-- muse-cost-usage -->"))][0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file anomaly-body.md
+          else
+            gh issue create --title "Cost / usage anomaly detected" --body-file anomaly-body.md --label cost-anomaly
+          fi
+
+      - name: Write step summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Cost / Usage Anomaly"
+            if [ -f stats.json ]; then
+              echo "- Anomalies: $(python3 -c 'import json; print(json.load(open("stats.json"))["anomaly_count"])' 2>/dev/null || echo unknown)"
+            else
+              echo "- no anomalies"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cost-usage-anomaly-result
+          path: |
+            stats.json
+            verdict.json
+            anomaly-body.md
+          retention-days: 30
+          if-no-files-found: ignore

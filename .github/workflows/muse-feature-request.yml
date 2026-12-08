@@ -1,0 +1,202 @@
+# Muse Feature Request (reusable) — v1 platform
+# What it does: uplifts a feature-request issue into a spec with acceptance
+#   criteria, sub-issues and open questions, posted back to the issue.
+# Implements: DESIGN.md §4.4 platform (v1).
+# Claude/Det split: Det gathers the issue record and creates the GitHub
+#   sub-issues; Muse only produces the uplift from that record.
+# Guardrails: NO code is written by this workflow (header law). The runner
+#   cannot reach Substrate MCP, so prior art is only used when the caller
+#   supplies prior-art-json; when absent the uplift must say prior art was
+#   'not checked from the runner' — recall results are never invented.
+#   Linear materialisation via the tracking gateway is a session-lane act:
+#   the GitHub issues created here are the runner-side record and the
+#   session lane mirrors them into Linear. This workflow does NOT claim
+#   Linear issues were created.
+name: Muse Feature Request (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      issue-number:
+        description: "Feature request issue number"
+        required: true
+        type: number
+      prior-art-json:
+        description: "Optional JSON string with Substrate recall results dropped by a session"
+        required: false
+        type: string
+        default: ""
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  uplift:
+    name: Uplift feature request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Gather issue record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+          PRIOR_ART_JSON: ${{ inputs.prior-art-json }}
+        run: |
+          set -euo pipefail
+          gh issue view "$ISSUE_NUMBER" --json title,body,author,labels,url,comments > issue.json
+          if [ -n "$PRIOR_ART_JSON" ]; then
+            printf '%s' "$PRIOR_ART_JSON" > prior-art.json
+            python3 -c 'import json,sys; json.load(open("prior-art.json"))' || { echo "prior-art-json is not valid JSON"; exit 1; }
+          else
+            echo "null" > prior-art.json
+          fi
+          python3 - <<'PY'
+          import json
+          record = {"issue": json.load(open("issue.json")), "prior_art": json.load(open("prior-art.json")), "prior_art_checked": json.load(open("prior-art.json")) is not None}
+          json.dump(record, open("gathered.json", "w"), indent=2)
+          print(f"prior_art_checked={record['prior_art_checked']}")
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        run: |
+          set -euo pipefail
+          {
+            echo "You uplift a feature request into a spec. You write NO code."
+            echo "Return exactly one JSON object, no prose outside it, with keys:"
+            echo "spec_markdown (acceptance criteria, affected surfaces, risks), subissues (array of {title, detail}), open_questions (array of strings)."
+            echo "Prior art: if prior_art_checked is false in the record, state in spec_markdown that prior art was 'not checked from the runner'. Never invent recall results."
+            echo ""
+            echo "Gathered record (gathered.json):"
+            cat gathered.json
+          } > prompt.txt
+
+      - name: Run Muse to uplift
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          raw = open("verdict-raw.txt").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end <= start:
+              print("no JSON object"); sys.exit(1)
+          try:
+              v = json.loads(raw[start:end+1])
+          except Exception as e:
+              print(f"invalid JSON: {e}"); sys.exit(1)
+          for k in ("spec_markdown", "subissues", "open_questions"):
+              if k not in v:
+                  print(f"missing key {k}"); sys.exit(1)
+          if not isinstance(v["subissues"], list) or not isinstance(v["open_questions"], list):
+              print("subissues and open_questions must be lists"); sys.exit(1)
+          for s in v["subissues"]:
+              if not s.get("title"):
+                  print("subissue without title"); sys.exit(1)
+          gathered = json.load(open("gathered.json"))
+          if not gathered["prior_art_checked"] and "not checked from the runner" not in str(v["spec_markdown"]):
+              print("prior art honesty statement missing when recall was not supplied"); sys.exit(1)
+          json.dump(v, open("verdict.json", "w"), indent=2)
+          print("verdict valid")
+          PY
+
+      - name: Create sub-issues and post uplift comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess
+          v = json.load(open("verdict.json"))
+          parent = json.load(open("issue.json"))
+          created = []
+          for s in v["subissues"]:
+              body = f"Sub-issue of #{__import__('os').environ['ISSUE_NUMBER']}\n\n{s.get('detail','')}"
+              r = subprocess.run(["gh", "issue", "create", "--title", str(s["title"]), "--body", body, "--label", "muse:feature-child"], capture_output=True, text=True)
+              if r.returncode != 0:
+                  raise SystemExit(f"sub-issue create failed: {r.stderr}")
+              created.append({"title": s["title"], "url": r.stdout.strip()})
+          json.dump(created, open("subissues-created.json", "w"), indent=2)
+          lines = ["<!-- muse-feature-uplift -->", "", str(v["spec_markdown"]), "", "## Sub-issues (GitHub, runner-side record)", ""]
+          if created:
+              for c in created:
+                  lines.append(f"- {c['title']} — {c['url']}")
+          else:
+              lines.append("- None proposed.")
+          lines += ["", "The session lane mirrors these GitHub issues into Linear via the tracking gateway; no Linear issues are created by this workflow.", "", "## Open questions — HITL confirmation point", ""]
+          if v["open_questions"]:
+              for q in v["open_questions"]:
+                  lines.append(f"- {q}")
+          else:
+              lines.append("- None. Confirmation of the spec above is the HITL point.")
+          open("comment-body.md", "w").write("\n".join(lines).rstrip() + "\n")
+          print(f"created {len(created)} sub-issues")
+          PY
+          gh issue comment "$ISSUE_NUMBER" --body-file comment-body.md
+
+      - name: Write step summary
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Muse Feature Request"
+            echo "- Issue: #${ISSUE_NUMBER}"
+            echo "- No code was written by this workflow."
+            if [ -f subissues-created.json ]; then
+              echo "- Sub-issues created: $(python3 -c 'import json; print(len(json.load(open("subissues-created.json"))))')"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: muse-feature-request-result
+          path: |
+            gathered.json
+            verdict.json
+            subissues-created.json
+            comment-body.md
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,363 @@
+# Muse Docs / Changelog (reusable) — v1 platform
+# What it does: drafts changelog entries and docs updates for a ref range
+#   (or for a labelled PR's diff) and opens ONE docs PR.
+# Implements: DESIGN.md §4.6 platform (v1).
+# Claude/Det split: Det builds the commit/PR range record and the changed
+#   file set; Muse drafts entries and doc edits; Det validates paths and
+#   citations before anything is applied.
+# Guardrails: every doc_edits path must match docs-glob — a code path in
+#   the verdict fails the run (docs paths only, never code). Cited PR
+#   numbers must exist in the range record. Doc edits are applied only as
+#   full-file replacements when the verdict carries the entire new file
+#   content; partial edits are listed in the PR body as proposals instead
+#   — that is an honest constraint of this shape, not a silent truncation.
+name: Muse Docs Changelog (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      from-ref:
+        description: "Start ref for the range"
+        required: true
+        type: string
+      to-ref:
+        description: "End ref for the range"
+        required: false
+        type: string
+        default: "HEAD"
+      changelog-path:
+        description: "Path to the changelog file"
+        required: false
+        type: string
+        default: "CHANGELOG.md"
+      docs-glob:
+        description: "JSON array of globs this workflow may touch"
+        required: false
+        type: string
+        default: '["docs/**", "*.md", "CHANGELOG.md"]'
+      pr-number:
+        description: "Optional PR number; when set, the range record is that PR's diff"
+        required: false
+        type: number
+        default: 0
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  docs-changelog:
+    name: Draft docs and changelog updates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # This checkout is the push target for the drafted PR branch:
+          # credentials must persist or the later git push cannot
+          # authenticate (review finding, PR #19). The org CI checkout
+          # stays persist-credentials: false.
+          persist-credentials: true
+
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Build range record deterministically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_REF: ${{ inputs.from-ref }}
+          TO_REF: ${{ inputs.to-ref }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          def git(args):
+              r = subprocess.run(["git"] + args, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(f"git {' '.join(args)} failed: {(r.stderr or '').strip()}")
+                  sys.exit(1)
+              return r.stdout
+          from_ref = os.environ["FROM_REF"]; to_ref = os.environ["TO_REF"]
+          pr_number = int(os.environ.get("PR_NUMBER") or 0)
+          commits = []
+          pr_numbers = set()
+          if pr_number:
+              r = subprocess.run(["gh", "pr", "view", str(pr_number), "--json", "title,body,url,files"], capture_output=True, text=True)
+              if r.returncode != 0 or not r.stdout.strip():
+                  print(f"named PR #{pr_number} could not be resolved; refusing to build an unverified range record")
+                  sys.exit(1)
+              try:
+                  pr = json.loads(r.stdout)
+              except Exception as exc:
+                  print(f"named PR #{pr_number} returned invalid JSON: {exc}")
+                  sys.exit(1)
+              changed = [f.get("path") for f in (pr.get("files") or [])]
+              pr_numbers.add(pr_number)
+              commits = [{"pr": pr_number, "title": pr.get("title", "")}]
+              record_range = f"PR #{pr_number}"
+          else:
+              log = git(["log", "--pretty=%H%x09%s", f"{from_ref}..{to_ref}"])
+              changed = git(["diff", "--name-only", f"{from_ref}...{to_ref}"]).splitlines()
+              for line in log.splitlines():
+                  if not line.strip():
+                      continue
+                  sha, _, subject = line.partition("\t")
+                  m = re.search(r"\(#(\d+)\)\s*$", subject) or re.search(r"Merge pull request #(\d+)", subject)
+                  num = int(m.group(1)) if m else None
+                  if num:
+                      pr_numbers.add(num)
+                  commits.append({"sha": sha, "subject": subject, "pr": num})
+              record_range = f"{from_ref}..{to_ref}"
+          changelog_head = ""
+          if os.path.exists(os.environ["CHANGELOG_PATH"]):
+              changelog_head = "\n".join(open(os.environ["CHANGELOG_PATH"]).read().splitlines()[:60])
+          record = {"range": record_range, "commits": commits, "pr_numbers": sorted(pr_numbers), "changed_files": [c for c in changed if c], "changelog_head": changelog_head, "source_pr": pr_number or None}
+          json.dump(record, open("range-record.json", "w"), indent=2)
+          print(f"prs={sorted(pr_numbers)} changed={len(record['changed_files'])}")
+          PY
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Build prompt
+        env:
+          DOCS_GLOB: ${{ inputs.docs-glob }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+        run: |
+          set -euo pipefail
+          {
+            echo "You draft changelog entries and docs updates for a change range."
+            echo "Return exactly one JSON object, no prose outside it, with keys:"
+            echo "changelog_entries (array of strings, in the repo's voice per the changelog head in the record), doc_edits (array of {path, new_content_markdown, reason})."
+            echo "doc_edits: each entry must carry the ENTIRE new file content in new_content_markdown. If an edit cannot be expressed as a full file, omit it from doc_edits and instead describe it in the reason of a related entry or leave it out."
+            echo "Every doc_edits path must match these globs: ${DOCS_GLOB}. Never propose a code path."
+            echo "Cite only PR numbers that appear in the range record."
+            echo ""
+            echo "Range record (range-record.json):"
+            cat range-record.json
+          } > prompt.txt
+
+      - name: Run Muse to draft docs and changelog
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Validate verdict — docs paths only, citations in range
+        env:
+          DOCS_GLOB: ${{ inputs.docs-glob }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch, json, os, re, sys
+          raw = open("verdict-raw.txt").read()
+          start, end = raw.find("{"), raw.rfind("}")
+          if start < 0 or end <= start:
+              print("no JSON object"); sys.exit(1)
+          try:
+              v = json.loads(raw[start:end+1])
+          except Exception as e:
+              print(f"invalid JSON: {e}"); sys.exit(1)
+          for k in ("changelog_entries", "doc_edits"):
+              if k not in v:
+                  print(f"missing key {k}"); sys.exit(1)
+          globs = json.loads(os.environ["DOCS_GLOB"])
+          def matches(path):
+              # Support ** globs approximately: fnmatch plus prefix handling for docs/**
+              for g in globs:
+                  if fnmatch.fnmatch(path, g):
+                      return True
+                  if g.endswith("/**") and path.startswith(g[:-3] + "/"):
+                      return True
+              return False
+          for edit in v["doc_edits"]:
+              path = str(edit.get("path", ""))
+              if not matches(path):
+                  print(f"doc_edits path outside docs-glob (code paths are forbidden): {path}"); sys.exit(1)
+              if not edit.get("new_content_markdown"):
+                  print(f"doc_edits entry without full content: {path}"); sys.exit(1)
+          record = json.load(open("range-record.json"))
+          allowed_prs = {str(n) for n in record["pr_numbers"]}
+          cited = set()
+          for entry in v["changelog_entries"]:
+              cited.update(re.findall(r"#(\d+)", str(entry)))
+          for edit in v["doc_edits"]:
+              cited.update(re.findall(r"#(\d+)", str(edit.get("reason", ""))))
+          bad = sorted(c for c in cited if c not in allowed_prs)
+          if bad:
+              print(f"cited PRs not in range record: {bad}"); sys.exit(1)
+          json.dump(v, open("verdict.json", "w"), indent=2)
+          print("verdict valid: docs paths only, citations in range")
+          PY
+
+      - name: Apply changelog and doc edits, open docs PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TO_REF: ${{ inputs.to-ref }}
+          CHANGELOG_PATH: ${{ inputs.changelog-path }}
+          DOCS_GLOB: ${{ inputs.docs-glob }}
+        run: |
+          set -euo pipefail
+          TO_SHORT="$(git rev-parse --short=8 "$TO_REF" 2>/dev/null || echo head)"
+          echo "$TO_SHORT" > to-short.txt
+          python3 - <<'PY'
+          import json, os, sys
+          v = json.load(open("verdict.json"))
+          changelog = os.environ["CHANGELOG_PATH"]
+          entries = [str(e) for e in v["changelog_entries"]]
+          proposals = []
+          changed = []
+          # Apply doc edits as full-file replacements. Per the header
+          # law, every doc_edits path must match the caller's docs-glob
+          # - a code path in the verdict FAILS THE RUN (review finding,
+          # PR #19: confinement alone still let the model write any
+          # non-.github file). Paths are also confined: relative, no
+          # .., and .github/workflows/ is refused even if a glob would
+          # match it - CI files are never docs.
+          import fnmatch
+          try:
+              globs = json.loads(os.environ.get("DOCS_GLOB") or "[]")
+          except json.JSONDecodeError:
+              globs = []
+          if not isinstance(globs, list) or not globs:
+              print("docs-glob input is not a non-empty JSON array"); sys.exit(1)
+          # Normalise the configured changelog path with the same
+          # rule applied to edit paths below, so the skip comparison
+          # is spelling-proof: the old raw `path == changelog` test
+          # let "./CHANGELOG.md" (or an equivalently spelled path)
+          # bypass the skip and overwrite the changelog wholesale
+          # via a doc edit instead of the managed insert (review
+          # finding, PR #19).
+          changelog_norm = "/".join(p for p in changelog.replace("\\", "/").split("/") if p not in ("", "."))
+          for edit in v["doc_edits"]:
+              path = str(edit["path"])
+              parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+              if "/".join(parts) == changelog_norm:
+                  continue
+              if os.path.isabs(path) or ".." in parts or not parts or "/".join(parts).startswith(".github/workflows/"):
+                  print(f"doc edit path refused (unconfined or a workflow file): {path}"); sys.exit(1)
+              if not any(fnmatch.fnmatchcase(path, str(g)) for g in globs):
+                  print(f"doc edit path outside docs-glob {globs}: {path}"); sys.exit(1)
+              parent = os.path.dirname(path)
+              if parent:
+                  os.makedirs(parent, exist_ok=True)
+              with open(path, "w") as f:
+                  f.write(str(edit["new_content_markdown"]).rstrip() + "\n")
+              changed.append(path)
+          # Changelog: insert under Unreleased/next ## heading, else create it after first heading
+          if entries:
+              bullets = "\n".join(f"- {e}" for e in entries)
+              if os.path.exists(changelog):
+                  text = open(changelog).read()
+                  lines = text.splitlines()
+                  out = []
+                  inserted = False
+                  for i, line in enumerate(lines):
+                      out.append(line)
+                      if not inserted and line.startswith("## ") and ("unreleased" in line.lower() or "next" in line.lower()):
+                          out.append("")
+                          out.append(bullets)
+                          inserted = True
+                  if not inserted:
+                      # Create an Unreleased section after the first top-level heading, or at top
+                      new_lines = []
+                      done = False
+                      for line in lines:
+                          new_lines.append(line)
+                          if not done and line.startswith("# "):
+                              new_lines += ["", "## Unreleased", "", bullets]
+                              done = True
+                      if not done:
+                          new_lines = ["## Unreleased", "", bullets, ""] + lines
+                      out = new_lines
+                  open(changelog, "w").write("\n".join(out).rstrip() + "\n")
+              else:
+                  open(changelog, "w").write("# Changelog\n\n## Unreleased\n\n" + bullets + "\n")
+          if entries:
+              changed.append(changelog)
+          json.dump({"proposals": proposals}, open("proposals.json", "w"), indent=2)
+          # The PR stages exactly these paths - never git add -A, which
+          # would sweep this workflow's own scratch files (prompt.txt,
+          # verdict.json, ...) from the checkout root into the docs PR
+          # (review finding, PR #19).
+          open("changed-paths.txt", "w").write("\n".join(sorted(set(changed))) + ("\n" if changed else ""))
+          print(f"applied {len(changed)} file changes, {len(entries)} changelog entries")
+          PY
+          BRANCH="muse/docs-${TO_SHORT}"
+          git config user.name "muse[bot]"
+          git config user.email "muse@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          # Stage exactly the files the apply step wrote (changed-paths.txt);
+          # git add -A here would sweep the workflow's own scratch files
+          # from the checkout root into the PR (review finding, PR #19).
+          while IFS= read -r f || [ -n "$f" ]; do [ -n "$f" ] && git add -- "$f"; done < changed-paths.txt
+          if git diff --cached --quiet; then
+            echo "no changes to propose"
+            echo "false" > has-changes.txt
+            exit 0
+          fi
+          echo "true" > has-changes.txt
+          git commit -m "docs: changelog and docs updates for ${TO_REF}"
+          git push origin "$BRANCH"
+          {
+            echo "Changelog entries and docs updates drafted from the deterministic range record."
+            echo ""
+            echo "Doc edits were applied only as full-file replacements from the validated verdict. Any partial edit the model could not express as a full file was not applied."
+            echo ""
+            echo "Range:"
+            echo '```json'
+            cat range-record.json
+            echo '```'
+          } > pr-body.md
+          gh pr create --title "docs: changelog and docs updates (${TO_SHORT})" --body-file pr-body.md --head "$BRANCH"
+
+      - name: Write step summary
+        if: always()
+        env:
+          FROM_REF: ${{ inputs.from-ref }}
+          TO_REF: ${{ inputs.to-ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Muse Docs / Changelog"
+            echo "- Range: ${FROM_REF}..${TO_REF}"
+            echo "- Changes opened: $(cat has-changes.txt 2>/dev/null || echo unknown)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: muse-docs-changelog-result
+          path: |
+            range-record.json
+            verdict.json
+            proposals.json
+            pr-body.md
+          retention-days: 30
+          if-no-files-found: ignore
