@@ -301,6 +301,12 @@ def cmd_replay(corpus: Path, report):
 
 
 def baseline_events(corpus: Path, product: str):
+    if not product:
+        # No product named: there is NO baseline for this rule. Returning
+        # the whole baselines/ tree here (path with an empty final part)
+        # would sweep every product's events against the rule
+        # (review finding, PR #16).
+        return []
     events = []
     base = corpus / "baselines" / product
     if base.is_dir():
@@ -471,11 +477,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         print(f"::error::{bindings_path}: 'bindings' must be an array")
         return 2
     for entry in entries:
-        if not isinstance(entry, dict) or "id" not in entry:
-            # A bindings entry without an id is a malformed manifest (the
-            # lint stage checks this too) - a named data error, not a
-            # KeyError traceback (review finding, PR #16).
-            print(f"::error::{bindings_path}: bindings entry missing 'id': {entry}")
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            # A bindings entry without a string id is a malformed manifest
+            # (the lint stage checks this too) - a named data error, not a
+            # KeyError/TypeError traceback (review findings, PR #16).
+            print(f"::error::{bindings_path}: bindings entry missing a string 'id': {entry}")
             return 2
     bound = {entry["id"]: entry for entry in entries}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
