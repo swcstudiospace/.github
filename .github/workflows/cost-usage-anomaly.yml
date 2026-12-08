@@ -262,6 +262,7 @@ jobs:
           if [ -n "$EXISTING" ]; then
             gh issue edit "$EXISTING" --body-file anomaly-body.md
           else
+            gh label create cost-anomaly --description "Cost / usage anomaly reports" --force >/dev/null 2>&1 || true
             gh issue create --title "Cost / usage anomaly detected" --body-file anomaly-body.md --label cost-anomaly
           fi
 

@@ -256,6 +256,7 @@ jobs:
             gh issue edit "$EXISTING" --body-file digest-body.md
             echo "updated digest issue #$EXISTING"
           else
+            gh label create digest --description "Engineering digest" --force >/dev/null 2>&1 || true
             gh issue create --title "$TITLE" --body-file digest-body.md --label digest
           fi
 

@@ -144,6 +144,7 @@ jobs:
           ISSUE_NUMBER: ${{ inputs.issue-number }}
         run: |
           set -euo pipefail
+          gh label create muse:feature-child --description "Sub-issue created by Muse Feature Request" --force >/dev/null 2>&1 || true
           python3 - <<'PY'
           import json, subprocess
           v = json.load(open("verdict.json"))
