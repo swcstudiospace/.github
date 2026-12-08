@@ -68,6 +68,13 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ inputs.repo-path }}
+          fetch-depth: 0
+          persist-credentials: true
+
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,13 +82,6 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .org-ci
           persist-credentials: false
-
-      - name: Checkout caller repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: ${{ inputs.repo-path }}
-          fetch-depth: 0
-          persist-credentials: true
 
       - name: Build deterministic PR range
         env:

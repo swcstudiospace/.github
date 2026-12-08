@@ -209,7 +209,7 @@ jobs:
               "| Package | Version | Licence |", "| --- | --- | --- |", rows,
               "", "## Remediation options (draft — no exception is granted by this issue)", "", options, "",
           ])
-          pathlib.Path("issue-body.md").write_text(body, encoding="utf-8")
+          pathlib.Path("caller", "issue-body.md").write_text(body, encoding="utf-8")
           created = subprocess.run(["gh", "issue", "create", "--title", f"Licence compliance: {len(result['violations'])} violation(s) ({result['ecosystem']})", "--body-file", "issue-body.md"], cwd="caller", text=True, capture_output=True)
           if created.returncode != 0:
               # The issue is the action's output: failing to open it must

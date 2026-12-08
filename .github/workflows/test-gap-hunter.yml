@@ -78,6 +78,12 @@ jobs:
       pull-requests: write
       issues: write
     steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,12 +91,6 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .org-ci
           persist-credentials: false
-
-      - name: Checkout caller repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: true
 
       - name: Compute gaps deterministically
         env:
