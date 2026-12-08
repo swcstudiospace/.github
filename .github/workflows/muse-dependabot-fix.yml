@@ -69,6 +69,7 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
@@ -96,6 +97,7 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
@@ -384,6 +386,7 @@ jobs:
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
