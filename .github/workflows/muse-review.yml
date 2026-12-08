@@ -1,3 +1,8 @@
+# Self-hosted migration (2026-12-08): the review job runs on
+# [self-hosted, vps] - GitHub-hosted runners are budget-blocked on this
+# account. The VPS runner is primary because the gate must not depend on
+# the weakest machine in the estate.
+#
 # Muse Review caller (ADR-0021 rollout): this repository runs the one
 # reviewer implementation from swcstudiospace/ultrathink, imported from a
 # second checkout pinned at REVIEWER_REF - no reviewer fork, no reusable
@@ -43,7 +48,7 @@ concurrency:
 jobs:
   muse-review:
     name: Ultrathink Muse Review
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, vps]
     timeout-minutes: 360
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
