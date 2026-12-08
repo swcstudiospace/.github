@@ -14,7 +14,7 @@ description: >-
   authenticate. Requires the muse CLI on PATH (see install-muse-cli).
 inputs:
   muse-auth-json:
-    description: "Pass the org secret here: ${{ secrets.MUSE_AUTH_JSON }}."
+    description: "Pass the org secret MUSE_AUTH_JSON here (as the caller's secrets.MUSE_AUTH_JSON expression)."
     required: true
 runs:
   using: composite

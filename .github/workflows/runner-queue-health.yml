@@ -67,7 +67,7 @@ jobs:
               # None on failure, recorded in api_failures: an API failure
               # (token scope, outage) must never masquerade as an empty,
               # healthy queue (review finding, PR #16).
-              nonlocal api_calls
+              global api_calls
               api_calls += 1
               out = subprocess.run(["gh", "api", path], capture_output=True, text=True)
               if out.returncode != 0:
