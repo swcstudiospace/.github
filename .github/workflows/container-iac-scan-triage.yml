@@ -205,13 +205,20 @@ jobs:
           run_id = os.environ.get("GITHUB_RUN_ID", "run")
           outcomes = []
           def branch_commit_pr(branch, files, message, title, body):
+              """Returns ok | push-failed | pr-create-failed: the caller
+              records the outcome, so a failed push or PR creation is
+              never reported as a landed PR (review finding, PR #17)."""
               run(["git", "checkout", "-b", branch], cwd=repo_dir)
               for rel in files:
                   run(["git", "add", rel], cwd=repo_dir)
               run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", message], cwd=repo_dir)
-              run(["git", "push", "origin", branch], cwd=repo_dir)
-              run(["gh", "pr", "create", "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
+              push = run(["git", "push", "origin", branch], cwd=repo_dir)
+              if push.returncode != 0:
+                  run(["git", "checkout", "-"], cwd=repo_dir)
+                  return "push-failed"
+              pr = run(["gh", "pr", "create", "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
               run(["git", "checkout", "-"], cwd=repo_dir)
+              return "ok" if pr.returncode == 0 else "pr-create-failed"
           def patch_paths(patch_text):
               """Paths a model-supplied unified diff touches, or None when
               the patch is unsafe to apply: absolute paths, .. escapes, or
@@ -251,9 +258,12 @@ jobs:
                   for rel in paths:
                       run(["git", "add", rel], cwd=repo_dir)
                   run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['id']} ({scanner})"], cwd=repo_dir)
-                  run(["git", "push", "origin", branch], cwd=repo_dir)
-                  run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['id']} in {f['resource']}", "--body", item["rationale"]], cwd=repo_dir)
-                  outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+                  push = run(["git", "push", "origin", branch], cwd=repo_dir)
+                  if push.returncode != 0:
+                      outcomes.append({"finding": label, "outcome": "fix-push-failed", "branch": branch})
+                      run(["git", "checkout", "-"], cwd=repo_dir); continue
+                  pr = run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['id']} in {f['resource']}", "--body", item["rationale"]], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "fix-pr" if pr.returncode == 0 else "fix-pr-create-failed", "branch": branch})
                   run(["git", "checkout", "-"], cwd=repo_dir)
               elif item["verdict"] == "suppress":
                   branch = f"muse/iac-suppress-{item['finding_index']}-{run_id}"
@@ -279,8 +289,8 @@ jobs:
                       entries.append({"id": f["id"], "resource": f["resource"], "reason": item["rationale"], "expires": expiry, "scanner": scanner})
                       target.write_text(json.dumps(entries, indent=2), encoding="utf-8")
                       rel = ".github/muse-suppressions/iac.json"
-                  branch_commit_pr(branch, [rel], f"chore: ignore {f['id']} until {expiry}", f"chore: ignore {f['id']} (expires {expiry})", item["rationale"])
-                  outcomes.append({"finding": label, "outcome": "ignore-pr", "expires": expiry})
+                  status = branch_commit_pr(branch, [rel], f"chore: ignore {f['id']} until {expiry}", f"chore: ignore {f['id']} (expires {expiry})", item["rationale"])
+                  outcomes.append({"finding": label, "outcome": "ignore-pr" if status == "ok" else f"ignore-{status}", "expires": expiry})
               else:
                   run(["gh", "issue", "create", "--title", f"Container/IaC escalation: {label}", "--body", item["rationale"]], cwd=repo_dir)
                   outcomes.append({"finding": label, "outcome": "escalated-issue"})

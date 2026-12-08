@@ -279,8 +279,8 @@ jobs:
                       run(["git", "add", rel], cwd=repo_dir, check=True)
                   run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"fix: address {f['rule_id']} ({scanner})"], cwd=repo_dir, check=True)
                   run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
-                  run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
-                  outcomes.append({"finding": label, "outcome": "fix-pr", "branch": branch})
+                  pr = run(["gh", "pr", "create", "--head", branch, "--title", f"fix: {f['rule_id']} in {f['file']}", "--body", f"{item['rationale']}\n\nRe-scan verdict: this PR's own scanner CI is the confirmation."], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "fix-pr" if pr.returncode == 0 else "fix-pr-create-failed", "branch": branch})
                   run(["git", "checkout", "-"], cwd=repo_dir)
               elif item["verdict"] == "fix":
                   outcomes.append({"finding": label, "outcome": "fix-no-patch-comment"})
@@ -299,8 +299,8 @@ jobs:
                   run(["git", "add", str(supp_path.relative_to(repo_dir))], cwd=repo_dir, check=True)
                   run(["git", "-c", "user.name=muse-ci", "-c", "user.email=muse-ci@localhost", "commit", "-m", f"chore: suppress {f['rule_id']} until {expiry}"], cwd=repo_dir, check=True)
                   run(["git", "push", "origin", branch], cwd=repo_dir, check=True)
-                  run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
-                  outcomes.append({"finding": label, "outcome": "suppression-pr", "expires": expiry})
+                  pr = run(["gh", "pr", "create", "--head", branch, "--title", f"chore: suppress {f['rule_id']} (expires {expiry})", "--body", item["rationale"]], cwd=repo_dir)
+                  outcomes.append({"finding": label, "outcome": "suppression-pr" if pr.returncode == 0 else "suppression-pr-create-failed", "expires": expiry})
                   run(["git", "checkout", "-"], cwd=repo_dir)
               else:
                   outcomes.append({"finding": label, "outcome": "escalated"})

@@ -68,6 +68,10 @@ jobs:
       - name: Fetch failed run logs and metadata (deterministic)
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job never checks out the caller repo, so gh has no repo
+          # context: GH_REPO anchors every gh call to the caller
+          # (review finding, PR #17).
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ inputs.run-id }}
           MAX_LOG_LINES: ${{ inputs.max-log-lines }}
         run: |
@@ -140,6 +144,7 @@ jobs:
       - name: Apply deterministic disposition
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ inputs.run-id }}
           PR_NUMBER: ${{ inputs.pr-number }}
         run: |
@@ -155,14 +160,17 @@ jobs:
           body = f"{marker}\n## CI first responder\n\nClass: **{verdict['class']}** — action: **{verdict['action']}**\n\n{verdict['diagnosis']}\n\nEvidence:\n{evidence}\n"
           outcome = {"class": verdict["class"], "action": verdict["action"], "rerun_run_id": None}
           # Post / update the diagnosis comment on the PR when one is known.
+          # The existing comment is found over the REST API (numeric ids,
+          # which the PATCH endpoint needs - gh pr view returns GraphQL
+          # node ids) and matched on the FULL HTML marker, so a user
+          # comment merely mentioning the responder's name is never
+          # edited (review findings, PR #17).
           if pr_number:
-              existing = run(["gh", "pr", "view", str(pr_number), "--json", "comments", "--jq", "[.comments[] | select(.body | contains(\"muse-ci-first-responder\")) | .id] | first // empty"])
+              repo_slug = os.environ["GITHUB_REPOSITORY"]
+              existing = run(["gh", "api", f"repos/{repo_slug}/issues/{pr_number}/comments",
+                              "--jq", "[.[] | select(.body | contains(\"<!-- muse-ci-first-responder -->\")) | .id] | first // empty"])
               comment_id = existing.stdout.strip()
               if comment_id:
-                  # GITHUB_REPOSITORY is the caller slug; the doubled-brace
-                  # form rendered literally and the PATCH never landed
-                  # (review finding, PR #17).
-                  repo_slug = os.environ["GITHUB_REPOSITORY"]
                   run(["gh", "api", "--method", "PATCH", f"repos/{repo_slug}/issues/comments/{comment_id}", "-f", f"body={body}"])
               else:
                   run(["gh", "pr", "comment", str(pr_number), "--body", body])
