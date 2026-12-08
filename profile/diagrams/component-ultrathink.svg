@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-label="Ultrathink — the planning layer">
+<rect width="960" height="400" fill="#FFFFFF"/>
+<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
+<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
+<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
+<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Ultrathink — the planning layer</text>
+<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Rewrites a prompt into an XML-tagged spec and a Graph of Thought before any code exists</text>
+<rect x="28" y="110" width="292" height="104" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="174.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Uplift</text>
+<text x="174.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">prompt → dense XML spec</text>
+<text x="174.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">constraints + acceptance</text>
+<rect x="336" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Graph of Thought</text>
+<text x="482.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">nodes: understand →</text>
+<text x="482.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">decompose → critique → ship</text>
+<rect x="644" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Client-answered loop</text>
+<text x="790.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">the agent answers each</text>
+<text x="790.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">stage; server assembles</text>
+<rect x="28" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="174.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Decisions</text>
+<text x="174.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Jev provider with</text>
+<text x="174.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">recorded fallbacks</text>
+<rect x="336" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Tracking gateway</text>
+<text x="482.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Linear + Notion</text>
+<text x="482.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">materialisation</text>
+<rect x="644" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">ADLC FSM</text>
+<text x="790.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">the Loop Contract&#x27;s</text>
+<text x="790.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">reference semantics</text>
+</svg>

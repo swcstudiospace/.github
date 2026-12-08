@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-label="Realm — persistent sandboxes">
+<rect width="960" height="400" fill="#FFFFFF"/>
+<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
+<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
+<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
+<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Realm — persistent sandboxes</text>
+<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">One sandbox per project: runtimes and worktrees reconciled against finite states</text>
+<rect x="28" y="110" width="292" height="104" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+<text x="174.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Per-project sandbox</text>
+<text x="174.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">persistent, root-owned</text>
+<text x="174.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">workspace rule enforced</text>
+<rect x="336" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Three FSMs</text>
+<text x="482.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">session, graph-state</text>
+<text x="482.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">and driver machines</text>
+<rect x="644" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Event log</text>
+<text x="790.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">per-graph JSONL is</text>
+<text x="790.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">the source of truth</text>
+<rect x="28" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="174.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Secure attach</text>
+<text x="174.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">rcap2 UCAN + SIWS</text>
+<text x="174.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">(no direct bridges)</text>
+<rect x="336" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="482.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Checkpoints</text>
+<text x="482.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">create / restore</text>
+<text x="482.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">via the realm CLI</text>
+<rect x="644" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
+<text x="790.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">ACP surface</text>
+<text x="790.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">the same six tools</text>
+<text x="790.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">over the ACP protocol</text>
+</svg>
