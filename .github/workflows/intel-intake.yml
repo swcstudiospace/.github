@@ -1,0 +1,197 @@
+name: Intel Intake (reusable)
+# Implements: DESIGN.md section 13.1 (Intel Intake).
+#
+# Split: Det fetches and dedupes - Muse maps behaviours to ATT&CK and
+# writes the summary - it does not invent indicators: an item with no
+# literal indicators in the source files as context-only, and the
+# Detection Author will refuse to draft logic from it.
+#
+# Sources are config, admitted deliberately (14/section 12): this
+# implementation admits exactly one source, CISA KEV (a public JSON
+# feed, no credentials). Any other source name fails loudly rather
+# than silently fetching nothing - admitting a new source is a code
+# change with its own review, not a config flip.
+
+on:
+  workflow_call:
+    inputs:
+      sources:
+        description: "JSON array of admitted sources (implemented: kev)"
+        required: false
+        type: string
+        default: "[\"kev\"]"
+      days:
+        description: "Only items added within this many days are filed"
+        required: false
+        type: number
+        default: 7
+      model:
+        description: "Muse model id"
+        required: false
+        type: string
+        default: "muse-spark-1.3-contributor"
+    secrets:
+      MUSE_AUTH_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  intake:
+    name: Fetch, dedupe and file intel drops
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Fetch and dedupe (deterministic)
+        env:
+          SOURCES: ${{ inputs.sources }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, glob, json, os, sys, urllib.request
+          sources = json.loads(os.environ["SOURCES"])
+          admitted = {"kev"}
+          unknown = [s for s in sources if s not in admitted]
+          if unknown:
+              print(f"sources not admitted in this implementation: {unknown}")
+              print("Admitting a source is a reviewed code change (DESIGN 12/13.1), not a config flip.")
+              sys.exit(1)
+          days = int(os.environ["DAYS"])
+          cutoff = datetime.date.today() - datetime.timedelta(days=days)
+          existing = set()
+          for path in glob.glob("work/intel/*.json"):
+              try:
+                  existing.add(str(json.load(open(path)).get("id", "")).lower())
+              except Exception:
+                  pass
+              existing.add(os.path.basename(path).lower())
+          items = []
+          if "kev" in sources:
+              url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+              with urllib.request.urlopen(url, timeout=60) as resp:
+                  kev = json.load(resp)
+              for v in kev.get("vulnerabilities", []):
+                  added = v.get("dateAdded", "")
+                  try:
+                      when = datetime.date.fromisoformat(added)
+                  except ValueError:
+                      continue
+                  cve = v.get("cveID", "")
+                  if when >= cutoff and cve and cve.lower() not in existing:
+                      items.append({
+                          "source": "cisa-kev", "id": cve,
+                          "title": v.get("vulnerabilityName", ""),
+                          "vendor": v.get("vendorProject", ""),
+                          "product": v.get("product", ""),
+                          "description": v.get("shortDescription", ""),
+                          "required_action": v.get("requiredAction", ""),
+                          "date_added": added,
+                          "references": ["https://www.cisa.gov/known-exploited-vulnerabilities-catalog"],
+                      })
+          json.dump(items, open("new-items.json", "w"), indent=2)
+          print(f"{len(items)} new intel items after dedupe")
+          PY
+
+      - name: Map to ATT&CK and summarise (Muse)
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          count="$(python3 -c "import json; print(len(json.load(open('new-items.json'))))")"
+          if [ "$count" = "0" ]; then
+            echo "no new items; nothing to map"
+            echo '{"drops": []}' > drops.json
+            exit 0
+          fi
+          cat > prompt.md <<'EOF'
+          Read new-items.json (fresh threat-intel items, already
+          deduped). For each item produce one intel drop in the org
+          schema:
+          {"id": <the item id>, "source": <its source>,
+           "summary": <two or three factual sentences>,
+           "techniques": [<ATT&CK technique ids the described behaviour
+             maps to - only where the description supports the mapping>],
+           "indicators": [<literal indicators present in the item -
+             CVE ids, product names, versions; invent none>],
+           "sample_events": [],
+           "references": <the item's references>,
+           "context_only": <true when the item carries no literal
+             indicator a detection could match>}
+          Output a JSON verdict as your final message:
+          {"drops": [<one drop per item>]}
+          EOF
+          muse exec --model "$MODEL" --output-format json \
+            --prompt-file prompt.md > muse-out.json
+          python3 - <<'PY'
+          import json
+          out = json.load(open("muse-out.json"))
+          text = out.get("result") or out.get("output") or ""
+          start, end = text.find("{"), text.rfind("}")
+          json.dump(json.loads(text[start:end + 1]), open("drops.json", "w"), indent=2)
+          print("drops mapped")
+          PY
+
+      - name: File the drops as a PR (human-merge-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          count="$(python3 -c "import json; print(len(json.load(open('drops.json'))['drops']))")"
+          if [ "$count" = "0" ]; then
+            echo "no drops to file"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import datetime, json, re
+          drops = json.load(open("drops.json"))["drops"]
+          today = datetime.date.today().isoformat()
+          for d in drops:
+              slug = re.sub(r"[^a-z0-9]+", "-", str(d["id"]).lower()).strip("-")
+              path = f"work/intel/{today}-{slug}.json"
+              json.dump(d, open(path, "w"), indent=2)
+              open(path, "a").write("\n")
+              print("wrote", path)
+          PY
+          cd work
+          git config user.name "Muse Intel Intake"
+          git config user.email "muse-intel-intake@localhost"
+          branch="muse/intel-$(date -u +%Y%m%d)"
+          git checkout -b "$branch"
+          git add intel
+          git commit -m "intel: intake drops $(date -u +%Y-%m-%d)"
+          git push origin "$branch"
+          {
+            echo "New intel drops from Intel Intake (fetch + dedupe deterministic; ATT&CK mapping and summaries by Muse; no indicator invented - context-only items are marked as such)."
+            echo ""
+            echo "Merging this PR is what admits the drops; a merged drop in intel/ is the Detection Author's trigger. **Human-merge-only**, per the repo's merge law."
+          } > ../intake-body.md
+          gh pr create --title "intel: intake $(date -u +%Y-%m-%d)" --body-file ../intake-body.md --head "$branch"
