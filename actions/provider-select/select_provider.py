@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Provider selection for the provider-select composite action.
+
+Hierarchy (strict, never parallel): muse -> qwen -> openrouter.
+Only a `usage-exhausted` classification advances the hierarchy. Every
+other failure class is retried once (after `backoff_seconds`) and then
+fails loudly (exit 2) -- it never silently downgrades to a weaker
+provider. If all three providers are usage-exhausted, selection fails
+closed (exit 3): no provider is selected and no review may run.
+
+Probes
+  muse       `muse usage` preflight output (command run here, or an
+             injected output file via muse_usage_output_file).
+  qwen       NO reliable preflight signal exists (short-lived token, a
+             probe could race host rotation -- see qwen-auth). Unless a
+             probe output file is injected, qwen is selected tentatively
+             when muse is exhausted and its first real invocation must be
+             classified by the caller with classify.py (plan n6 default).
+  openrouter Optional injected probe output / HTTP status. HTTP 402/429
+             and quota wording classify as usage-exhausted.
+
+Writes the job-scoped selection file BEFORE any review step runs and,
+when GITHUB_OUTPUT / GITHUB_STEP_SUMMARY are set, the step outputs and a
+job-summary block. A forced override (force_provider) requires the
+caller's actor to be a repo admin (checked here via
+`gh api repos/<repo>/collaborators/<actor>/permission`, or a pre-checked
+actor_permission input) and is recorded in the log, the summary and the
+selection file.
+"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from classify import classify  # noqa: E402
+
+ORDER = ["muse", "qwen", "openrouter"]
+DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
+                  "openrouter": "meta/muse-ember-1.1:free"}
+RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+def probe(provider, cfg):
+    """Return a classify() result for one probe attempt."""
+    file_key = {"muse": "muse_usage_output_file", "qwen": "qwen_probe_output_file",
+                "openrouter": "openrouter_probe_output_file"}[provider]
+    http_key = {"muse": "muse_http_status", "qwen": "qwen_http_status",
+                "openrouter": "openrouter_http_status"}[provider]
+    http = cfg.get(http_key) or None
+    http = int(http) if http else None
+    path = cfg.get(file_key)
+    if path:
+        text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else ""
+        return classify(provider, text, exit_code=_file_exit(cfg, provider, text), http_status=http)
+    if provider == "muse":
+        exe = cfg.get("muse_usage_command", "muse usage")
+        try:
+            p = subprocess.run(exe, shell=True, capture_output=True, text=True, timeout=60)
+            return classify(provider, (p.stdout or "") + (p.stderr or ""), p.returncode, http)
+        except Exception as exc:  # missing CLI etc. -> outage, never exhaustion
+            return classify(provider, f"probe failed: {exc}", 1, http)
+    if provider == "qwen":
+        return {"provider": "qwen", "classification": "ok", "action": "select",
+                "matched_pattern": "no-preflight-by-design",
+                "evidence_excerpt": "qwen has no reliable preflight; classification deferred to first real invocation (see README)"}
+    # openrouter: no probe supplied -> tentatively available.
+    return {"provider": "openrouter", "classification": "ok", "action": "select",
+            "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
+
+
+def _file_exit(cfg, provider, text):
+    raw = cfg.get(f"{provider}_probe_exit_code", "")
+    if raw not in ("", None):
+        return int(raw)
+    return 0
+
+
+def check_admin(cfg):
+    perm = cfg.get("actor_permission", "")
+    if perm:
+        return perm == "admin", f"actor_permission input = {perm}"
+    actor, repo = cfg.get("actor", ""), cfg.get("repository", "")
+    if not actor or not repo:
+        return False, "no actor/repository available for the admin check"
+    try:
+        p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission",
+                            "--jq", ".permission"], capture_output=True, text=True, timeout=30)
+        perm = (p.stdout or "").strip()
+        return perm == "admin", f"gh api collaborator permission for {actor} on {repo} = {perm or 'unavailable'}"
+    except Exception as exc:
+        return False, f"admin check failed: {exc}"
+
+
+def main():
+    cfg = {k: env(k.upper()) for k in [
+        "force_provider", "actor", "repository", "actor_permission", "backoff_seconds",
+        "selection_file", "muse_model", "qwen_model", "openrouter_model",
+        "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
+        "muse_http_status", "qwen_http_status", "openrouter_http_status",
+        "muse_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
+        "muse_usage_command"]}
+    # GitHub context fallbacks for actor/repository.
+    cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
+    cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
+    backoff = float(cfg.get("backoff_seconds") or 5)
+    models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in ORDER}
+    selection_file = cfg.get("selection_file") or "provider-selection.json"
+    evidence, override = [], {"used": False}
+
+    def write_selection(provider, reason):
+        data = {"provider": provider, "model": models.get(provider, ""),
+                "reason": reason, "evidence": evidence, "override": override,
+                "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
+                "repository": cfg["repository"], "actor": cfg["actor"],
+                "schema": "provider-selection/v1"}
+        Path(selection_file).write_text(json.dumps(data, indent=2) + "\n")
+        out = env("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a") as fh:
+                fh.write(f"provider={provider}\nmodel={models.get(provider,'')}\n"
+                         f"reason={reason}\nselection_file={selection_file}\n"
+                         f"override_used={str(override['used']).lower()}\n")
+        summary = env("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as fh:
+                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({models.get(provider,'')})\n"
+                         f"- Reason: `{reason}`\n- Override used: {override['used']}"
+                         + (f" (force_provider={override.get('forced_provider')}, actor={cfg['actor']})" if override["used"] else "")
+                         + "\n- Evidence: " + json.dumps(evidence) + "\n")
+        print(f"provider-select: selected {provider} ({models.get(provider,'')}); reason={reason}; "
+              f"selection written to {selection_file}")
+        return data
+
+    forced = (cfg.get("force_provider") or "").strip().lower()
+    if forced:
+        if forced not in ORDER:
+            print(f"::error::force_provider must be one of {ORDER}, got '{forced}'.", file=sys.stderr)
+            return 2
+        ok, detail = check_admin(cfg)
+        if not ok:
+            print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
+                  "Only a repository admin may force a provider.", file=sys.stderr)
+            return 2
+        override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
+        print(f"::notice::provider-select OVERRIDE: force_provider={forced} used by actor "
+              f"{cfg['actor']} (repo-admin gate passed: {detail}). This run is an override run.")
+        evidence.append({"provider": forced, "classification": "forced-override",
+                         "matched_pattern": "force_provider input", "evidence_excerpt": detail})
+        write_selection(forced, "forced-override")
+        return 0
+
+    for idx, provider in enumerate(ORDER):
+        attempt = 0
+        while True:
+            attempt += 1
+            res = probe(provider, cfg)
+            evidence.append({**res, "attempt": attempt})
+            cls = res["classification"]
+            if cls == "ok":
+                write_selection(provider, "available" if idx == 0 else "previous-provider-usage-exhausted")
+                return 0
+            if cls == "usage-exhausted":
+                if idx == len(ORDER) - 1:
+                    write_selection("", "all-providers-usage-exhausted")
+                    print("::error::provider-select: all three providers are usage-exhausted; "
+                          "failing closed -- no review will run and nothing merges.", file=sys.stderr)
+                    return 3
+                print(f"provider-select: {provider} usage-exhausted; advancing to {ORDER[idx + 1]}.")
+                break
+            if cls in RETRYABLE and attempt == 1:
+                print(f"provider-select: {provider} classified {cls}; retrying once after {backoff}s backoff "
+                      "(this class never advances the hierarchy).")
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            print(f"::error::provider-select: {provider} failed with {cls} after one retry; failing loudly. "
+                  "This failure class does NOT fall back to a weaker provider.", file=sys.stderr)
+            write_selection("", f"failed-{cls}")
+            return 2
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
