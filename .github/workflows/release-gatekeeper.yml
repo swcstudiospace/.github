@@ -149,10 +149,15 @@ jobs:
           checks = {}
           checks["version_bumped"] = bool(base_v and head_v and parse(head_v) > parse(base_v))
           changelog = ""
-          try:
-              changelog = open(os.environ["CHANGELOG_PATH"], encoding="utf-8").read()
-          except OSError:
-              changelog = ""
+          # The changelog is read at the PR's head ref, like the version:
+          # the working tree is the dispatch ref's tree, so reading the
+          # file from disk judges the wrong changelog (scratch proof:
+          # a PR bumping 1.1.0 -> 1.2.0 with the entry present scored
+          # changelog_has_version=false against main's changelog).
+          out = subprocess.run(["git", "show", f"origin/{os.environ['HEAD_REF']}:{os.environ['CHANGELOG_PATH']}"],
+                               capture_output=True, text=True, check=False)
+          if out.returncode == 0:
+              changelog = out.stdout
           # Bounded match, not substring: 1.2.0 must not be satisfied by
           # 1.2.0.1, 11.2.0 or 1.2.09 elsewhere in the changelog
           # (review finding, PR #18).
