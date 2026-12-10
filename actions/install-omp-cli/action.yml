@@ -1,26 +1,29 @@
 name: Install Omp CLI (org)
 description: >-
-  Install the omp CLI, the fallback review bot #2 (OpenRouter route) in
-  the three-bot review hierarchy (Muse > Qwen > OpenRouter; see
-  docs/three-bot-review.md). The official installer
+  Install the omp CLI at the pinned binary ref, the fallback review bot
+  #2 (OpenRouter route) in the three-bot review hierarchy (Muse > Qwen
+  > OpenRouter; see docs/three-bot-review.md). The installer
   (https://omp.sh/install) installs the standalone binary to
-  ~/.local/bin; this composite appends that directory to GITHUB_PATH and
-  proves the install with `omp --version`. Pin tradeoff: the installer
-  takes no version argument, so the installed build is whatever omp.sh
-  currently serves - unlike install-muse-cli/install-qwen-cli there is
-  no org version pin here. The `version` input is therefore an optional
-  EXPECTED version: when set, the install fails closed unless
-  `omp --version` reports it; when empty, any served build is accepted.
-  Nothing lands in the workspace, so the fix loop's `git add -A` never
-  sweeps installer artifacts into a commit.
+  ~/.local/bin at the pinned --ref and verifies its sha256 against the
+  release signed manifest before installing; this composite appends
+  that directory to GITHUB_PATH and proves the install with
+  `omp --version`. Bump ref and version together, deliberately: the
+  `version` input is the expected version, and the install fails
+  closed unless `omp --version` reports it. Nothing lands in the
+  workspace, so the fix loop's `git add -A` never sweeps installer
+  artifacts into a commit.
 inputs:
   version:
     description: >-
-      Optional expected omp version (e.g. "19.4.11", as `omp --version`
-      reports it). Empty accepts whatever the installer serves; the
-      installer itself cannot pin a version.
+      Expected omp version (e.g. "19.4.11", as `omp --version` reports
+      it). The install fails closed unless the pinned build reports
+      this version; bump ref and version together, deliberately.
     required: false
-    default: ""
+    default: "19.4.11"
+  ref:
+    description: "Pinned omp release ref to install (e.g. v19.4.11); bump ref+version together deliberately."
+    required: false
+    default: "v19.4.11"
 runs:
   using: composite
   steps:
@@ -28,14 +31,15 @@ runs:
       shell: bash
       env:
         OMP_EXPECTED_VERSION: ${{ inputs.version }}
+        OMP_REF: ${{ inputs.ref }}
       run: |
         set -euo pipefail
-        curl -fsSL https://omp.sh/install | bash
+        curl -fsSL https://omp.sh/install | sh -s -- --binary --ref "$OMP_REF"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         export PATH="$HOME/.local/bin:$PATH"
         reported="$(omp --version)"
         echo "$reported"
         if [ -n "$OMP_EXPECTED_VERSION" ] && [ "$reported" != "omp/$OMP_EXPECTED_VERSION" ]; then
-          echo "::error::omp installer served '$reported', expected 'omp/$OMP_EXPECTED_VERSION' (installer has no version pin)." >&2
+          echo "::error::omp installer served '$reported', expected 'omp/$OMP_EXPECTED_VERSION' (bump ref+version together deliberately)." >&2
           exit 1
         fi

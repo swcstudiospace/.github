@@ -172,3 +172,22 @@ and happens only after the driver PR merges:
 The review template inlines the same logic (its convention — the Muse
 install is inline too); org workflows that check out `./.org-ci` use the
 composites, exactly as they use `install-muse-cli`/`muse-auth` today.
+
+## Template hardening (2026-12-10)
+
+The org Muse Review template (`workflow-templates/muse-review.yml` and
+the org's own caller in `.github/workflows/muse-review.yml`) was hardened
+to match the proven gsd-pstack caller:
+
+- Same-repo fork guard: the job is skipped for pull requests whose head
+  repository is not the base repository.
+- `persist-credentials: false` on the PR-head checkout: the workflow
+  token is never persisted into PR-controlled code (the driver pushes
+  via its own `muse-code-review[bot]` token).
+- `MUSE_SHA256` pin: the Muse manifest entry must match the pinned
+  artifact digest before anything is downloaded.
+- Pinned omp `--ref` (`v19.4.11`): the installer verifies the binary
+  sha256 against the release signed manifest.
+- Installs run before credential materialization (Muse auth, Qwen auth).
+- Declared dispatch inputs: `head_sha` and `head_author` are declared
+  workflow_dispatch inputs, resolved from the PR when empty.
