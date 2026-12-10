@@ -19,6 +19,18 @@
 # set, and the token gate is the reference's note-plus-fail-closed driver
 # (the driver adopts the PR author's enrolled token when no shared secret
 # exists, and exits 2 before any review when neither exists, REQ-MR-04).
+# Template law - caller-policy compliance deltas (do NOT revert on sync):
+# (1) Top-level permissions are exactly {contents: read}; checks/pull-requests
+#     reads are NOT at top level - the driver's write grants sit at job level
+#     under this read-only top level (ultrathink policy W-R2/W-R4).
+# (2) Job timeout-minutes is 120 (never 360).
+# (3) The job carries the same-repo fork-PR guard in its `if:`.
+# (4) Steps open with a plain actions/checkout (fetch-depth 0), then a
+#     host-facts step running scripts/ci_host_facts.sh, then Resolve, then
+#     the pinned-SHA checkout. The host-facts step is guarded by
+#     hashFiles('scripts/ci_host_facts.sh') != '' so caller repos without
+#     that script do not break - this guard is the one deliberate deviation
+#     from agent-swarm's literal caller shape.
 name: Muse Review
 
 on:
@@ -45,8 +57,6 @@ on:
 
 permissions:
   contents: read
-  checks: read
-  pull-requests: read
 
 # A newer push to a pull request cancels its superseded run.
 concurrency:
@@ -58,7 +68,7 @@ jobs:
     name: Ultrathink Muse Review
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 120
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
     permissions:
@@ -72,6 +82,14 @@ jobs:
       # Three-bot hierarchy driver (ultrathink PRs #499+#500, merged 2026-12-10,
       # live-proven on PR #500): Muse > Qwen > OpenRouter on any failure.
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Host facts
+        if: hashFiles('scripts/ci_host_facts.sh') != ''
+        run: scripts/ci_host_facts.sh
+
       - name: Resolve pull request
         id: pr
         env:
@@ -91,8 +109,7 @@ jobs:
           sha="${EVENT_SHA:-$INPUT_SHA}"
           author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
           if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            # No checkout exists yet at this step, so gh cannot infer the repo
-            # from a git remote: name it explicitly (the runner always sets
+            # Name the repo explicitly (the runner always sets
             # GITHUB_REPOSITORY) or the call dies with "not a git repository"
             # on workflow_dispatch runs that rely on this fallback.
             if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
