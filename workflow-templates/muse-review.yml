@@ -59,12 +59,9 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "9925625cdf0559091a2beccf32ba45c1f5d238f3"
-      # PENDING BUMP: the three-bot hierarchy env on the driver step below
-      # is inert until this ref moves to the merged ultrathink commit that
-      # carries the hierarchy driver. The orchestrator makes that
-      # deliberate, identical bump in every caller repo (ADR-0021) once
-      # the driver PR lands; see docs/three-bot-review.md.
+      REVIEWER_REF: "3fe7e7b3f6f5fc467a9475a6ea02e788f1b04d9f"
+      # Three-bot hierarchy driver (ultrathink PR #499, merged 2026-12-10):
+      # Muse > Qwen > OpenRouter on any failure. See docs/three-bot-review.md.
     steps:
       - name: Resolve pull request
         id: pr
