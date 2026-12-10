@@ -1,0 +1,27 @@
+name: Install Qwen CLI (org pinned)
+description: >-
+  Install the qwen CLI from npm at the org-pinned version, the fallback
+  review bot #1 in the three-bot review hierarchy (Muse > Qwen >
+  OpenRouter; see docs/three-bot-review.md). Mirrors the install-muse-cli
+  pattern: the version is the org's single bump point, the install is
+  proven with `qwen --version`, and nothing lands in the workspace - the
+  global npm prefix on the hosted runner holds the package, so the fix
+  loop's `git add -A` never sweeps installer artifacts into a commit.
+  Requires Node >= 22 on PATH (the caller runs setup-node first, as the
+  org Muse Review template does).
+inputs:
+  version:
+    description: "qwen CLI version to install (npm package @qwen-code/qwen-code)."
+    required: false
+    default: "0.28.6"
+runs:
+  using: composite
+  steps:
+    - name: Install Qwen CLI
+      shell: bash
+      env:
+        QWEN_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
+        qwen --version
