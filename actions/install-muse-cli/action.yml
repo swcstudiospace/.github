@@ -1,7 +1,8 @@
 name: Install Muse CLI (org pinned)
 description: >-
   Install the muse CLI from the lookaside manifest at the org-pinned version,
-  verifying the artifact's sha256 from the manifest before installing it.
+  verifying the artifact's sha256 against the pinned digest (MUSE_SHA256)
+  before installing it. Bump version and sha256 together, deliberately.
   Mirrors the install step in the org Muse Review caller template so every
   Muse Code Action in the org runs the identical CLI build.
 inputs:
@@ -9,6 +10,10 @@ inputs:
     description: "Muse CLI version to install (lookaside channel 'muse')."
     required: false
     default: "1.4.18-R8587.1"
+  sha256:
+    description: "Artifact digest pin for the default version; bump version+sha256 together deliberately."
+    required: false
+    default: "57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538"
 runs:
   using: composite
   steps:
@@ -16,12 +21,13 @@ runs:
       shell: bash
       env:
         MUSE_VERSION: ${{ inputs.version }}
+        MUSE_SHA256: ${{ inputs.sha256 }}
       run: |
         set -euo pipefail
         base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
         curl -fsSL "$base" -o "$RUNNER_TEMP/muse-manifest.json"
         python3 - "$RUNNER_TEMP/muse-manifest.json" <<'PY'
-        import json, sys, urllib.request
+        import json, os, sys, urllib.request
         from pathlib import Path
         manifest = json.loads(Path(sys.argv[1]).read_text())
         def candidates(node):
@@ -44,7 +50,9 @@ runs:
         if not pick:
             print("::error::muse manifest has no linux x86 artifact with url+sha256", file=sys.stderr)
             sys.exit(1)
-        import os
+        if pick[1].lower() != os.environ["MUSE_SHA256"].lower():
+            print(f"::error::muse manifest sha256 {pick[1]} does not match pinned MUSE_SHA256", file=sys.stderr)
+            sys.exit(1)
         tmp = Path(os.environ["RUNNER_TEMP"])
         (tmp / "muse-download").write_bytes(urllib.request.urlopen(pick[0]).read())
         (tmp / "muse-sha.txt").write_text(pick[1])
