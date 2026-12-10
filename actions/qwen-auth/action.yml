@@ -1,0 +1,63 @@
+name: Qwen auth (org, soft-fail)
+description: >-
+  Materialise the enrolled Qwen subscription credentials for the fallback
+  review bot #1 in the three-bot review hierarchy (Muse > Qwen >
+  OpenRouter; see docs/three-bot-review.md). The input is a JSON bundle
+  {"settings": <the host's ~/.qwen/settings.json object>, "credentials":
+  <the host's ~/.qwen/subscription_credentials.json object>}; this
+  composite writes them to ~/.qwen/settings.json and
+  ~/.qwen/subscription_credentials.json at mode 0600. Unlike muse-auth
+  this is SOFT-FAIL: an empty secret is a no-op note, never an error -
+  the fallback providers must not break Muse-only runs. There is no
+  preflight: the subscription access token is short-lived and refreshes
+  via auth.qwen.ai, so a usage probe here would burn quota and could race
+  the host's token rotation; the driver treats any qwen transport failure
+  as a fall-through to the next bot instead. The bundle comes only from
+  the caller-passed secret (masked), is never echoed, committed or
+  uploaded, and lives only for the runner's lifetime. Malformed bundles
+  fail closed. Requires python3 on the runner (as the Muse install steps
+  do).
+inputs:
+  qwen-auth-json:
+    description: "Pass the org secret QWEN_AUTH_JSON here (as the caller's secrets.QWEN_AUTH_JSON expression)."
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install Qwen credentials
+      shell: bash
+      env:
+        QWEN_AUTH_JSON: ${{ inputs.qwen-auth-json }}
+      run: |
+        set -euo pipefail
+        if [ -z "$QWEN_AUTH_JSON" ]; then
+          echo "No QWEN_AUTH_JSON secret: the Qwen fallback bot is unavailable; Muse-only runs are unaffected."
+          exit 0
+        fi
+        # Split the bundle without ever printing it; python errors name the
+        # defect, not the value (GitHub masks the secret in logs regardless).
+        python3 - <<'PY'
+        import json, os, sys
+        from pathlib import Path
+        try:
+            bundle = json.loads(os.environ["QWEN_AUTH_JSON"])
+        except ValueError:
+            print("::error::QWEN_AUTH_JSON is not valid JSON.", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(bundle, dict):
+            print("::error::QWEN_AUTH_JSON must be a JSON object with settings and credentials keys.", file=sys.stderr)
+            sys.exit(1)
+        settings = bundle.get("settings")
+        credentials = bundle.get("credentials")
+        if not isinstance(settings, dict) or not isinstance(credentials, dict):
+            print("::error::QWEN_AUTH_JSON bundle must contain object-valued settings and credentials keys.", file=sys.stderr)
+            sys.exit(1)
+        qwen_dir = Path.home() / ".qwen"
+        qwen_dir.mkdir(mode=0o700, exist_ok=True)
+        for name, value in (("settings.json", settings), ("subscription_credentials.json", credentials)):
+            path = qwen_dir / name
+            path.write_text(json.dumps(value))
+            path.chmod(0o600)
+        PY
+        echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."

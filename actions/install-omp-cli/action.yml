@@ -1,0 +1,41 @@
+name: Install Omp CLI (org)
+description: >-
+  Install the omp CLI, the fallback review bot #2 (OpenRouter route) in
+  the three-bot review hierarchy (Muse > Qwen > OpenRouter; see
+  docs/three-bot-review.md). The official installer
+  (https://omp.sh/install) installs the standalone binary to
+  ~/.local/bin; this composite appends that directory to GITHUB_PATH and
+  proves the install with `omp --version`. Pin tradeoff: the installer
+  takes no version argument, so the installed build is whatever omp.sh
+  currently serves - unlike install-muse-cli/install-qwen-cli there is
+  no org version pin here. The `version` input is therefore an optional
+  EXPECTED version: when set, the install fails closed unless
+  `omp --version` reports it; when empty, any served build is accepted.
+  Nothing lands in the workspace, so the fix loop's `git add -A` never
+  sweeps installer artifacts into a commit.
+inputs:
+  version:
+    description: >-
+      Optional expected omp version (e.g. "19.4.11", as `omp --version`
+      reports it). Empty accepts whatever the installer serves; the
+      installer itself cannot pin a version.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install Omp CLI
+      shell: bash
+      env:
+        OMP_EXPECTED_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        curl -fsSL https://omp.sh/install | bash
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.local/bin:$PATH"
+        reported="$(omp --version)"
+        echo "$reported"
+        if [ -n "$OMP_EXPECTED_VERSION" ] && [ "$reported" != "omp/$OMP_EXPECTED_VERSION" ]; then
+          echo "::error::omp installer served '$reported', expected 'omp/$OMP_EXPECTED_VERSION' (installer has no version pin)." >&2
+          exit 1
+        fi

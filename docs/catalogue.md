@@ -1,7 +1,8 @@
 # The Muse Code Actions catalogue — full record
 
-The org's Actions estate, all 35 entries from the programme design
-(DESIGN.md §§4, 7, 11–14; summary in the programme's `CATALOGUE-V2.md`).
+The org's Actions estate, the 35 entries from the programme design
+(DESIGN.md §§4, 7, 11–14; summary in the programme's `CATALOGUE-V2.md`),
+plus the three-bot review composites added 2026-12-10.
 The repo README carries the short version; this document is the per-entry
 record: where the code lives, what state it is honestly in, and what proof
 backs that claim.
@@ -27,7 +28,7 @@ escalate to the session lane; adoption follows activity. "Split" =
 
 | # | Action | Code | Trigger | Split | Status | Proof |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Review | per-repo caller from `workflow-templates/muse-review.yml` (ADR-0021) | PR opened/updated, dispatch | C reviews/fixes · D gates/merges | live | live-proven (org-wide gate; in this repo: PRs #14/#15) |
+| 1 | Review | per-repo caller from `workflow-templates/muse-review.yml` (ADR-0021) | PR opened/updated, dispatch | C reviews/fixes (three-bot hierarchy: Muse > Qwen > OpenRouter, replace-on-failure, any-error trigger, sticky per run — `docs/three-bot-review.md`) · D gates/merges | live | live-proven (org-wide gate; in this repo: PRs #14/#15); the three-bot hierarchy wiring is static-proven only — inert until the REVIEWER_REF bump lands the hierarchy driver |
 | 2 | Triage | `.github/workflows/muse-triage.yml` + template | issue/PR opened | C proposes · D applies | scaffold | static-proven |
 | 3 | Bug-fix | `.github/workflows/muse-bug-fix.yml` | `muse:fix` label / dispatch | C implements · D tests · gate merges | built (Wave 3d) | dispatch-proven machinery (guard/checkout/loop/diagnostic all run end-to-end on the scratch fixture); fix convergence NOT proven — two attempts (60-min timeout; bounded attempt, no verified fix, no verdict recorded). Parked with evidence; see RUNLOG |
 | 4 | Feature-request | `.github/workflows/muse-feature-request.yml` | `muse:feature` label / dispatch | C uplifts · H confirms scope | built (Wave 3d) | dispatch-proven (scratch fixture: sub-issues created, uplift comment posted) |
@@ -96,6 +97,19 @@ action is report-only and its issues cite the baseline as a proposal.
 | 33 | ADR Drafter | `.github/workflows/adr-drafter.yml` | PR labelled `decision` merged | C drafts · D verifies links | built (Wave 3d) | dispatch-proven (scratch: ADR PR opened from the merged decision PR) |
 | 34 | Postmortem Drafter | `.github/workflows/postmortem-drafter.yml` | `incident` issue closes | C drafts · D verifies timestamps/ids | built (Wave 3d) | static-proven + validator observation: ran end-to-end; its anti-fabrication validator rejected the draft (bare clock times are not in its gathered ISO-timestamp set) and the action failed closed — contract question recorded, not a pass |
 | 35 | Engineering Digest | `.github/workflows/engineering-digest.yml` | weekly | D gathers · C narrates (no invented numbers) | built (Wave 3d) | dispatch-proven (scratch: digest issue filed) |
+
+## Review-bot composites (three-bot hierarchy, 2026-12-10)
+
+Supporting composites for entry 1's fallback bots (`docs/three-bot-review.md`);
+not programme-design entries, so unnumbered. The review template inlines the
+same logic; org workflows that check out `./.org-ci` use these, as they use
+`install-muse-cli`/`muse-auth` today.
+
+| # | Action | Code | Trigger | Split | Status | Proof |
+| --- | --- | --- | --- | --- | --- | --- |
+| — | Install Qwen CLI | `actions/install-qwen-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; npm pin `0.28.6`, no runtime claim) |
+| — | Install Omp CLI | `actions/install-omp-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; installer has no version pin — optional expected-version check fails closed on mismatch) |
+| — | Qwen auth (soft-fail) | `actions/qwen-auth/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; empty secret is a no-op note so Muse-only runs never break, malformed bundles fail closed) |
 
 ---
 
