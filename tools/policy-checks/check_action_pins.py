@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([^'\"\s#]+)['\"]?")
+USES_RE = re.compile(r"^\s*-?\s*['\"]?uses['\"]?\s*:\s*['\"]?([^'\"\s#]+)['\"]?")
 PLACEHOLDER = "REPLACE-WITH-ORG-CI-RELEASE-SHA"
 
 SCAN_GLOBS = [

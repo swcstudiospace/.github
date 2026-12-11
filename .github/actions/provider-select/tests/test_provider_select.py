@@ -65,6 +65,17 @@ class ClassifierTests(unittest.TestCase):
             self.assertEqual(r["matched_pattern"], matched, name)
             self.assertEqual(r["action"], "retry-once-then-fail", name)
 
+    def test_spawn_phrases_at_exit_zero_are_not_spawn_failures(self):
+        # F-2 guard (PR #42): a successful (exit 0) provider response that
+        # merely quotes spawn-shaped phrases is a provider response, never
+        # a spawn failure - it must not classify as provider-outage.
+        for text in ("permission denied while reading config",
+                     "no such file or directory in cache, continuing",
+                     "command not found in PATH listing, using default"):
+            r = classify("qwen", text, 0)
+            self.assertEqual(r["classification"], "ok", text)
+            self.assertFalse(r["matched_pattern"].startswith("spawn-failure:"), text)
+
     def test_spawn_text_with_quota_wording_is_not_exhaustion(self):
         # A spawn error echoing quota wording must not advance the hierarchy.
         r = classify("qwen", fx("spawn-quota-wording-trap.txt"), 127)
