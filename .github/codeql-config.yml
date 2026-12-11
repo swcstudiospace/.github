@@ -1,0 +1,21 @@
+# Standalone CodeQL configuration (SPE-47675, Wave 3).
+#
+# Measured state (Wave 1 forensic + Wave 3 file read, 2026-12-11):
+# security-standard.yml's CodeQL job currently inlines NO configuration -
+# its init step passes only `languages:` (default ["javascript-typescript"])
+# and no `config-file:` input, so there was nothing to extract. This file
+# is therefore a standalone, aligned config: it weakens nothing (no query
+# is removed, no code path is excluded) and it takes effect only where a
+# CodeQL setup actually references it - wiring `config-file:` into the
+# reusable is a deliberate caller-visible change for a later wave, not
+# smuggled into this one.
+#
+# The only exclusions below are non-code content trees (org profile and
+# docs: Markdown and images), which contain no analysable code in the
+# languages this repo runs (javascript-typescript, python).
+
+name: "Org CodeQL config"
+
+paths-ignore:
+  - "profile/**"
+  - "docs/**"
