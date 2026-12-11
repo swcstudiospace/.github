@@ -25,7 +25,7 @@ provider-legs:
       - any-glob-to-any-file: "actions/qwen-auth/**"
       - any-glob-to-any-file: "actions/provider-select/**"
       - any-glob-to-any-file: ".github/actions/provider-select/**"
-      - any-glob-to-any-file: ".github/workflows/muse-*/**"
+      - any-glob-to-any-file: ".github/workflows/muse-*"
 
 security:
   - changed-files:
