@@ -1,0 +1,42 @@
+{
+  "tool": "ultrathink",
+  "enabled": true,
+  "note": "Ultrathink is the driver itself: checked out at reviewer.ref and run with bun. 'Auto-connect' is checkout + deterministic prompt prefix; there is no MCP registration anywhere in the boot path (FORENSIC-W3 s2).",
+  "literals": {
+    "reviewer": {
+      "ref": "290ceaff0723dd32836c9f8797a2c956b6ffad6c",
+      "checkoutPath": ".muse-reviewer",
+      "excludeArtifacts": [
+        ".muse-reviewer/",
+        "muse-review.json",
+        "manifest.json",
+        "muse-download",
+        "muse-sha.txt"
+      ]
+    },
+    "hierarchy": {
+      "enabled": true,
+      "envName": "ULTRATHINK_REVIEW_HIERARCHY"
+    },
+    "uplift": {
+      "enabled": true,
+      "envName": "ULTRATHINK_CI_UPLIFT"
+    },
+    "gate": {
+      "maxScore": 5,
+      "minScore": 5,
+      "mergeTimeoutMs": 3600000
+    },
+    "review": {
+      "maxDiffBytes": 524288
+    },
+    "payload": {
+      "scratchPrefixes": {
+        "muse": "ultrathink-muse-review-",
+        "qwen": "ultrathink-qwen-",
+        "openrouter": "ultrathink-omp-"
+      },
+      "fileName": "prompt.txt"
+    }
+  }
+}

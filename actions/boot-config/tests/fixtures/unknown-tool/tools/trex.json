@@ -1,0 +1,14 @@
+{
+  "tool": "trex",
+  "enabled": true,
+  "note": "HONEST STATUS (FORENSIC-W3 s4): TREX is shadow/advisory, never a gate. It is a reproduction executor, not a finding detector. Echo-host probe: 0/3 clean-case false positives, but the echo host is contractually never a live substitute; no live Realm transport exists on a hosted runner.",
+  "literals": {
+    "envName": "MUSE_TREX",
+    "defaultEnabled": true,
+    "realmSocketEnv": "REALM_SOCKET",
+    "planPath": ".muse/repro-plan.json",
+    "detailMaxChars": 200,
+    "evidenceExcerptChars": 2000,
+    "maxSteps": 32
+  }
+}

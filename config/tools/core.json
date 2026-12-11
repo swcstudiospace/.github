@@ -1,0 +1,10 @@
+{
+  "tool": "core",
+  "enabled": true,
+  "note": "HONEST STATUS (FORENSIC-W3 s7): transport is off. Real Core dispatch from a runner is infeasible today: no Tailscale on hosted runners, no VPS SSH secret in the review workflow, and nothing in the driver invokes Core. In CI the /gsd-poteto prefix is inert prompt-semantics text only.",
+  "literals": {
+    "command": "/gsd-poteto",
+    "dispatch": "Core runner.py on the VPS, reached over Tailscale SSH; SSH key access is the gate. No MCP server.",
+    "feasibleFromRunner": false
+  }
+}

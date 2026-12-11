@@ -1,0 +1,82 @@
+{
+  "name": "muse",
+  "order": 1,
+  "model": "muse-ember-1.1",
+  "reasoningEffort": "max",
+  "maxModelSteps": 3,
+  "timeoutMs": 600000,
+  "cli": {
+    "version": "1.4.18-R8587.1",
+    "sha256": "57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538",
+    "downloadManifestUrl": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
+  },
+  "auth": {
+    "filePath": "$HOME/.config/muse/auth.json",
+    "fileMode": "0600",
+    "credentialRef": "MUSE_AUTH_JSON",
+    "oauthTokenEnv": "MUSE_OAUTH_TOKEN"
+  },
+  "payload": {
+    "channel": "prompt-file",
+    "scratchPrefix": "ultrathink-muse-review-",
+    "fileName": "prompt.txt"
+  },
+  "tools": [
+    {
+      "tool": "ultrathink",
+      "enabled": true,
+      "bootOrder": 1,
+      "transport": "live",
+      "failureBehaviour": "abort",
+      "promptVariant": "ci-uplift-v1"
+    },
+    {
+      "tool": "nosuchtool",
+      "enabled": false,
+      "bootOrder": 2,
+      "transport": "off",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "substrate",
+      "enabled": true,
+      "bootOrder": 3,
+      "transport": "snapshot",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "trex",
+      "enabled": true,
+      "bootOrder": 4,
+      "transport": "snapshot",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "kb",
+      "enabled": false,
+      "bootOrder": 5,
+      "transport": "off",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "core",
+      "enabled": false,
+      "bootOrder": 6,
+      "transport": "off",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "gsd-poteto-prefix-v1"
+    },
+    {
+      "tool": "security",
+      "enabled": true,
+      "bootOrder": 7,
+      "transport": "live",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "security-stages-v1"
+    }
+  ]
+}

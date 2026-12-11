@@ -1,0 +1,32 @@
+{
+  "tool": "swarm",
+  "enabled": true,
+  "note": "Swarm reaches the review legs only as conditional prompt-prefix semantics. No Swarm classifier exists for the Muse or Qwen hosts; for Omp the classifier is soft steering text only (no spawn in the hook).",
+  "literals": {
+    "uplift": {
+      "envName": "ULTRATHINK_CI_UPLIFT",
+      "envTruthyValues": [
+        "1",
+        "true",
+        "on"
+      ],
+      "swarmCommand": "/gsd-poteto",
+      "maxListedFiles": 50,
+      "instructions": [
+        "when the gsd-pstack plugin surface is available in this session, use the /gsd-poteto command semantics (wave decomposition with one subagent per wave unit)",
+        "consult the Ultrathink codebase index and knowledge base (OpenWiki) for the changed files",
+        "never write tracker rows from CI"
+      ],
+      "swarmSurfaceDirs": [
+        ".omp/agent/plugins/gsd-pstack",
+        ".omp/agent/managed-skills/gsd-poteto",
+        ".omp/agent/skills/gsd-poteto",
+        ".agents/skills/gsd-poteto"
+      ]
+    },
+    "classifier": {
+      "location": "swcstudiospace/swarm omp/src/hooks.ts (not in this repo or the driver)",
+      "triggerNote": "There is no literal trigger phrase. The SDLC regex fires on ordinary verbs (build|fix|orchestrate|...); the phrase 'workflowz ultrathink orchestrate' confers nothing special (FORENSIC-W3 s3)."
+    }
+  }
+}

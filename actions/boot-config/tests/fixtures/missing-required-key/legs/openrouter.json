@@ -1,0 +1,81 @@
+{
+  "name": "openrouter",
+  "order": 3,
+  "model": "meta/muse-ember-1.1:free",
+  "defaultModel": "meta/muse-ember-1.1:free",
+  "modelVarEnv": "ULTRATHINK_OPENROUTER_MODEL",
+  "modelPrefix": "openrouter/",
+  "thinking": "max",
+  "timeoutMs": 300000,
+  "cli": {
+    "installUrl": "https://omp.sh/install",
+    "ref": "v19.4.11"
+  },
+  "auth": {
+    "apiKeyEnv": "OPENROUTER_API_KEY"
+  },
+  "payload": {
+    "channel": "file-attachment",
+    "scratchPrefix": "ultrathink-omp-",
+    "fileName": "prompt.txt",
+    "fileInstruction": "The full instructions and content to review are in the attached file. Follow them exactly and reply as instructed there."
+  },
+  "tools": [
+    {
+      "tool": "ultrathink",
+      "enabled": true,
+      "bootOrder": 1,
+      "transport": "live",
+      "failureBehaviour": "abort",
+      "promptVariant": "ci-uplift-v1"
+    },
+    {
+      "tool": "swarm",
+      "enabled": true,
+      "bootOrder": 2,
+      "transport": "snapshot",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "swarm-soft-steering-v1"
+    },
+    {
+      "tool": "substrate",
+      "enabled": true,
+      "bootOrder": 3,
+      "transport": "snapshot",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "trex",
+      "enabled": true,
+      "bootOrder": 4,
+      "transport": "snapshot",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "kb",
+      "enabled": false,
+      "bootOrder": 5,
+      "transport": "off",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "none"
+    },
+    {
+      "tool": "core",
+      "enabled": false,
+      "bootOrder": 6,
+      "transport": "off",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "gsd-poteto-prefix-v1"
+    },
+    {
+      "tool": "security",
+      "enabled": true,
+      "bootOrder": 7,
+      "transport": "live",
+      "failureBehaviour": "degrade-loud",
+      "promptVariant": "security-stages-v1"
+    }
+  ]
+}
