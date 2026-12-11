@@ -1,0 +1,53 @@
+# Dependabot configuration for the org .github repo (SPE-47672, Wave 3).
+#
+# Settled policy (Ove, q4): grouped minor/patch per ecosystem, majors as
+# individual PRs, never auto-merged. There is deliberately NO auto-merge
+# workflow or setting anywhere in this repo: every Dependabot PR goes
+# through the ordinary Muse Review gate (genuine 5/5 + all-green CI).
+#
+# Ecosystems are limited to what this repo actually contains (Wave 1
+# forensic + manifest sweep, 2026-12-11): GitHub Actions references
+# throughout, and one pip requirements file under tools/. No package.json,
+# bun.lock, go.mod, Cargo.toml or Dockerfile exists in this repo, so no
+# npm/bun/gomod/cargo/docker entries are declared.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    # Major updates are intentionally NOT grouped: each major arrives as
+    # its own PR so it can be reviewed (and pinned) on its own merits.
+
+  - package-ecosystem: "pip"
+    directory: "/tools/detection-pipeline"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      pip-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

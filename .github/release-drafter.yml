@@ -1,0 +1,46 @@
+# Release-drafter configuration (SPE-47675, Wave 3). Categories mirror the
+# label taxonomy in .github/labeler.yml so drafted notes group the same way
+# PRs are labelled. This config only drafts release notes; publishing a
+# release stays a human action (the release-gatekeeper reusable governs
+# release readiness separately).
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+categories:
+  - title: "Workflows"
+    labels:
+      - "workflows"
+  - title: "Actions & Provider Legs"
+    labels:
+      - "actions"
+      - "provider-legs"
+  - title: "Security & Detection"
+    labels:
+      - "security"
+      - "detections"
+  - title: "Templates & Policy Config"
+    labels:
+      - "templates"
+      - "policy-config"
+  - title: "Documentation"
+    labels:
+      - "documentation"
+  - title: "Dependencies"
+    labels:
+      - "dependencies"
+change-template: "- $TITLE #$NUMBER (by @$AUTHOR)"
+exclude-labels:
+  - "skip-changelog"
+version-resolver:
+  major:
+    labels:
+      - "major"
+  minor:
+    labels:
+      - "minor"
+      - "enhancement"
+  patch:
+    labels:
+      - "patch"
+      - "bug"
+      - "dependencies"
+  default: patch

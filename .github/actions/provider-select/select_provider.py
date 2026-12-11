@@ -101,7 +101,25 @@ def main():
         "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
         "muse_http_status", "qwen_http_status", "openrouter_http_status",
         "muse_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
-        "muse_usage_command"]}
+        "muse_usage_command", "payload_size_bytes", "payload_channel"]}
+    # E2BIG observability: when the caller knows the review payload's size
+    # and delivery channel (file/stdin/argv), every attempt's evidence and
+    # the selection file record them, so a size incident is visible in the
+    # artifact instead of requiring log archaeology.
+    payload = {}
+    if cfg.get("payload_size_bytes") not in ("", None):
+        try:
+            payload["size_bytes"] = int(cfg["payload_size_bytes"])
+        except ValueError:
+            payload["size_bytes"] = cfg["payload_size_bytes"]
+    if cfg.get("payload_channel"):
+        payload["channel"] = cfg["payload_channel"]
+
+    def enrich(entry):
+        if payload:
+            return {**entry, "payload_size_bytes": payload.get("size_bytes"),
+                    "payload_channel": payload.get("channel")}
+        return entry
     # GitHub context fallbacks for actor/repository.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
@@ -113,6 +131,7 @@ def main():
     def write_selection(provider, reason):
         data = {"provider": provider, "model": models.get(provider, ""),
                 "reason": reason, "evidence": evidence, "override": override,
+                **({"payload": payload} if payload else {}),
                 "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
                 "repository": cfg["repository"], "actor": cfg["actor"],
                 "schema": "provider-selection/v1"}
@@ -147,8 +166,8 @@ def main():
         override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
         print(f"::notice::provider-select OVERRIDE: force_provider={forced} used by actor "
               f"{cfg['actor']} (repo-admin gate passed: {detail}). This run is an override run.")
-        evidence.append({"provider": forced, "classification": "forced-override",
-                         "matched_pattern": "force_provider input", "evidence_excerpt": detail})
+        evidence.append(enrich({"provider": forced, "classification": "forced-override",
+                                "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")
         return 0
 
@@ -157,7 +176,7 @@ def main():
         while True:
             attempt += 1
             res = probe(provider, cfg)
-            evidence.append({**res, "attempt": attempt})
+            evidence.append(enrich({**res, "attempt": attempt}))
             cls = res["classification"]
             if cls == "ok":
                 write_selection(provider, "available" if idx == 0 else "previous-provider-usage-exhausted")

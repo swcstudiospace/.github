@@ -1,0 +1,42 @@
+# Review routing for the org .github repo (SPE-47673, Wave 3).
+#
+# Owner: @SomeRandmGuyy, the org owner's own account (verified via
+# gh api user). The bare org handle @SomeRandmGuyy used in the
+# detections repo's CODEOWNERS is NOT a valid CODEOWNERS owner -
+# owners must be a user, an org/team, or an email - and this org has
+# no teams (gh api orgs/swcstudiospace/teams is empty), so the owner's
+# user handle is the only valid owner that exists today (review
+# finding F-5 on PR #42). If an org team is created later, switch
+# these entries to @SomeRandmGuyy/<team>. CODEOWNERS routes review
+# requests; it never implies auto-merge. Everything still lands
+# through the Muse Review gate (5/5 + all-green CI).
+#
+# Later lines override earlier lines, so specific surfaces are listed
+# after the catch-all.
+
+# Default: everything is org-owned.
+* @SomeRandmGuyy
+
+# CI/CD control plane: workflows, reusable templates and local actions.
+/.github/workflows/ @SomeRandmGuyy
+/.github/actions/ @SomeRandmGuyy
+/workflow-templates/ @SomeRandmGuyy
+
+# Composite actions (provider legs, pinned setups, auth).
+/actions/ @SomeRandmGuyy
+
+# Config-as-policy surfaces.
+/.github/dependabot.yml @SomeRandmGuyy
+/.github/labeler.yml @SomeRandmGuyy
+/.github/release-drafter.yml @SomeRandmGuyy
+/.github/codeql-config.yml @SomeRandmGuyy
+/.github/actionlint.yaml @SomeRandmGuyy
+
+# Tooling (detection pipeline, policy checks).
+/tools/ @SomeRandmGuyy
+
+# Org profile and documentation (owner-reviewed per CONTRIBUTING.md).
+/profile/ @SomeRandmGuyy
+/docs/ @SomeRandmGuyy
+/README.md @SomeRandmGuyy
+/LICENSE @SomeRandmGuyy

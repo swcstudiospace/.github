@@ -68,6 +68,14 @@ inputs:
     description: "Optional HTTP status observed from OpenRouter (402 and 429 classify as usage-exhausted)."
     required: false
     default: ""
+  payload_size_bytes:
+    description: "Optional size in bytes of the review payload the caller will deliver (E2BIG observability: recorded per attempt in the selection file)."
+    required: false
+    default: ""
+  payload_channel:
+    description: "Optional payload delivery channel the caller uses: file | stdin | argv (recorded per attempt in the selection file)."
+    required: false
+    default: ""
 outputs:
   provider:
     description: "Selected provider: muse | qwen | openrouter (empty when selection failed closed)."
@@ -104,6 +112,8 @@ runs:
         QWEN_PROBE_OUTPUT_FILE: ${{ inputs.qwen_probe_output_file }}
         OPENROUTER_PROBE_OUTPUT_FILE: ${{ inputs.openrouter_probe_output_file }}
         OPENROUTER_HTTP_STATUS: ${{ inputs.openrouter_http_status }}
+        PAYLOAD_SIZE_BYTES: ${{ inputs.payload_size_bytes }}
+        PAYLOAD_CHANNEL: ${{ inputs.payload_channel }}
       run: |
         set -euo pipefail
         python3 "${{ github.action_path }}/select_provider.py"

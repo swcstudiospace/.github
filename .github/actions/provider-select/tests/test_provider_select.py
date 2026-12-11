@@ -50,6 +50,38 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(classify("qwen", fx("qwen-auth-invalid.txt"), 1)["classification"], "auth-invalid")
         self.assertEqual(classify("qwen", fx("qwen-outage.txt"), 1)["classification"], "provider-outage")
 
+    def test_spawn_failure_family_is_leg_failure_never_exhaustion(self):
+        # E2BIG incident (2026-12-11): local launch failures classify as
+        # provider-outage (leg failure), never usage-exhausted, never ok.
+        cases = [
+            ("qwen", "qwen-spawn-e2big.txt", "spawn-failure:e2big"),
+            ("openrouter", "openrouter-spawn-e2big.txt", "spawn-failure:e2big"),
+            ("qwen", "qwen-spawn-enoent.txt", "spawn-failure:enoent"),
+            ("openrouter", "openrouter-spawn-eacces.txt", "spawn-failure:eacces"),
+        ]
+        for provider, name, matched in cases:
+            r = classify(provider, fx(name), 127)
+            self.assertEqual(r["classification"], "provider-outage", name)
+            self.assertEqual(r["matched_pattern"], matched, name)
+            self.assertEqual(r["action"], "retry-once-then-fail", name)
+
+    def test_spawn_phrases_at_exit_zero_are_not_spawn_failures(self):
+        # F-2 guard (PR #42): a successful (exit 0) provider response that
+        # merely quotes spawn-shaped phrases is a provider response, never
+        # a spawn failure - it must not classify as provider-outage.
+        for text in ("permission denied while reading config",
+                     "no such file or directory in cache, continuing",
+                     "command not found in PATH listing, using default"):
+            r = classify("qwen", text, 0)
+            self.assertEqual(r["classification"], "ok", text)
+            self.assertFalse(r["matched_pattern"].startswith("spawn-failure:"), text)
+
+    def test_spawn_text_with_quota_wording_is_not_exhaustion(self):
+        # A spawn error echoing quota wording must not advance the hierarchy.
+        r = classify("qwen", fx("spawn-quota-wording-trap.txt"), 127)
+        self.assertEqual(r["classification"], "provider-outage")
+        self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
+
     def test_openrouter_http_signals(self):
         self.assertEqual(classify("openrouter", "", 1, http_status=402)["classification"], "usage-exhausted")
         self.assertEqual(classify("openrouter", "", 1, http_status=429)["classification"], "usage-exhausted")
@@ -103,6 +135,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(d["provider"], "")
         attempts = [e for e in d["evidence"] if e["classification"] == "auth-invalid"]
         self.assertEqual(len(attempts), 2)  # initial + exactly one retry
+
+    def test_payload_size_and_channel_recorded_per_attempt(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                           "PAYLOAD_SIZE_BYTES": "216257", "PAYLOAD_CHANNEL": "stdin"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["payload"], {"size_bytes": 216257, "channel": "stdin"})
+        self.assertEqual(d["evidence"][0]["payload_size_bytes"], 216257)
+        self.assertEqual(d["evidence"][0]["payload_channel"], "stdin")
 
     def test_override_requires_admin(self):
         p, _ = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "write", "ACTOR": "someone"})

@@ -1,0 +1,68 @@
+# Path labeler rules (SPE-47675, Wave 3) for actions/labeler, matching this
+# repo's real path taxonomy (Wave 1 forensic families). Labels describe the
+# surface a PR touches; they do not gate anything by themselves.
+#
+# NOTE: several of these label names do not exist in the repo yet (the repo
+# currently carries only the GitHub default label set). Creating labels is
+# a repo-settings action outside this change; until they exist, the labeler
+# workflow will report the missing labels rather than apply them.
+
+workflows:
+  - changed-files:
+      - any-glob-to-any-file: ".github/workflows/**"
+
+actions:
+  - changed-files:
+      - any-glob-to-any-file: "actions/**"
+      - any-glob-to-any-file: ".github/actions/**"
+
+provider-legs:
+  - changed-files:
+      - any-glob-to-any-file: "actions/install-muse-cli/**"
+      - any-glob-to-any-file: "actions/install-qwen-cli/**"
+      - any-glob-to-any-file: "actions/install-omp-cli/**"
+      - any-glob-to-any-file: "actions/muse-auth/**"
+      - any-glob-to-any-file: "actions/qwen-auth/**"
+      - any-glob-to-any-file: "actions/provider-select/**"
+      - any-glob-to-any-file: ".github/actions/provider-select/**"
+      - any-glob-to-any-file: ".github/workflows/muse-*"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file: ".github/workflows/security-standard.yml"
+      - any-glob-to-any-file: ".github/workflows/sast-finding-triage.yml"
+      - any-glob-to-any-file: ".github/workflows/secret-leak-response.yml"
+      - any-glob-to-any-file: ".github/workflows/container-iac-scan-triage.yml"
+      - any-glob-to-any-file: ".github/workflows/supply-chain-pin-audit.yml"
+      - any-glob-to-any-file: ".github/workflows/provenance-verify.yml"
+      - any-glob-to-any-file: ".github/workflows/policy-as-code-check.yml"
+      - any-glob-to-any-file: ".github/workflows/licence-compliance.yml"
+      - any-glob-to-any-file: ".github/codeql-config.yml"
+
+detections:
+  - changed-files:
+      - any-glob-to-any-file: "tools/detection-pipeline/**"
+      - any-glob-to-any-file: ".github/workflows/detection-*.yml"
+      - any-glob-to-any-file: ".github/workflows/intel-intake.yml"
+      - any-glob-to-any-file: ".github/workflows/advisory-impact-analysis.yml"
+
+templates:
+  - changed-files:
+      - any-glob-to-any-file: "workflow-templates/**"
+      - any-glob-to-any-file: ".github/ISSUE_TEMPLATE/**"
+      - any-glob-to-any-file: ".github/pull_request_template.md"
+
+policy-config:
+  - changed-files:
+      - any-glob-to-any-file: ".github/dependabot.yml"
+      - any-glob-to-any-file: ".github/labeler.yml"
+      - any-glob-to-any-file: ".github/release-drafter.yml"
+      - any-glob-to-any-file: ".github/actionlint.yaml"
+      - any-glob-to-any-file: "CODEOWNERS"
+      - any-glob-to-any-file: "org-settings-baseline.json"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: "docs/**"
+      - any-glob-to-any-file: "profile/**"
+      - any-glob-to-any-file: "**/*.md"
