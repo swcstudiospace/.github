@@ -1,0 +1,38 @@
+# Review routing for the org .github repo (SPE-47673, Wave 3).
+#
+# Ownership convention follows the org's existing CODEOWNERS practice
+# (swcstudiospace/detections): the org handle @swcstudiospace is the only
+# owner handle used anywhere in the estate's routing files, so it is the
+# owner here too - no team or individual handles are invented. CODEOWNERS
+# routes review requests; it never implies auto-merge. Everything still
+# lands through the Muse Review gate (5/5 + all-green CI).
+#
+# Later lines override earlier lines, so specific surfaces are listed
+# after the catch-all.
+
+# Default: everything is org-owned.
+* @swcstudiospace
+
+# CI/CD control plane: workflows, reusable templates and local actions.
+/.github/workflows/ @swcstudiospace
+/.github/actions/ @swcstudiospace
+/workflow-templates/ @swcstudiospace
+
+# Composite actions (provider legs, pinned setups, auth).
+/actions/ @swcstudiospace
+
+# Config-as-policy surfaces.
+/.github/dependabot.yml @swcstudiospace
+/.github/labeler.yml @swcstudiospace
+/.github/release-drafter.yml @swcstudiospace
+/.github/codeql-config.yml @swcstudiospace
+/.github/actionlint.yaml @swcstudiospace
+
+# Tooling (detection pipeline, policy checks).
+/tools/ @swcstudiospace
+
+# Org profile and documentation (owner-reviewed per CONTRIBUTING.md).
+/profile/ @swcstudiospace
+/docs/ @swcstudiospace
+/README.md @swcstudiospace
+/LICENSE @swcstudiospace
