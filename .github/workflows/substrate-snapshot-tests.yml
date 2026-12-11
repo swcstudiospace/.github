@@ -1,0 +1,42 @@
+name: Substrate snapshot tests
+
+# Runs the snapshot generator/validator suite (positive generation,
+# allowlist + credential rejection, hash tamper, staleness,
+# PR #506 consumer-shape compatibility) whenever the snapshot action
+# or its config fragment changes. Added in Wave 3 W3b (SPE-47514).
+
+on:
+  pull_request:
+    paths:
+      - "actions/substrate-snapshot/**"
+      - "config/tools/substrate.json"
+      - "config/tools/core.json"
+      - ".github/workflows/substrate-snapshot-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "actions/substrate-snapshot/**"
+      - "config/tools/substrate.json"
+      - "config/tools/core.json"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run substrate-snapshot tests
+        run: python3 -m unittest discover -s actions/substrate-snapshot/tests -v
+      - name: Generate + validate the fixture snapshot
+        run: |
+          python3 actions/substrate-snapshot/generate.py \
+            --repo acme/widgets \
+            --sources actions/substrate-snapshot/fixtures/sources \
+            --out "$RUNNER_TEMP/substrate-snapshot.json"
+          python3 actions/substrate-snapshot/validate.py \
+            --snapshot "$RUNNER_TEMP/substrate-snapshot.json" \
+            --repo acme/widgets

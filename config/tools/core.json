@@ -5,6 +5,17 @@
   "literals": {
     "command": "/gsd-poteto",
     "dispatch": "Core runner.py on the VPS, reached over Tailscale SSH; SSH key access is the gate. No MCP server.",
-    "feasibleFromRunner": false
+    "feasibleFromRunner": false,
+    "transport": "off",
+    "futureTransport": null,
+    "reservedFutureTransports": [
+      "tailscale-ssh"
+    ],
+    "liveDispatchRequirements": [
+      "workflow Tailscale join on the runner (absent by default: probe run 48714289293)",
+      "VPS SSH key provisioned as a repo/org secret (none exists in the review workflow today)",
+      "Core checkout + runner.py on the VPS with the target repo at a VPS path under /root/ or /tmp/",
+      "a driver change to invoke Core dispatch (nothing in src/ship calls runner.py today)"
+    ]
   }
 }

@@ -1,0 +1,44 @@
+name: Substrate snapshot
+description: >-
+  Generate and validate a repo-scoped Substrate snapshot (Wave 3 W3b,
+  SPE-47514). This is the snapshot transport decided in
+  docs/transport-decision-w3.md: Substrate is not reachable live from
+  a GitHub-hosted runner, so the boot pipeline consumes this
+  allowlist-generated, timestamped, hash-carrying snapshot and stamps
+  substrate.mode=snapshot. It is never presented as a live connection.
+inputs:
+  repo:
+    description: "Repo identifier the snapshot is scoped to (owner/name)"
+    required: true
+  sources:
+    description: "Directory of allowlisted source items (decision | convention | review-outcome)"
+    required: true
+  out:
+    description: "Path to write the snapshot JSON"
+    required: false
+    default: "substrate-snapshot.json"
+  config-dir:
+    description: "Boot config directory holding tools/substrate.json (owns snapshot.maxAgeSeconds)"
+    required: false
+    default: "config"
+outputs:
+  snapshot:
+    description: "Path of the generated, validated snapshot"
+    value: ${{ inputs.out }}
+runs:
+  using: composite
+  steps:
+    - name: Generate snapshot
+      shell: bash
+      run: |
+        python3 "${{ github.action_path }}/generate.py" \
+          --repo "${{ inputs.repo }}" \
+          --sources "${{ inputs.sources }}" \
+          --out "${{ inputs.out }}"
+    - name: Validate snapshot (well-formed, repo match, hash, staleness)
+      shell: bash
+      run: |
+        python3 "${{ github.action_path }}/validate.py" \
+          --snapshot "${{ inputs.out }}" \
+          --repo "${{ inputs.repo }}" \
+          --config-dir "${{ inputs.config-dir }}"
