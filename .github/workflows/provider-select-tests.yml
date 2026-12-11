@@ -1,0 +1,29 @@
+name: Provider-select tests
+
+# Runs the provider-select classifier/selection unit tests whenever the
+# action changes. Added with the E2BIG spawn-failure classification fix
+# (2026-12-11): the spawn-failure family (E2BIG/ENOENT/EACCES/exit 126/127)
+# must keep classifying as a leg failure, never usage-exhaustion.
+
+on:
+  pull_request:
+    paths:
+      - "actions/provider-select/**"
+      - ".github/workflows/provider-select-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "actions/provider-select/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run provider-select tests
+        run: python3 -m unittest discover -s actions/provider-select/tests -v
