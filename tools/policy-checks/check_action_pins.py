@@ -39,12 +39,17 @@ SCAN_GLOBS = [
 ]
 
 
-def check_ref(ref: str) -> str | None:
+def check_ref(ref: str, in_templates: bool = False) -> str | None:
     """Return a violation reason, or None if the ref is acceptable."""
     if ref.startswith("./") or ref.startswith("../"):
         return None  # local action
     if PLACEHOLDER in ref:
-        return None  # deliberate template placeholder
+        # The placeholder exemption applies ONLY inside workflow-templates/
+        # (review finding F-4 on PR #42): anywhere else it would let a real
+        # workflow bypass the pin guard with a mutable ref.
+        if in_templates:
+            return None  # deliberate template placeholder
+        return "template placeholder ref outside workflow-templates/"
     if ref.startswith("docker://"):
         if "@sha256:" in ref:
             return None
@@ -70,7 +75,8 @@ def main(root: Path) -> int:
             if not m:
                 continue
             ref = m.group(1)
-            reason = check_ref(ref)
+            in_templates = "workflow-templates" in path.relative_to(root).parts
+            reason = check_ref(ref, in_templates)
             if reason:
                 violations.append(
                     f"{path.relative_to(root)}:{lineno}: uses: {ref} -- {reason}"

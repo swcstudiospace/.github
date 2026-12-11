@@ -80,6 +80,13 @@ SPAWN_PATTERNS = [
 
 def spawn_failure(low, exit_code):
     """Return the spawn-failure kind for local launch failures, else None."""
+    # A successful launch (exit 0) is a provider response, never a spawn
+    # failure - its text may legitimately quote phrases like "permission
+    # denied" (review finding F-2 on PR #42). Every real spawn-failure
+    # path arrives non-zero: subprocess returncode, the exception path's
+    # exit 1, or the shell's 126/127.
+    if exit_code == 0:
+        return None
     for kind, pats in SPAWN_PATTERNS:
         for pat in pats:
             if re.search(pat, low):
