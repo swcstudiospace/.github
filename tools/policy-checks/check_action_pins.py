@@ -51,9 +51,9 @@ def check_ref(ref: str, in_templates: bool = False) -> str | None:
             return None  # deliberate template placeholder
         return "template placeholder ref outside workflow-templates/"
     if ref.startswith("docker://"):
-        if "@sha256:" in ref:
+        if re.search(r"@sha256:[0-9a-f]{64}$", ref):
             return None
-        return "docker ref not pinned by sha256 digest"
+        return "docker ref not pinned by a full 64-hex sha256 digest"
     if "@" not in ref:
         return "no @ref at all (implicit default branch)"
     _, _, pinned = ref.rpartition("@")
