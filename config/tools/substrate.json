@@ -13,6 +13,22 @@
     "urlEnv": "SUBSTRATE_URL",
     "tokenEnv": "SUBSTRATE_TOKEN",
     "embedUrlEnv": "ULTRATHINK_SUBSTRATE_EMBED_URL",
-    "reachabilityProbeRun": "48714289293"
+    "reachabilityProbeRun": "48714289293",
+    "snapshot": {
+      "path": "substrate-snapshot.json",
+      "maxAgeSeconds": 86400,
+      "allowedTypes": [
+        "decision",
+        "convention",
+        "review-outcome"
+      ],
+      "contentHashAlgorithm": "sha256",
+      "generator": "actions/substrate-snapshot/generate.py",
+      "validator": "actions/substrate-snapshot/validate.py",
+      "liveTransport": null,
+      "reservedLiveTransports": [
+        "tailscale-ephemeral"
+      ]
+    }
   }
 }
