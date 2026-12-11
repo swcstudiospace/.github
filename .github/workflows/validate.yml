@@ -1,0 +1,41 @@
+# Validate (repo self-checks): this repo's own PR gate for the policy
+# surfaces Wave 3 adds. The repo's only event-triggered workflow before
+# this was muse-review.yml; the checks below are deterministic and
+# repo-local (Python, following tools/detection-pipeline's precedent):
+#
+#   1. SHA-pin policy guard (SPE-47674): every third-party uses: in this
+#      repo must be pinned to a full commit SHA.
+#   2. provider-select sync check (Wave 3): the two provider-select
+#      copies must stay byte-identical until a later wave dedups them.
+#
+# Action refs below copy the exact SHA pins already used across this
+# repo (Wave 1 forensic pin audit), so this file passes its own guard.
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  policy-checks:
+    name: Policy checks (pins + provider-select sync)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: SHA-pin policy guard
+        run: python3 tools/policy-checks/check_action_pins.py .
+
+      - name: provider-select sync check
+        run: python3 tools/policy-checks/check_provider_select_sync.py .
