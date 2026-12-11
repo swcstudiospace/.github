@@ -10,6 +10,11 @@ Classifies one provider probe / invocation result into exactly one of:
   provider-outage       retry once with backoff, then fail loudly
   malformed-output      retry once with backoff, then fail loudly
 
+Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127 launch failures) are
+checked before everything else and always classify as provider-outage --
+a local launch failure is not a provider response and must never be read
+as usage-exhaustion, even if its text contains quota wording.
+
 Conservative rule (programme requirement): an unknown / unmatched failure
 is NEVER usage-exhausted. Unmatched output that looks like text the
 provider emitted classifies as malformed-output; an empty result with a
@@ -58,6 +63,36 @@ PATTERNS = [
     ]),
 ]
 
+# Spawn-failure family (E2BIG incident, 2026-12-11): a LOCAL process-launch
+# failure is never a provider response. These are checked FIRST, before the
+# HTTP map and before every text pattern, so a spawn error whose text happens
+# to contain quota/auth wording can never masquerade as usage-exhaustion (or
+# any provider class) and wrongly advance the hierarchy. Every member lands
+# in provider-outage (a leg failure: retry once, then fail loudly).
+SPAWN_PATTERNS = [
+    ("e2big", [r"e2big", r"argument list too long"]),
+    ("enoent", [r"enoent", r"no such file or directory", r"command not found"]),
+    ("eacces", [r"eacces", r"permission denied", r"operation not permitted"]),
+    ("spawn", [r"posix_spawn", r"spawn .*failed", r"failed to spawn",
+               r"could not spawn", r"cannot spawn"]),
+]
+
+
+def spawn_failure(low, exit_code):
+    """Return the spawn-failure kind for local launch failures, else None."""
+    for kind, pats in SPAWN_PATTERNS:
+        for pat in pats:
+            if re.search(pat, low):
+                return kind
+    # Shell-level launch failures: 126 = found but not executable,
+    # 127 = not found / spawn throw surfaced by the runner (Bun.spawnSync
+    # E2BIG/ENOENT land here with the OS error text, handled above; a bare
+    # 126/127 with spawn-shaped text is the same family).
+    if exit_code in (126, 127) and ("spawn" in low or "exec" in low):
+        return f"exit-{exit_code}"
+    return None
+
+
 # HTTP status overrides / supplements text patterns, per provider.
 # OpenRouter (via Omp): 402 and 429 are its documented exhaustion signals.
 HTTP_MAP = {402: "usage-exhausted", 429: "usage-exhausted",
@@ -68,6 +103,9 @@ HTTP_MAP = {402: "usage-exhausted", 429: "usage-exhausted",
 
 def classify(provider, text, exit_code=0, http_status=None):
     low = (text or "").lower()
+    kind = spawn_failure(low, exit_code)
+    if kind is not None:
+        return result(provider, "provider-outage", f"spawn-failure:{kind}", text)
     if http_status is not None and int(http_status) in HTTP_MAP:
         cls = HTTP_MAP[int(http_status)]
         return result(provider, cls, f"http-{http_status}", text)
