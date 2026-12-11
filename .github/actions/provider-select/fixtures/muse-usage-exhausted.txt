@@ -1,0 +1,1 @@
+Error: weekly usage limit reached for this subscription. Usage exhausted; try again after the reset.

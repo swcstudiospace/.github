@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Fixture-based tests for provider-select: classifier + selection flow.
+
+Run: python3 -m unittest discover -s actions/provider-select/tests -v
+     (or python3 actions/provider-select/tests/test_provider_select.py)
+"""
+import json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ACTION = HERE.parent
+FIX = ACTION / "fixtures"
+sys.path.insert(0, str(ACTION))
+from classify import classify  # noqa: E402
+
+
+def fx(name):
+    return (FIX / name).read_text()
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_muse_ok(self):
+        self.assertEqual(classify("muse", fx("muse-ok.txt"), 0)["classification"], "ok")
+
+    def test_muse_usage_exhausted(self):
+        r = classify("muse", fx("muse-usage-exhausted.txt"), 1)
+        self.assertEqual((r["classification"], r["action"]), ("usage-exhausted", "advance"))
+
+    def test_muse_auth_invalid(self):
+        self.assertEqual(classify("muse", fx("muse-auth-invalid.txt"), 1)["classification"], "auth-invalid")
+
+    def test_muse_subscription_inactive(self):
+        self.assertEqual(classify("muse", fx("muse-subscription-inactive.txt"), 1)["classification"], "subscription-inactive")
+
+    def test_muse_outage(self):
+        self.assertEqual(classify("muse", fx("muse-outage.txt"), 1)["classification"], "provider-outage")
+
+    def test_muse_malformed(self):
+        self.assertEqual(classify("muse", fx("muse-malformed.txt"), 1)["classification"], "malformed-output")
+
+    def test_unknown_is_never_usage_exhausted(self):
+        r = classify("muse", fx("muse-unknown.txt"), 1)
+        self.assertIn(r["classification"], ("malformed-output", "provider-outage"))
+        self.assertNotEqual(r["classification"], "usage-exhausted")
+        r2 = classify("qwen", "", 1)
+        self.assertEqual(r2["classification"], "provider-outage")
+
+    def test_qwen_classes(self):
+        self.assertEqual(classify("qwen", fx("qwen-usage-exhausted.txt"), 1)["classification"], "usage-exhausted")
+        self.assertEqual(classify("qwen", fx("qwen-auth-invalid.txt"), 1)["classification"], "auth-invalid")
+        self.assertEqual(classify("qwen", fx("qwen-outage.txt"), 1)["classification"], "provider-outage")
+
+    def test_openrouter_http_signals(self):
+        self.assertEqual(classify("openrouter", "", 1, http_status=402)["classification"], "usage-exhausted")
+        self.assertEqual(classify("openrouter", "", 1, http_status=429)["classification"], "usage-exhausted")
+        self.assertEqual(classify("openrouter", fx("openrouter-usage-402.txt"), 1)["classification"], "usage-exhausted")
+        self.assertEqual(classify("openrouter", fx("openrouter-usage-429.txt"), 1)["classification"], "usage-exhausted")
+        self.assertEqual(classify("openrouter", fx("openrouter-outage.txt"), 1)["classification"], "provider-outage")
+        self.assertEqual(classify("openrouter", "", 1, http_status=401)["classification"], "auth-invalid")
+
+
+def run_select(env_extra):
+    with tempfile.TemporaryDirectory() as td:
+        sel = str(Path(td) / "sel.json")
+        env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
+               "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "", **env_extra}
+        p = subprocess.run([sys.executable, str(ACTION / "select_provider.py")],
+                           capture_output=True, text=True, env=env)
+        data = json.loads(Path(sel).read_text()) if Path(sel).exists() else None
+        return p, data
+
+
+class SelectionTests(unittest.TestCase):
+    def test_muse_available(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("muse", "available"))
+
+    def test_muse_exhausted_advances_to_qwen_tentative(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "qwen")
+        self.assertEqual(d["evidence"][0]["classification"], "usage-exhausted")
+        # Qwen evidence records the no-preflight limitation.
+        self.assertEqual(d["evidence"][1]["matched_pattern"], "no-preflight-by-design")
+
+    def test_muse_and_qwen_exhausted_advances_to_openrouter(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "QWEN_PROBE_OUTPUT_FILE": str(FIX / "qwen-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "openrouter")
+
+    def test_all_exhausted_fails_closed(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "QWEN_PROBE_OUTPUT_FILE": str(FIX / "qwen-usage-exhausted.txt"),
+                           "OPENROUTER_PROBE_OUTPUT_FILE": str(FIX / "openrouter-usage-402.txt")})
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("", "all-providers-usage-exhausted"))
+
+    def test_auth_invalid_retries_once_then_fails_loudly_no_downgrade(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-auth-invalid.txt")})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(d["provider"], "")
+        attempts = [e for e in d["evidence"] if e["classification"] == "auth-invalid"]
+        self.assertEqual(len(attempts), 2)  # initial + exactly one retry
+
+    def test_override_requires_admin(self):
+        p, _ = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
+        self.assertEqual(p.returncode, 2)
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+        self.assertEqual(d["override"]["forced_provider"], "qwen")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

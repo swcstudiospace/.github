@@ -1,0 +1,109 @@
+name: Provider select (org, exhaustion-only hierarchy)
+description: >-
+  Select exactly one review provider for a job in the strict hierarchy
+  Muse > Qwen > OpenRouter (see docs/three-bot-review.md and this
+  action's README), and write the selection to a job-scoped selection
+  file BEFORE any provider/review step runs, so parallel provider runs
+  are structurally impossible. Only a usage-exhausted classification
+  advances the hierarchy: Muse is probed with its `muse usage`
+  preflight output, Qwen has no reliable preflight (its first real
+  invocation is classified instead - a documented limitation), and
+  OpenRouter (via Omp) is classified from HTTP 402/429 and quota wording.
+  auth-invalid, subscription-inactive, provider-outage and
+  malformed-output are retried once with backoff and then fail the job
+  loudly - they never silently downgrade to a weaker provider. Unknown
+  failures classify conservatively as malformed-output / provider-outage,
+  never usage-exhausted. All three providers exhausted fails closed. A
+  force_provider override is honoured only for repository admins (the
+  gh api collaborator-permission check) and records itself in the log,
+  the job summary and the selection file. No secret is read, echoed,
+  committed or uploaded by this composite; callers upload the selection
+  file as a job artifact if they want it retained.
+inputs:
+  force_provider:
+    description: "Optional manual override for testing: muse | qwen | openrouter. Honoured only when the triggering actor is a repository admin; the override is recorded in the log, job summary and selection file."
+    required: false
+    default: ""
+  actor:
+    description: "Actor to check against the repo-admin gate for force_provider. Defaults to the workflow's triggering actor (github.actor)."
+    required: false
+    default: ""
+  actor_permission:
+    description: "Optional pre-checked collaborator permission for the actor (admin | maintain | write | read). When empty, the action checks it itself with `gh api repos/<repo>/collaborators/<actor>/permission` (requires GH_TOKEN in the caller step env)."
+    required: false
+    default: ""
+  backoff_seconds:
+    description: "Backoff in seconds before the single retry of a non-exhaustion failure."
+    required: false
+    default: "5"
+  selection_file:
+    description: "Path (relative to the job workspace) of the job-scoped selection file written before any review step runs."
+    required: false
+    default: "provider-selection.json"
+  muse_model:
+    description: "Model recorded for the Muse provider."
+    required: false
+    default: "muse-ember-1.1"
+  qwen_model:
+    description: "Model recorded for the Qwen provider."
+    required: false
+    default: "qwen4-max"
+  openrouter_model:
+    description: "Model recorded for the OpenRouter provider. Callers pass vars.ULTRATHINK_OPENROUTER_MODEL here, defaulting to meta/muse-ember-1.1:free."
+    required: false
+    default: "meta/muse-ember-1.1:free"
+  muse_usage_output_file:
+    description: "Optional path to captured `muse usage` output to classify instead of running the CLI (testing / caller-captured preflight)."
+    required: false
+    default: ""
+  qwen_probe_output_file:
+    description: "Optional path to captured output from Qwen's first real invocation to classify. Qwen has no preflight by design; empty means qwen is selected tentatively when Muse is exhausted."
+    required: false
+    default: ""
+  openrouter_probe_output_file:
+    description: "Optional path to captured Omp/OpenRouter output to classify when the hierarchy reaches OpenRouter."
+    required: false
+    default: ""
+  openrouter_http_status:
+    description: "Optional HTTP status observed from OpenRouter (402 and 429 classify as usage-exhausted)."
+    required: false
+    default: ""
+outputs:
+  provider:
+    description: "Selected provider: muse | qwen | openrouter (empty when selection failed closed)."
+    value: ${{ steps.select.outputs.provider }}
+  model:
+    description: "Model recorded for the selected provider."
+    value: ${{ steps.select.outputs.model }}
+  reason:
+    description: "Selection reason: available | previous-provider-usage-exhausted | forced-override | all-providers-usage-exhausted | failed-<class>."
+    value: ${{ steps.select.outputs.reason }}
+  selection_file:
+    description: "Path of the selection file written by this action."
+    value: ${{ steps.select.outputs.selection_file }}
+  override_used:
+    description: "true when force_provider was honoured (repo-admin gated and recorded), otherwise false."
+    value: ${{ steps.select.outputs.override_used }}
+runs:
+  using: composite
+  steps:
+    - name: Select provider (Muse > Qwen > OpenRouter, exhaustion-only)
+      id: select
+      shell: bash
+      env:
+        FORCE_PROVIDER: ${{ inputs.force_provider }}
+        ACTOR: ${{ inputs.actor || github.actor }}
+        REPOSITORY: ${{ github.repository }}
+        ACTOR_PERMISSION: ${{ inputs.actor_permission }}
+        BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
+        SELECTION_FILE: ${{ inputs.selection_file }}
+        MUSE_MODEL: ${{ inputs.muse_model }}
+        QWEN_MODEL: ${{ inputs.qwen_model }}
+        OPENROUTER_MODEL: ${{ inputs.openrouter_model }}
+        MUSE_USAGE_OUTPUT_FILE: ${{ inputs.muse_usage_output_file }}
+        QWEN_PROBE_OUTPUT_FILE: ${{ inputs.qwen_probe_output_file }}
+        OPENROUTER_PROBE_OUTPUT_FILE: ${{ inputs.openrouter_probe_output_file }}
+        OPENROUTER_HTTP_STATUS: ${{ inputs.openrouter_http_status }}
+      run: |
+        set -euo pipefail
+        python3 "${{ github.action_path }}/select_provider.py"
