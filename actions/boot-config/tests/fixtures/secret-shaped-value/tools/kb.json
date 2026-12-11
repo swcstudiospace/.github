@@ -1,0 +1,19 @@
+{
+  "tool": "kb",
+  "enabled": true,
+  "note": "HONEST STATUS (FORENSIC-W3 s6): transport is off for every review leg. The KB pack is a local SQLite index at <cwd>/.ultrathink/kb/index.db, absent in CI checkouts (index_missing no-pack), and it feeds only the panel Ember lens when MUSE_KB_FEED=on (the review workflow does not set it). No leg receives KB context in CI today.",
+  "literals": {
+    "maxChunks": 8,
+    "overfetch": 4,
+    "budgetMs": 10000,
+    "queryChars": 2000,
+    "maxFiles": 20,
+    "maxAddedLines": 40,
+    "defaultDir": ".ultrathink/kb",
+    "indexFileName": "index.db",
+    "dirEnv": "ULTRATHINK_KB_DIR",
+    "embedUrlEnv": "ULTRATHINK_SUBSTRATE_EMBED_URL",
+    "embedModelEnv": "ULTRATHINK_SUBSTRATE_EMBED_MODEL",
+    "feedEnvName": "MUSE_KB_FEED"
+  }
+}

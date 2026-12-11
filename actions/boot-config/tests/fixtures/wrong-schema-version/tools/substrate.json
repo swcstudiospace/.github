@@ -1,0 +1,18 @@
+{
+  "tool": "substrate",
+  "enabled": true,
+  "note": "HONEST STATUS (FORENSIC-W3 s5): transport is snapshot, not live. Probe run 48714289293 on a clean GitHub-hosted runner proved public internet works but there is no Tailscale binary or route, and the SUBSTRATE_URL secret was not visible to a workflow in this repo. The driver path is fail-open POST <SUBSTRATE_URL>/events registration only; whether the real endpoint answers from a runner is unproven.",
+  "literals": {
+    "timeoutMs": 5000,
+    "sessionIdPrefix": "ci:",
+    "hostTag": "ultrathink-ci",
+    "eventKinds": [
+      "session.start",
+      "session.end"
+    ],
+    "urlEnv": "SUBSTRATE_URL",
+    "tokenEnv": "SUBSTRATE_TOKEN",
+    "embedUrlEnv": "ULTRATHINK_SUBSTRATE_EMBED_URL",
+    "reachabilityProbeRun": "48714289293"
+  }
+}

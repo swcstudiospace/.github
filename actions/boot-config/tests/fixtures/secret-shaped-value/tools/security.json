@@ -1,0 +1,29 @@
+{
+  "tool": "security",
+  "enabled": true,
+  "note": "Security stages run driver-side per round (SCA -> Opengrep -> AI chained-exploit), each degrading independently. Known cap carried from DELIVERY-E2BIG: the AI stage's muse exec fails under the exhausted Muse quota until 2026-12-14, capping driver scores at 4/5 in that window.",
+  "literals": {
+    "stages": {
+      "sca": {
+        "envName": "MUSE_SECURITY_SCA",
+        "defaultEnabled": true
+      },
+      "opengrep": {
+        "envName": "MUSE_SECURITY_OPENGREP",
+        "defaultEnabled": true
+      },
+      "ai": {
+        "envName": "MUSE_SECURITY_AI",
+        "defaultEnabled": true
+      }
+    },
+    "panel": {
+      "envName": "MUSE_PANEL",
+      "defaultEnabled": true,
+      "secretEnv": "MUSE_PANEL_SECRET",
+      "secretMinLength": 16
+    },
+    "trexStageEnvName": "MUSE_TREX",
+    "kbFeedEnvName": "MUSE_KB_FEED"
+  }
+}

@@ -1,0 +1,38 @@
+name: Boot config resolver
+description: >-
+  Validates config/boot.json + fragments against the boot-config schema
+  and resolves one leg's full boot sequence as JSON. Fails closed on any
+  missing key, unknown tool/leg, schema violation, secret-shaped value
+  or stale schemaVersion. Stdlib Python only; zero defaults.
+inputs:
+  leg:
+    description: "Leg to resolve: muse, qwen or openrouter. Omit with validate_only."
+    required: false
+    default: ""
+  validate_only:
+    description: "When 'true', validate the whole config tree and print no resolved leg."
+    required: false
+    default: "false"
+  config_dir:
+    description: "Path to the config/ directory. Defaults to the repo's config/."
+    required: false
+    default: ""
+outputs:
+  resolved:
+    description: "Resolved boot config JSON (also echoed to the step log for run artefacts)."
+    value: ${{ steps.resolve.outputs.resolved }}
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "${{ inputs.config_dir }}" ]; then args+=(--config-dir "${{ inputs.config_dir }}"); fi
+        if [ "${{ inputs.validate_only }}" = "true" ]; then
+          python3 "${{ github.action_path }}/resolve.py" "${args[@]}" --validate-only | tee "$RUNNER_TEMP/boot-config-validated.json"
+        else
+          python3 "${{ github.action_path }}/resolve.py" "${args[@]}" --leg "${{ inputs.leg }}" | tee "$RUNNER_TEMP/boot-config-${{ inputs.leg }}.json"
+          echo "resolved=$RUNNER_TEMP/boot-config-${{ inputs.leg }}.json" >> "$GITHUB_OUTPUT"
+        fi

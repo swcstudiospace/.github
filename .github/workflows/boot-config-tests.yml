@@ -1,0 +1,35 @@
+name: Boot-config tests
+
+# Runs the boot-config resolver/validator suite (positive resolution of
+# all three legs against config/, plus the fail-closed negative
+# fixtures) and the migrated-literal grep proof whenever the config
+# platform changes. Added in Wave 3 (SPE-47514).
+
+on:
+  pull_request:
+    paths:
+      - "config/**"
+      - "actions/boot-config/**"
+      - ".github/workflows/boot-config-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "config/**"
+      - "actions/boot-config/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run boot-config tests
+        run: python3 -m unittest discover -s actions/boot-config/tests -v
+      - name: Validate the real config tree
+        run: python3 actions/boot-config/resolve.py --validate-only
+      - name: Grep proof for migrated literals
+        run: python3 actions/boot-config/check_literals.py

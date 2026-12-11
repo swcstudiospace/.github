@@ -1,0 +1,8 @@
+{
+  "name": "muse",
+  "order": 1,
+  "model": "muse-ember-1.1",
+  "reasoningEffort": "max",
+  "maxModelSteps": 3,
+  "time
+{not json
