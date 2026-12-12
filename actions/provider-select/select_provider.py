@@ -111,14 +111,22 @@ def main():
         try:
             payload["size_bytes"] = int(cfg["payload_size_bytes"])
         except ValueError:
-            payload["size_bytes"] = cfg["payload_size_bytes"]
+            # F-9 (PR #42): a non-numeric size is not evidence. Drop it
+            # rather than storing an untyped string in every entry.
+            pass
     if cfg.get("payload_channel"):
         payload["channel"] = cfg["payload_channel"]
 
     def enrich(entry):
+        # F-9 (PR #42): record only the payload fields actually supplied;
+        # a missing field must not be written as an explicit null.
         if payload:
-            return {**entry, "payload_size_bytes": payload.get("size_bytes"),
-                    "payload_channel": payload.get("channel")}
+            out = dict(entry)
+            if "size_bytes" in payload:
+                out["payload_size_bytes"] = payload["size_bytes"]
+            if "channel" in payload:
+                out["payload_channel"] = payload["channel"]
+            return out
         return entry
     # GitHub context fallbacks for actor/repository.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
