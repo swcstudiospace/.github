@@ -93,34 +93,57 @@ def check_file(path: Path):
         body = "\n".join(job_lines)
         if re.search(r"^    uses:\s", body, re.M):
             continue  # reusable-caller job: GitHub forbids timeout-minutes
-        m = re.search(r"timeout-minutes:\s*(.+?)\s*$", body, re.M)
-        if not m:
+        values = re.findall(r"timeout-minutes:\s*(.+?)\s*$", body, re.M)
+        if not values:
             violations.append(f"job '{job_id}' has no timeout-minutes")
             continue
-        value = m.group(1)
-        if value.isdigit():
-            if int(value) > MAX_TIMEOUT:
-                violations.append(
-                    f"job '{job_id}' timeout-minutes {value} exceeds cap {MAX_TIMEOUT}")
-        else:
-            im = re.search(r"inputs\.([A-Za-z0-9_-]+)", value)
-            if not im:
-                violations.append(
-                    f"job '{job_id}' timeout-minutes value '{value}' is neither "
-                    f"a number nor a workflow_call input")
-            elif im.group(1) in defaults and defaults[im.group(1)] > MAX_TIMEOUT:
-                violations.append(
-                    f"job '{job_id}' timeout input '{im.group(1)}' defaults to "
-                    f"{defaults[im.group(1)]}, over cap {MAX_TIMEOUT}")
+        for value in values:
+            if value.isdigit():
+                if int(value) > MAX_TIMEOUT:
+                    violations.append(
+                        f"job '{job_id}' timeout-minutes {value} exceeds cap {MAX_TIMEOUT}")
+            else:
+                im = re.search(r"inputs\.([A-Za-z0-9_-]+)", value)
+                if not im:
+                    violations.append(
+                        f"job '{job_id}' timeout-minutes value '{value}' is neither "
+                        f"a number nor a workflow_call input")
+                elif im.group(1) in defaults and defaults[im.group(1)] > MAX_TIMEOUT:
+                    violations.append(
+                        f"job '{job_id}' timeout input '{im.group(1)}' defaults to "
+                        f"{defaults[im.group(1)]}, over cap {MAX_TIMEOUT}")
 
-    triggers = re.search(r"^on:\n((?:^[ \t]+.*\n?)+)", text, re.M)
-    on_block = triggers.group(1) if triggers else ""
-    if re.search(r"^\s+pull_request:\s*$", on_block, re.M) and \
-            "workflow_call:" not in on_block:
-        if FORK_GUARD not in text:
-            violations.append(
-                "pull_request-triggered workflow carries no same-repo fork "
-                f"guard ('{FORK_GUARD}')")
+    # Trigger detection covers block form, flow form (on: [pull_request],
+    # on: {pull_request: ...}) and a quoted 'on': key (F-3).
+    on_idx, on_rest = None, ""
+    for i, ln in enumerate(lines):
+        m = re.match(r"^['\"]?on['\"]?:\s*(.*)$", ln)
+        if m:
+            on_idx, on_rest = i, m.group(1)
+            break
+    on_block = on_rest
+    if on_idx is not None:
+        for ln in lines[on_idx + 1:]:
+            if ln.startswith((" ", "\t")) or not ln.strip():
+                on_block += "\n" + ln
+            else:
+                break
+    pr_triggered = "pull_request" in on_block and "workflow_call:" not in on_block
+    if pr_triggered:
+        # F-2: the guard must be a job-level if: on a step-running job,
+        # not merely the literal string somewhere in the file (a comment
+        # or an unrelated job must not satisfy it). Caller jobs are exempt:
+        # they run no steps and use no secrets in this repo.
+        for job_id, job_lines in split_jobs(lines):
+            body = "\n".join(job_lines)
+            if re.search(r"^    uses:\s", body, re.M):
+                continue
+            if not any(re.match(r"^\s+if:\s", ln) and FORK_GUARD in ln
+                       for ln in job_lines):
+                violations.append(
+                    f"job '{job_id}' in a pull_request-triggered workflow "
+                    f"carries no same-repo fork guard in its if: "
+                    f"('{FORK_GUARD}')")
     return violations
 
 
