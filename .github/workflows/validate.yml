@@ -22,7 +22,10 @@ permissions:
 
 jobs:
   policy-checks:
-    name: Policy checks (pins + provider-select sync)
+    name: Policy checks (pins + provider-select sync + workflow hardening)
+    # Same-repo fork guard (estate law, as in muse-review.yml): fork PRs
+    # do not run this repo's policy jobs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -39,3 +42,6 @@ jobs:
 
       - name: provider-select sync check
         run: python3 tools/policy-checks/check_provider_select_sync.py .
+
+      - name: Workflow hardening guard
+        run: python3 tools/policy-checks/check_workflow_hardening.py .
