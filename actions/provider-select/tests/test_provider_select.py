@@ -82,6 +82,16 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(r["classification"], "provider-outage")
         self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
 
+    def test_http_status_string_and_garbage_are_safe(self):
+        # F-11 (PR #48): http_status arrives as a string from the action
+        # inputs; a numeric string works, garbage is ignored (no raise)
+        # and classification falls through to the spawn/text rules.
+        r = classify("muse", "permission denied", 1, http_status="403")
+        self.assertEqual(r["classification"], "auth-invalid")
+        r = classify("qwen", "argument list too long", 127, http_status="n/a")
+        self.assertEqual(r["classification"], "provider-outage")
+        self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
+
     def test_http_status_beats_spawn_shaped_text(self):
         # F-8/F-12 (PR #42): a result carrying an explicit HTTP status is a
         # provider response even when its text contains spawn-shaped
@@ -173,7 +183,7 @@ class SelectionTests(unittest.TestCase):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
                            "PAYLOAD_SIZE_BYTES": "huge", "PAYLOAD_CHANNEL": "stdin"})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d["payload"], {"channel": "stdin"})
+        self.assertEqual(d["payload"], {"channel": "stdin", "size_bytes_invalid": "huge"})
         self.assertNotIn("payload_size_bytes", d["evidence"][0])
 
     def test_override_requires_admin(self):

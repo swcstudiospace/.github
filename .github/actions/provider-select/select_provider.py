@@ -111,9 +111,11 @@ def main():
         try:
             payload["size_bytes"] = int(cfg["payload_size_bytes"])
         except ValueError:
-            # F-9 (PR #42): a non-numeric size is not evidence. Drop it
-            # rather than storing an untyped string in every entry.
-            pass
+            # F-9 (PR #42) + F-12 (PR #48): a non-numeric size is not
+            # evidence, but dropping it silently hides a misconfiguration.
+            # Record the malformed-input signal in the selection payload
+            # only; per-attempt entries simply omit the size field.
+            payload["size_bytes_invalid"] = cfg["payload_size_bytes"]
     if cfg.get("payload_channel"):
         payload["channel"] = cfg["payload_channel"]
 

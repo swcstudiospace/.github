@@ -118,9 +118,19 @@ def classify(provider, text, exit_code=0, http_status=None):
     # ("permission denied", "no such file or directory"). A local spawn
     # failure never carries an HTTP status, so checking the HTTP map first
     # cannot weaken the E2BIG guard below.
-    if http_status is not None and int(http_status) in HTTP_MAP:
-        cls = HTTP_MAP[int(http_status)]
-        return result(provider, cls, f"http-{http_status}", text)
+    # http_status is a TRANSPORT-supplied value in this codebase (the
+    # composite action's *_http_status inputs, set by the caller workflow
+    # from the HTTP response), never parsed out of provider text. Coerce
+    # defensively (F-11): a non-numeric status is ignored, not raised on.
+    status = None
+    if http_status is not None:
+        try:
+            status = int(http_status)
+        except (TypeError, ValueError):
+            status = None
+    if status is not None and status in HTTP_MAP:
+        cls = HTTP_MAP[status]
+        return result(provider, cls, f"http-{status}", text)
     kind = spawn_failure(low, exit_code)
     if kind is not None:
         return result(provider, "provider-outage", f"spawn-failure:{kind}", text)

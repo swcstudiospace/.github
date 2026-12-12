@@ -45,3 +45,6 @@ jobs:
 
       - name: Workflow hardening guard
         run: python3 tools/policy-checks/check_workflow_hardening.py .
+
+      - name: Workflow hardening guard tests
+        run: python3 -m unittest discover -s tools/policy-checks/tests

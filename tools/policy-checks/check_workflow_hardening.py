@@ -87,17 +87,22 @@ def check_file(path: Path):
         violations.append("no top-level permissions: block")
     if re.search(r"^permissions:\s*write-all\s*$", text, re.M):
         violations.append("top-level permissions: write-all")
+    # F-5: a job-level permissions: write-all overrides the top-level
+    # block just as surely; forbid the scalar at any level.
+    for m in re.finditer(r"^\s+permissions:\s*write-all\s*$", text, re.M):
+        violations.append("job-level permissions: write-all")
 
     defaults = input_defaults(lines)
     for job_id, job_lines in split_jobs(lines):
         body = "\n".join(job_lines)
-        if re.search(r"^    uses:\s", body, re.M):
+        if re.search(r"^\s+uses:\s", body, re.M):
             continue  # reusable-caller job: GitHub forbids timeout-minutes
         values = re.findall(r"timeout-minutes:\s*(.+?)\s*$", body, re.M)
         if not values:
             violations.append(f"job '{job_id}' has no timeout-minutes")
             continue
         for value in values:
+            value = value.split("#")[0].strip().strip("'\"")
             if value.isdigit():
                 if int(value) > MAX_TIMEOUT:
                     violations.append(
@@ -128,7 +133,7 @@ def check_file(path: Path):
                 on_block += "\n" + ln
             else:
                 break
-    pr_triggered = "pull_request" in on_block and "workflow_call:" not in on_block
+    pr_triggered = "pull_request" in on_block
     if pr_triggered:
         # F-2: the guard must be a job-level if: on a step-running job,
         # not merely the literal string somewhere in the file (a comment
@@ -136,10 +141,22 @@ def check_file(path: Path):
         # they run no steps and use no secrets in this repo.
         for job_id, job_lines in split_jobs(lines):
             body = "\n".join(job_lines)
-            if re.search(r"^    uses:\s", body, re.M):
+            if re.search(r"^\s+uses:\s", body, re.M):
                 continue
-            if not any(re.match(r"^\s+if:\s", ln) and FORK_GUARD in ln
-                       for ln in job_lines):
+            def _if_has_guard(job_lines):
+                for i, ln in enumerate(job_lines):
+                    if re.match(r"^\s+if:\s", ln):
+                        expr = ln
+                        for nxt in job_lines[i + 1:]:
+                            if nxt.strip() and (len(nxt) - len(nxt.lstrip())) > \
+                                    (len(ln) - len(ln.lstrip())):
+                                expr += " " + nxt.strip()
+                            else:
+                                break
+                        if FORK_GUARD in expr:
+                            return True
+                return False
+            if not _if_has_guard(job_lines):
                 violations.append(
                     f"job '{job_id}' in a pull_request-triggered workflow "
                     f"carries no same-repo fork guard in its if: "
