@@ -504,6 +504,16 @@ def restore_store(repo, upgrade, store_dir, run=None):
                         encoding="utf-8"))
             except json.JSONDecodeError:
                 history = empty_history(repo)
+    if pointer is None:
+        # The release is the source of truth: no pointer there means
+        # an EMPTY store, whatever a cache restore left behind. Wipe
+        # local generation state so a bootstrap cannot trip over stale
+        # cache content (adoption-test finding: cache-restored bundles
+        # from a deleted store made bootstrap refuse to run).
+        shutil.rmtree(store_dir / "generations", ignore_errors=True)
+        (store_dir / "generations").mkdir(parents=True, exist_ok=True)
+        (store_dir / upgrade["pointerFile"]).unlink(missing_ok=True)
+        return None, history
     if pointer:
         wanted = set()
         for entry in pointer.get("generations", []):

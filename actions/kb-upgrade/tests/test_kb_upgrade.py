@@ -163,6 +163,27 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(saved["stage"], "embed")
 
 
+class RestoreStoreTests(unittest.TestCase):
+    def test_no_pointer_in_release_wipes_stale_cache_state(self):
+        upgrade, _ = kb.load_upgrade_config(REAL_CONFIG)
+
+        class FailedRun:
+            returncode = 1
+            stdout = ""
+            stderr = "no release"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "kb-store"
+            (store / "generations").mkdir(parents=True)
+            (store / "generations.json").write_text("{}")
+            (store / "generations" / "gen-0.db").write_text("stale")
+            pointer, _ = kb.restore_store(
+                "org/repo", upgrade, store, run=lambda *a, **k: FailedRun())
+            self.assertIsNone(pointer)
+            self.assertFalse((store / "generations.json").exists())
+            self.assertFalse((store / "generations" / "gen-0.db").exists())
+
+
 class EmbedGuardTests(unittest.TestCase):
     def setUp(self):
         _, self.literals = kb.load_upgrade_config(REAL_CONFIG)
