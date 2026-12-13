@@ -114,7 +114,7 @@ jobs:
       # truth; the action reconciles this dir to the pointer after
       # restoring from the release.
       - name: Restore KB store cache (accelerator)
-        uses: actions/cache@0057852bfaa89a56745cba8cdfd396d9659d10a5 # v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: kb-store
           key: kbgen-${{ github.repository }}-${{ github.run_id }}
