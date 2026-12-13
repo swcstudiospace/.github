@@ -26,6 +26,10 @@ inputs:
     description: "Repository whose KB is upgraded (org/name). Defaults to the calling repository."
     required: false
     default: ""
+  repo_root:
+    description: "Path of the clean repo checkout the updater indexes (checked out at the head SHA, without the workflow's own tool checkouts). Defaults to the calling workspace."
+    required: false
+    default: ""
   base_sha:
     description: "Base of the merged range (push event 'before'). Empty resolves to the stored pointer's head; no pointer means bootstrap."
     required: false
@@ -66,6 +70,7 @@ runs:
       shell: bash
       env:
         KB_REPO: ${{ inputs.repo || github.repository }}
+        KB_REPO_ROOT: ${{ inputs.repo_root || github.workspace }}
         KB_BASE: ${{ inputs.base_sha }}
         KB_HEAD: ${{ inputs.head_sha }}
         KB_CONFIG: ${{ inputs.config_file }}
@@ -75,7 +80,7 @@ runs:
         KB_FILE_ISSUE: ${{ inputs.file_issue }}
       run: |
         set -uo pipefail
-        args=(--repo "$KB_REPO" --repo-root "$GITHUB_WORKSPACE"
+        args=(--repo "$KB_REPO" --repo-root "$KB_REPO_ROOT"
               --config "$KB_CONFIG" --updater-dir "$KB_UPDATER_DIR"
               --work-dir "$KB_WORK_DIR" --result-file "$KB_RESULT_FILE")
         if [ -n "$KB_BASE" ]; then args+=(--base "$KB_BASE"); fi

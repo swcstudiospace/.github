@@ -121,6 +121,19 @@ jobs:
           restore-keys: |
             kbgen-${{ github.repository }}-
 
+      # The updater indexes the tree it is given; the tool checkouts
+      # above (.org-ci, .kb-updater) are untracked neighbours in this
+      # workspace and must NOT enter the corpus (adoption-test finding:
+      # a workspace-root run indexed 3,014 files in a 5-file repo).
+      # Index a clean local clone of the pushed tree instead.
+      - name: Prepare clean repo copy for indexing
+        env:
+          KB_HEAD_SHA: ${{ github.event.after || inputs.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git clone --quiet "$GITHUB_WORKSPACE" "$RUNNER_TEMP/kb-repo-clean"
+          git -C "$RUNNER_TEMP/kb-repo-clean" checkout --quiet "$KB_HEAD_SHA"
+
       - name: KB incremental upgrade
         uses: ./.org-ci/actions/kb-upgrade
         env:
@@ -133,6 +146,7 @@ jobs:
           # TEST-ONLY stub switch: honoured only in scratch repos.
           KB_UPGRADE_EMBED_STUB: ${{ inputs.embed_stub && '1' || vars.KB_UPGRADE_EMBED_STUB }}
         with:
+          repo_root: ${{ runner.temp }}/kb-repo-clean
           base_sha: ${{ github.event.before || inputs.base_sha }}
           head_sha: ${{ github.event.after || inputs.head_sha }}
           config_file: .org-ci/config/tools/kb.json
