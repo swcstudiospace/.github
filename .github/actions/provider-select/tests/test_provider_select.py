@@ -82,6 +82,29 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(r["classification"], "provider-outage")
         self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
 
+    def test_http_status_string_and_garbage_are_safe(self):
+        # F-11 (PR #48): http_status arrives as a string from the action
+        # inputs; a numeric string works, garbage is ignored (no raise)
+        # and classification falls through to the spawn/text rules.
+        r = classify("muse", "permission denied", 1, http_status="403")
+        self.assertEqual(r["classification"], "auth-invalid")
+        r = classify("qwen", "argument list too long", 127, http_status="n/a")
+        self.assertEqual(r["classification"], "provider-outage")
+        self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
+
+    def test_http_status_beats_spawn_shaped_text(self):
+        # F-8/F-12 (PR #42): a result carrying an explicit HTTP status is a
+        # provider response even when its text contains spawn-shaped
+        # phrases; the HTTP map, not the spawn family, decides it.
+        r = classify("muse", "permission denied", 1, http_status=403)
+        self.assertEqual((r["classification"], r["matched_pattern"]), ("auth-invalid", "http-403"))
+        r = classify("openrouter", "argument list too long", 1, http_status=402)
+        self.assertEqual((r["classification"], r["matched_pattern"]), ("usage-exhausted", "http-402"))
+        # Without an HTTP status the E2BIG guard is unchanged.
+        r = classify("qwen", "argument list too long", 127)
+        self.assertEqual(r["classification"], "provider-outage")
+        self.assertTrue(r["matched_pattern"].startswith("spawn-failure:"))
+
     def test_openrouter_http_signals(self):
         self.assertEqual(classify("openrouter", "", 1, http_status=402)["classification"], "usage-exhausted")
         self.assertEqual(classify("openrouter", "", 1, http_status=429)["classification"], "usage-exhausted")
@@ -143,6 +166,25 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(d["payload"], {"size_bytes": 216257, "channel": "stdin"})
         self.assertEqual(d["evidence"][0]["payload_size_bytes"], 216257)
         self.assertEqual(d["evidence"][0]["payload_channel"], "stdin")
+
+    def test_payload_channel_only_records_no_null_size(self):
+        # F-9 (PR #42): enrich() must not write payload_size_bytes: null
+        # when only the channel was supplied.
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                           "PAYLOAD_CHANNEL": "file"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["payload"], {"channel": "file"})
+        self.assertEqual(d["evidence"][0]["payload_channel"], "file")
+        self.assertNotIn("payload_size_bytes", d["evidence"][0])
+
+    def test_non_numeric_payload_size_is_dropped(self):
+        # F-9 (PR #42): a non-numeric size is stored nowhere, not as a
+        # raw string in the payload block or any evidence entry.
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                           "PAYLOAD_SIZE_BYTES": "huge", "PAYLOAD_CHANNEL": "stdin"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["payload"], {"channel": "stdin", "size_bytes_invalid": "huge"})
+        self.assertNotIn("payload_size_bytes", d["evidence"][0])
 
     def test_override_requires_admin(self):
         p, _ = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "write", "ACTOR": "someone"})

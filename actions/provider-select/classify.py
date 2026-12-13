@@ -10,10 +10,12 @@ Classifies one provider probe / invocation result into exactly one of:
   provider-outage       retry once with backoff, then fail loudly
   malformed-output      retry once with backoff, then fail loudly
 
-Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127 launch failures) are
-checked before everything else and always classify as provider-outage --
-a local launch failure is not a provider response and must never be read
-as usage-exhaustion, even if its text contains quota wording.
+Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127 launch failures)
+classify as provider-outage -- a local launch failure is not a provider
+response and must never be read as usage-exhaustion, even if its text
+contains quota wording. Ordering: an explicit HTTP status is checked
+first (F-8/F-12) because it proves a provider responded; spawn failures
+never carry one. The spawn family is checked before all text patterns.
 
 Conservative rule (programme requirement): an unknown / unmatched failure
 is NEVER usage-exhausted. Unmatched output that looks like text the
@@ -110,12 +112,28 @@ HTTP_MAP = {402: "usage-exhausted", 429: "usage-exhausted",
 
 def classify(provider, text, exit_code=0, http_status=None):
     low = (text or "").lower()
+    # HTTP status wins over spawn patterns (F-8/F-12, PR #42): an explicit
+    # HTTP status is proof a provider actually responded, and a genuine
+    # provider response may legitimately contain spawn-shaped phrases
+    # ("permission denied", "no such file or directory"). A local spawn
+    # failure never carries an HTTP status, so checking the HTTP map first
+    # cannot weaken the E2BIG guard below.
+    # http_status is a TRANSPORT-supplied value in this codebase (the
+    # composite action's *_http_status inputs, set by the caller workflow
+    # from the HTTP response), never parsed out of provider text. Coerce
+    # defensively (F-11): a non-numeric status is ignored, not raised on.
+    status = None
+    if http_status is not None:
+        try:
+            status = int(http_status)
+        except (TypeError, ValueError):
+            status = None
+    if status is not None and status in HTTP_MAP:
+        cls = HTTP_MAP[status]
+        return result(provider, cls, f"http-{status}", text)
     kind = spawn_failure(low, exit_code)
     if kind is not None:
         return result(provider, "provider-outage", f"spawn-failure:{kind}", text)
-    if http_status is not None and int(http_status) in HTTP_MAP:
-        cls = HTTP_MAP[int(http_status)]
-        return result(provider, cls, f"http-{http_status}", text)
     if exit_code == 0 and not low.strip():
         return result(provider, "ok", "exit-0-empty", text)
     for cls, pats in PATTERNS:
