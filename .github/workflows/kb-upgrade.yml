@@ -1,0 +1,139 @@
+# KB Upgrade caller (KB programme Phase C, SPE-48000): on every push
+# to main (i.e. every merged PR), upgrade this repo's main-branch KB
+# index by one incremental generation via the org kb-upgrade action
+# and the pinned updater core from swcstudiospace/ultrathink.
+#
+# Template law - caller-policy compliance deltas (do NOT revert on sync):
+# (1) Top-level permissions are exactly {contents: read}; the store's
+#     write grants (contents: write for release assets, issues: write
+#     for the failure tracking issue) sit at job level.
+# (2) Job timeout-minutes is 60 (a generation-0 bootstrap is a full
+#     build; ~21 min at the ultrathink corpus size, FORENSIC-KB s3).
+# (3) Concurrency is per-repo with cancel-in-progress FALSE: merges
+#     queue, they never race to publish competing generations (n3).
+# (4) Steps open with a plain actions/checkout (fetch-depth 0), then a
+#     host-facts step running scripts/ci_host_facts.sh when present.
+#
+# This workflow runs on push, AFTER the merge has landed: a failed
+# upgrade can never block or revert a merge. Failures are visible on
+# three surfaces (red run, tracking issue, pointer-history entry).
+#
+# HONEST CONSTRAINT (SPE-48135): the production embed endpoint is
+# VPS-loopback TEI, unreachable from a hosted runner. Until a
+# runner-reachable embedding path exists, runs fail VISIBLY at the
+# embed step (KB_EMBED_UNREACHABLE). The endpoint value comes from the
+# repo variable named by config literals.embedUrlEnv
+# (ULTRATHINK_SUBSTRATE_EMBED_URL) - unset today, by design. The
+# TEST-ONLY embed stub activates only via the KB_UPGRADE_EMBED_STUB
+# repo variable / dispatch input and is refused by the action for any
+# repo whose name does not contain "scratch".
+name: KB Upgrade
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "Base of the range (empty: stored pointer's head, or bootstrap)"
+        required: false
+        type: string
+      head_sha:
+        description: "Head of the range (empty: this ref's HEAD)"
+        required: false
+        type: string
+      embed_stub:
+        description: "TEST-ONLY embed stub (scratch adoption repos only; refused elsewhere)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kb-upgrade-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  kb-upgrade:
+    name: KB incremental upgrade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+    env:
+      # Pinned org CI source (this repo): the commit whose
+      # actions/kb-upgrade + config/ this caller runs. Bump
+      # deliberately, like REVIEWER_REF, on template sync.
+      ORG_CI_REF: "__ORG_CI_REF__"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Host facts
+        if: hashFiles('scripts/ci_host_facts.sh') != ''
+        run: scripts/ci_host_facts.sh
+
+      - name: Checkout org CI home (kb-upgrade action + kb config)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: swcstudiospace/.github
+          ref: ${{ env.ORG_CI_REF }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Resolve updater pin from kb config
+        id: updater
+        run: |
+          set -euo pipefail
+          ref="$(python3 -c 'import json; print(json.load(open(".org-ci/config/tools/kb.json"))["literals"]["upgrade"]["updaterRef"])')"
+          repo="$(python3 -c 'import json; print(json.load(open(".org-ci/config/tools/kb.json"))["literals"]["upgrade"]["updaterRepo"])')"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout updater core (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.updater.outputs.repo }}
+          ref: ${{ steps.updater.outputs.ref }}
+          path: .kb-updater
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.0"
+
+      - name: Install updater dependencies
+        working-directory: .kb-updater
+        run: bun install --frozen-lockfile
+
+      # Accelerator only (plan n3): the release store is the source of
+      # truth; the action reconciles this dir to the pointer after
+      # restoring from the release.
+      - name: Restore KB store cache (accelerator)
+        uses: actions/cache@0057852bfaa89a56745cba8cdfd396d9659d10a5 # v4
+        with:
+          path: kb-store
+          key: kbgen-${{ github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            kbgen-${{ github.repository }}-
+
+      - name: KB incremental upgrade
+        uses: ./.org-ci/actions/kb-upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The embed endpoint VALUE, from the repo variable of the
+          # name config gives (literals.embedUrlEnv). Unset until
+          # SPE-48135 provides a runner-reachable endpoint - runs then
+          # fail visibly at the embed step, by design.
+          ULTRATHINK_SUBSTRATE_EMBED_URL: ${{ vars.ULTRATHINK_SUBSTRATE_EMBED_URL }}
+          # TEST-ONLY stub switch: honoured only in scratch repos.
+          KB_UPGRADE_EMBED_STUB: ${{ inputs.embed_stub && '1' || vars.KB_UPGRADE_EMBED_STUB }}
+        with:
+          base_sha: ${{ github.event.before || inputs.base_sha }}
+          head_sha: ${{ github.event.after || inputs.head_sha }}
+          config_file: .org-ci/config/tools/kb.json
+          updater_dir: .kb-updater

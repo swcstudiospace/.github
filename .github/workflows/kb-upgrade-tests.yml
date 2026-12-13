@@ -1,0 +1,32 @@
+name: KB-upgrade tests
+
+# Runs the kb-upgrade action's unit tests whenever the action, the kb
+# config fragment or the caller workflow changes. Added with KB
+# programme Phase C (SPE-48000).
+
+on:
+  pull_request:
+    paths:
+      - "actions/kb-upgrade/**"
+      - "config/tools/kb.json"
+      - ".github/workflows/kb-upgrade.yml"
+      - "workflow-templates/kb-upgrade.yml"
+      - ".github/workflows/kb-upgrade-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "actions/kb-upgrade/**"
+      - "config/tools/kb.json"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run kb-upgrade tests
+        run: python3 -m unittest discover -s actions/kb-upgrade/tests -v

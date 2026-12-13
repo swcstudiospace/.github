@@ -1,0 +1,92 @@
+name: KB upgrade (incremental, on merge to main)
+description: >-
+  Upgrade the calling repo's main-branch KB index incrementally after a
+  merge to main (KB programme Phase C, SPE-48000): restore the current
+  generation from the repo's kb-generations release store, derive the
+  changed set from the git range diff (cross-checked against the GitHub
+  compare API; git wins on mismatch), run the pinned updater core from
+  swcstudiospace/ultrathink (PR #508's `gen apply` / `gen bootstrap`),
+  publish the new generation as immutable release assets, replace the
+  pointer JSON (the only mutable artefact), and verify the published
+  bundle's hash — quarantining and reverting the pointer on mismatch.
+  All behaviour literals (participation, oversize threshold,
+  reconciliation cadence, retention, store names, updater pin) come
+  from config/tools/kb.json in the org checkout — zero defaults here.
+  HONEST CONSTRAINT (SPE-48135): the production embed endpoint is
+  VPS-loopback TEI, unreachable from a hosted runner; until a
+  runner-reachable path exists, production runs fail VISIBLY at the
+  embed step with KB_EMBED_UNREACHABLE on all three failure surfaces
+  (red run, tracking issue, pointer-history entry). A TEST-ONLY embed
+  stub exists for the scratch adoption repo and is refused anywhere
+  else (KB_STUB_FORBIDDEN). No subscription-LLM endpoint is ever
+  substituted. A failed upgrade never blocks or reverts the merge:
+  the caller workflow runs on push, after the merge has landed.
+inputs:
+  repo:
+    description: "Repository whose KB is upgraded (org/name). Defaults to the calling repository."
+    required: false
+    default: ""
+  base_sha:
+    description: "Base of the merged range (push event 'before'). Empty resolves to the stored pointer's head; no pointer means bootstrap."
+    required: false
+    default: ""
+  head_sha:
+    description: "Head of the merged range (push event 'after'). Empty resolves to the checkout's HEAD."
+    required: false
+    default: ""
+  config_file:
+    description: "Path to config/tools/kb.json (in the org checkout)."
+    required: true
+  updater_dir:
+    description: "Path to the pinned checkout of the updater repo (config literals.upgrade.updaterRepo @ updaterRef)."
+    required: true
+  work_dir:
+    description: "Local store working directory (release restore + generation staging)."
+    required: false
+    default: "kb-store"
+  result_file:
+    description: "Path of the JSON result file written for every run."
+    required: false
+    default: "kb-upgrade-result.json"
+  file_issue:
+    description: "When 'true', open or comment the rolling tracking issue on failure."
+    required: false
+    default: "true"
+outputs:
+  outcome:
+    description: "published | failed | quarantined | not-participating"
+    value: ${{ steps.upgrade.outputs.outcome }}
+  generation:
+    description: "Published generation number (empty unless outcome is published)."
+    value: ${{ steps.upgrade.outputs.generation }}
+runs:
+  using: composite
+  steps:
+    - id: upgrade
+      shell: bash
+      env:
+        KB_REPO: ${{ inputs.repo || github.repository }}
+        KB_BASE: ${{ inputs.base_sha }}
+        KB_HEAD: ${{ inputs.head_sha }}
+        KB_CONFIG: ${{ inputs.config_file }}
+        KB_UPDATER_DIR: ${{ inputs.updater_dir }}
+        KB_WORK_DIR: ${{ inputs.work_dir }}
+        KB_RESULT_FILE: ${{ inputs.result_file }}
+        KB_FILE_ISSUE: ${{ inputs.file_issue }}
+      run: |
+        set -uo pipefail
+        args=(--repo "$KB_REPO" --repo-root "$GITHUB_WORKSPACE"
+              --config "$KB_CONFIG" --updater-dir "$KB_UPDATER_DIR"
+              --work-dir "$KB_WORK_DIR" --result-file "$KB_RESULT_FILE")
+        if [ -n "$KB_BASE" ]; then args+=(--base "$KB_BASE"); fi
+        if [ -n "$KB_HEAD" ]; then args+=(--head "$KB_HEAD"); fi
+        if [ "$KB_FILE_ISSUE" = "true" ]; then args+=(--file-issue); fi
+        python3 "${{ github.action_path }}/kb_upgrade.py" "${args[@]}"
+        code=$?
+        if [ -f "$KB_RESULT_FILE" ]; then
+          outcome="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("outcome",""))' "$KB_RESULT_FILE")"
+          generation="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("generation",""))' "$KB_RESULT_FILE")"
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "generation=$generation" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$code"
