@@ -67,7 +67,7 @@ jobs:
       # Pinned org CI source (this repo): the commit whose
       # actions/kb-upgrade + config/ this caller runs. Bump
       # deliberately, like REVIEWER_REF, on template sync.
-      ORG_CI_REF: "aa0a0210a0b45944d64420c81acd2f0904f09a45"
+      ORG_CI_REF: "7de87098626169117c3922318fbca83ae365901c"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
