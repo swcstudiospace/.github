@@ -83,3 +83,11 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - PR #51 is on hold: no merge until a person reviews the bot commits and the Muse driver defect is fixed.
 - The provider-select actor change is approved (Q5). Scope and breaking-change defaults are confirmed (Q1, Q2). Concurrency is applied to the three PR-triggered workflows (Q8).
 - Still open: Q9 (dedupe), Q10 (zizmor and gitleaks), O1 (three-bot budget and opt-outs), O2 (required check; main has no protection).
+
+## Run 5 (2026-12-16, poteto pass 5)
+
+- Scans run: zizmor 1.33.1 (83 active, all on code already on `main`) and gitleaks 8.30.1 (clean). See `baseline/scans.md`.
+- Toolkit spec checked against the repository (V1 to V4): diagrams, component pages, catalogue rows, runbook risks and front door present. One stale catalogue row fixed (provider-select).
+- Ship status: the GSD phase-count gap no longer appears. Current gap: the OpenRouter credit is exhausted, so the judge is unavailable (advisory).
+- PR #51 stays on hold. Its head on origin is 6f7b73b. Local commits after it are not pushed.
+- Decisions H-A to H-E are pending in `HITL-LOG.md`.

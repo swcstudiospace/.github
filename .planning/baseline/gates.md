@@ -43,3 +43,10 @@ Every row is an observed result from this run. "NOT RUN" means the gate did not 
 
 - setup-core allowlist corrected from swcstudiospace/core (no omp-plugin tree) to swcstudiospace/gsd-pstack. The four entry points (registry/tools.json, scripts/runner.py, memory_bridge.py, ralph_milestone.py) exist there.
 - Gates on the final head: provider-select 54 and 54 OK; setup-core 7 OK; policy checks 6 OK; copy sync 23 files; SHA pins 54 files; workflow hardening 39 workflows; Red Team enforce 8/8; check-yaml 0 failing.
+
+## Update 2026-12-16 (poteto pass 5)
+
+- zizmor 1.33.1: RUN (was NOT RUN). 83 active findings, all on code already on `main`. See `scans.md`.
+- gitleaks 8.30.1: RUN (was NOT RUN). 0 findings on the working tree and across 32 commits.
+- Toolkit generator checks (fit, margin, overlap, XML) are present in `profile/diagrams/make_diagrams.mjs` and `svg_kit.mjs`.
+- No code changed in this pass; the docs and planning files changed. The gates recorded above at 6f7b73b still describe the code.

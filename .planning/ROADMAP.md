@@ -87,3 +87,18 @@ Phases for the remaining work. Status is the state on PR #51 head afc63c4, not a
 ### Phase 8: Integration, milestone audit, complete and cleanup
 **Goal:** STATE and ROADMAP reflect true progress; audit, complete and cleanup done.
 **Status:** not started. Blocked by Phases 4 to 7 open items and by HITL answers.
+
+## Run 5 update (2026-12-16, poteto pass 5)
+
+This update supersedes the Run 4 table for the phases listed.
+
+| Phase | Status |
+| --- | --- |
+| 1. Discovery and ground truth | done: baseline recorded; required checks read with admin evidence (`baseline/required-checks.md`) |
+| 2. Inventory | done: per-file CSV `baseline/inventory.csv` (54 rows) from `baseline/inventory_csv.py`; INVENTORY counts corrected |
+| 3. Tracker mapping | done: n1 closures and toolkit supersession recorded; host-only sync items in SYNC-QUEUE |
+| 4. Actions upgrade | partial: provider-select, setup-core and concurrency on the PR workflows done. Open: Q8 for four PR-triggered templates; per-action tests for the other seven composites (decision H-C) |
+| 5. Diagrams and docs | toolkit scope content verified (V1 to V4): 12 SVGs, 9 pages, catalogue rows, runbook risks, front door. Open: diagrams for composites and workflows (decision H-C) |
+| 6. Critique and HITL batch | partial: decisions H-A to H-E pending in `HITL-LOG.md` |
+| 7. Verification gates | done for evidence: zizmor and gitleaks run (`baseline/scans.md`). Q10 open (H-D) |
+| 8. Integration, milestone audit, complete, cleanup | not started: blocked by H-A to H-E, the hold on PR #51, and the exhausted OpenRouter credit (judge unavailable). The complete step is irreversible |

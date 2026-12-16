@@ -30,3 +30,17 @@ BLOCKING items pause only the work they affect. Defaults applied are reversible.
 - Scope and breaking changes (Q1, Q2): confirm. This repository only; no breaking changes except Q5.
 - Workflow concurrency (Q8): PR-triggered workflows only, cancel-in-progress only for pull_request events. Applied to provider-select-tests, red-team and validate. The review gate (muse-review.yml) is excluded because cancelling its runs would change the gate.
 - Still open: Q9 (dedupe), Q10 (zizmor and gitleaks), O1 (three-bot budget and opt-outs), O2 (required check: main has no protection to attach it to).
+
+## Open decisions, 2026-12-16 (poteto pass 5)
+
+Recommendations, not applied. Status PENDING owner for every row.
+
+| ID | Question | Options | Recommended |
+| --- | --- | --- | --- |
+| H-A | Bot loop on PR #51 (merge blocker). At the pinned reviewer commit 290ceaff the fix push runs inside the loop (`src/ship/muse-ci.ts:887`), the verdict posts after the loop (`:929`), and the concurrency group cancels the pushing run. | (1) gate: `cancel-in-progress: false` on `muse-review.yml`, its template and its reusable copy; (2) driver change in claude-ultrathink, which cannot reach PR #51 until `REVIEWER_REF` is bumped (O1 blocks that); (3) keep the hold | (1). The loop then runs to convergence, so the owner reviews the final commits |
+| H-B | Concurrency on the four PR-triggered caller templates (`ci-standard`, `detection-pipeline`, `muse-triage`, `red-team`) | (1) add, with `cancel-in-progress` only on `pull_request`; (2) leave consumers unchanged | (1) |
+| H-C | Scope of P4 and P5: diagrams and tests beyond the toolkit spec | (1) toolkit scope as written: seven named components, no composite or workflow diagrams, no tests for the seven untouched composites; (2) expand to nine composites and 39 workflows, plus tests | (1). Option 2 is a separate milestone |
+| H-D | Q10: zizmor and gitleaks in CI | (1) follow-up PR, both report-only and not required; (2) gitleaks blocking now, zizmor report-only; (3) defer | (1) |
+| H-E | install-omp-cli pinning (toolkit open risk 1): the installer script is fetched unpinned from omp.sh | (1) keep as a documented open risk; (2) vendor the installer with a digest; (3) download the pinned release asset with a digest | (1) for this PR |
+
+Not decided here, owner or admin actions: O1 (three-bot budget and opt-outs, blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (the judge is unavailable; the ship gate is advisory), and the hold on PR #51.
