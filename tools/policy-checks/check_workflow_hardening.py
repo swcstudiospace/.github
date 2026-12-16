@@ -30,6 +30,10 @@ from pathlib import Path
 MAX_TIMEOUT = 120
 SCAN_GLOBS = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
 FORK_GUARD = "head.repo.full_name == github.repository"
+# A job that runs ONLY for fork PRs and fails closed (e.g. to give a required
+# check a failing twin of its same-repo job). It must touch no secrets and
+# check out nothing.
+FORK_ONLY = "head.repo.full_name != github.repository"
 
 
 def split_jobs(lines):
@@ -154,6 +158,9 @@ def check_file(path: Path):
                             else:
                                 break
                         if FORK_GUARD in expr:
+                            return True
+                        if FORK_ONLY in expr and "secrets." not in body \
+                                and "actions/checkout" not in body:
                             return True
                 return False
             if not _if_has_guard(job_lines):

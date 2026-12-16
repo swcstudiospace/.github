@@ -33,6 +33,21 @@ modules) at the pinned `REVIEWER_REF`.
   run fails — fail-open means fallback absence never breaks a run Muse
   could have served, not that a review is skipped.
 
+## Split trigger policy (HITL H2, 2026-12-14)
+
+The original decision above (any transport failure falls through)
+is **superseded for the merge-gate lane only** and reconciled with
+the `provider-select` exhaustion-only contract:
+
+| Lane | Advance rule | On auth/outage/malformed |
+| --- | --- | --- |
+| Merge gate (this driver) | Usage exhaustion only, via `provider-select` selection file | Retry once, then fail loudly — no silent downgrade of the gate |
+| Advisory (triage, digest, non-gating review) | Any transport error, sticky per run | Falls through Muse → Qwen → OpenRouter |
+
+All-exhausted at the gate fails closed: no review, no merge.
+Review mode is ordered fallback (U5), not a sequential panel.
+Activation: `docs/three-bot-activation.md`.
+
 ## Swapping the OpenRouter model
 
 Three ways, highest precedence first:

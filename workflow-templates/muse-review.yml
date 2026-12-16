@@ -343,8 +343,9 @@ jobs:
           MUSE_BOT_APP_ID: ${{ secrets.MUSE_BOT_APP_ID }}
           MUSE_BOT_PRIVATE_KEY: ${{ secrets.MUSE_BOT_PRIVATE_KEY }}
           # Three-bot review hierarchy (swcstudiospace/.github
-          # docs/three-bot-review.md): Muse > Qwen > OpenRouter; any
-          # transport failure falls through, sticky per run. Inert until
+          # docs/three-bot-review.md): Muse > Qwen > OpenRouter; ordered
+          # fallback, sticky per run; gate lane advances on usage
+          # exhaustion only (docs/three-bot-activation.md). Inert until
           # REVIEWER_REF points at a driver commit that reads these.
           # QWEN_AUTH_JSON is consumed by its own install step above.
           ULTRATHINK_REVIEW_HIERARCHY: "on"

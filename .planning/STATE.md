@@ -1,0 +1,71 @@
+# State
+
+## Position
+
+Milestone: **Code Actions Expansion — 3-Bot Review, Detection-as-Code,
+Red Team CI/CD** (extends Linear P-SPE-15; Ultrathink graph
+`ut-138515c6d5-13da9184`, SPE-48827…48884). All 6 GSD phases built
+locally 2026-12-14 (Poteto `execute-wave` inline — sandbox has no
+task dispatch/git/gh/python and cannot read the Ultrathink
+stateFile: `Permission denied`). Uplift clarifications resolved same
+day (register U1–U5). Phase states: 01–05 *built locally, awaiting
+ship PR*; 06 *packet ready* (`.planning/HANDOFF.md`):
+kickoff → Step 2 verify → branch/commits → trackers link/close →
+**ultrathink-ship** → U4 enforce flip inside the PR. Nothing is
+merged; nothing below claims otherwise.
+
+## U-decisions binding the ship (2026-12-14)
+
+- **U1** Production diffs to Qwen/OpenRouter authorised for all
+  in-scope repos — activation gated on the §0 record in
+  `docs/three-bot-activation.md` (budget/opt-outs/terms to fill; O1).
+- **U2** `.planning` + merged git are truth; Linear tracks, Notion
+  mirrors; SPE graph linked, zero duplicates.
+- **U3** Red Team passive fixtures only (no active simulations).
+- **U4** Enforce in this ship: report→enforce flip **inside the PR**
+  after first green 8/8 + green enforce dispatch (handoff §5b);
+  supersedes H3's one-week L1 wait, lowers no standard.
+- **U5** Ordered fallback review (not sequential panel); planner
+  panel/aggregator assumption superseded.
+
+## Proof levels (precise)
+
+- **Detector logic: proven in-sandbox.** Inline-identical copy of
+  shipped detectors over shipped fixtures' trigger lines
+  (grep-verbatim bytes): **8/8 CAUGHT, exit 0**. Caveat: sandbox uid
+  cannot read realm-written `0600` files, so `node red-team.mjs`
+  first executes at handoff Step 2 / CI. Bytes: `red-team.mjs`
+  `f368962c3718b644…`, `red-team.cases.json` `6a969f35b5d1f862…`.
+- **New workflows: static-proven** (grep over shipped bytes: SHA
+  pins, fork guards, timeouts, read-only top-level). Python guards +
+  actionlint prove host/CI. JSON parse rides Step 2 (same `0600`
+  limit).
+- **Three-bot hierarchy: inert** until ultrathink driver +
+  `REVIEWER_REF` train (activation runbook; needs O1 record).
+- **Discovery gaps open:** SPE-48839 (`gh api` protection/rules,
+  secret-name list) and PR #49 collision check (O5) — handoff
+  Step 0/2 commands recorded; UNVERIFIED until run host-side.
+
+## Engineering principles applied (Poteto)
+
+*Smallest change* (no new reviewer/panel; additive validate job) ·
+*name the data shape first* (cases + pack schemas before runners) ·
+*deletion before addition* (no FUNDING.yml, no duplicate
+ci-quality/ci-security files — existing standards reused) ·
+*prove against the real artifact* (grep-verbatim bytes into the
+harness; every sandbox-unprovable claim relabelled host/CI proof).
+
+## Open gates (register O1–O5)
+
+O1 activation §0 values · O2 admin required-check application ·
+O3 settings baseline adoption §14.5 (report-only stands) ·
+O4 detections visibility · O5 PR #49 collision check. Post-ship
+trains: driver+REF bumps, detections D1/D2, org rollout wave (§5b.5).
+Milestone audit/complete/cleanup only after ship + trains recorded.
+
+## U4 flip evidence (2026-12-16, PR #50)
+
+- Report 8/8 on a real runner: run 49782816049 (`pull_request`).
+- Enforce dispatch green on the PR head: run 49784302403.
+- Flip commit: `validate.yml` job `Red Team` runs `--mode enforce`; template default `enforce`.
+- **Enforcing job, not yet required:** the admin adds `Red Team` to branch protection after merge (O2).

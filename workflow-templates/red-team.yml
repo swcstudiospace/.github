@@ -1,0 +1,25 @@
+# Red Team caller (org template): runs the org Red Team CI/CD pack
+# (inert adversarial fixtures that must be caught by the CI/CD guards)
+# in enforce mode: a missed attack fails the job. Make it a required check
+# once your repo meets the adoption criteria in
+# swcstudiospace/.github docs/red-team.md. Callers pin the org reusable
+# by full SHA (org policy) - set the placeholder below to the current
+# org-ci release SHA when adopting.
+name: Red Team
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  red-team:
+    uses: swcstudiospace/.github/.github/workflows/red-team.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    with:
+      mode: "enforce" # "report" is visibility-only and never fails on a miss.
