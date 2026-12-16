@@ -27,3 +27,8 @@ contract in `docs/three-bot-*.md` for the ultrathink driver. Pilot =
 this repo (already runs Muse Review); “20 pilot PRs” evidence bar
 is superseded for Red Team timing by U4, and remains the bar before
 any *new* gate beyond this pack becomes required org-wide.
+
+## Closeout 2026-12-16
+
+- n1 (SPE-48827): SPE-48834, 48835, 48836, 48837, 48838, 48839, 48840 and 48841 set to Done in Linear. The eight Notion step rows set to Done with a Completed date. The parent stays open until the expansion ship completes.
+- SPE-48839 (step 7) closed with the protection evidence in .planning/baseline/required-checks.md. The token has admin, so the 404 is an absence answer.

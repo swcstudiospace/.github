@@ -13,3 +13,9 @@
 - Done: item 1 (Notion Task Checks set to Blocked), item 2 (Linear SPE-48827 comment posted).
 - Done: six Linear nodes set to In Progress (SPE-50942, 50943, 50944, 50947, 50948, 50949).
 - Still queued: items 3, 4 and 5 above.
+
+## Status update 2026-12-16 (sync pass)
+
+- Done: item 1 (Notion Task Checks set to Blocked), item 2 (SPE-48827 comment), item 3 (n1 closures, all eight), item 4 (SPE-48839 closed with protection evidence).
+- Superseded: item 5 (toolkit rows). Covered by SPE-50945 and SPE-50946; no duplicate issues.
+- Host-only, not a tracker action: first setup-core run on a scratch repository (toolkit handoff step).

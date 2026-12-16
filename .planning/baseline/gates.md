@@ -38,3 +38,8 @@ Every row is an observed result from this run. "NOT RUN" means the gate did not 
 - Red Team enforce: 8/8. --check-yaml over workflows and templates: 0 failing.
 - actionlint on the three changed workflows: no findings other than the known workflow_repository and workflow_sha false positives.
 - Muse Review: no verdict. Runs cancelled by the orchestrator to stop the fix loop: 49809844701, 49810480198, 49811519604, 49811969029. The PR is on hold (HITL-LOG).
+
+## Update 2026-12-16 (setup-core correction)
+
+- setup-core allowlist corrected from swcstudiospace/core (no omp-plugin tree) to swcstudiospace/gsd-pstack. The four entry points (registry/tools.json, scripts/runner.py, memory_bridge.py, ralph_milestone.py) exist there.
+- Gates on the final head: provider-select 54 and 54 OK; setup-core 7 OK; policy checks 6 OK; copy sync 23 files; SHA pins 54 files; workflow hardening 39 workflows; Red Team enforce 8/8; check-yaml 0 failing.

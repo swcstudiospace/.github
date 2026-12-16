@@ -32,3 +32,7 @@ Provenance tags: FETCHED = read through the tracker tool in this run. PLANNER = 
 
 - Not created as Linear issues. The payload asks for new parent issues, but row creation belongs to ultrathink-kickoff, and creating them here would duplicate graph rows. Left for kickoff.
 - Commit messages on PR #51 cite SPE-49807 and SPE-49806. Those identifiers belong to a different graph (ut-5140ca9366-c471d2b3). Those citations are wrong. The PR body corrects them. History is not rewritten.
+
+## Sync pass 2026-12-16
+
+- Toolkit payload phases 7 to 10 (.gsd/toolkit-trackers.json) are superseded. Their content is the current graph's n4 (SPE-50945, Actions) and n5 (SPE-50946, diagrams and docs), which already exist with sub-issues. No new Linear parents were created, to avoid duplicates. Row creation stays with ultrathink-kickoff.
