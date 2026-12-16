@@ -25,7 +25,7 @@ inputs:
     required: false
     default: ""
   actor:
-    description: "Actor to check against the repo-admin gate for force_provider. Defaults to the workflow's triggering actor (github.actor)."
+    description: "Deprecated and ignored. The repo-admin gate always checks the workflow's triggering actor (github.actor); a caller-supplied value is never used."
     required: false
     default: ""
   provider_order:
@@ -100,7 +100,7 @@ runs:
       shell: bash
       env:
         FORCE_PROVIDER: ${{ inputs.force_provider }}
-        ACTOR: ${{ inputs.actor || github.actor }}
+        ACTOR: ${{ github.actor }}
         REPOSITORY: ${{ github.repository }}
         PROVIDER_ORDER: ${{ inputs.provider_order }}
         BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}

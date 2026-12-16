@@ -124,12 +124,16 @@ def run_select(env_extra):
         # `gh api .../permission`; this fake gh is that API's stand-in.
         # FAKE_GH_PERMISSION (or legacy ACTOR_PERMISSION in older cases,
         # translated here into the fake's answer only) sets its reply.
-        gh.write_text("#!/bin/sh\necho \"${FAKE_GH_PERMISSION:-write}\"\n")
+        # FAKE_GH_EXIT=1 simulates gh unavailable/non-zero exit.
+        # Default reply discriminates by actor in the URL: boss=admin, else write.
+        gh.write_text("#!/bin/sh\nif [ -n \"${FAKE_GH_EXIT:-}\" ]; then exit \"$FAKE_GH_EXIT\"; fi\ncase \"$*\" in *\"/collaborators/boss/permission\"*) echo \"${FAKE_GH_PERMISSION:-admin}\";; *) echo \"${FAKE_GH_PERMISSION:-write}\";; esac\n")
         gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
                "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
                "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
                "REPOSITORY": "swcstudiospace/.github", **env_extra}
+        if "GITHUB_ACTOR" not in env_extra:
+            env.pop("GITHUB_ACTOR", None)  # trusted actor only when a case sets it
         if "FAKE_GH_PERMISSION" not in env_extra and env_extra.get("ACTOR_PERMISSION"):
             env["FAKE_GH_PERMISSION"] = env_extra["ACTOR_PERMISSION"]
         for k, v in env_extra.items():  # None means explicitly unset
@@ -300,6 +304,35 @@ class AdminGateTrustTests(unittest.TestCase):
                            "FAKE_GH_PERMISSION": "admin", "ACTOR": "boss"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(d["override"]["used"])
+        # gh unavailable (non-zero exit) fails closed despite claimed admin.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_EXIT": "1", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+
+    def test_github_actor_wins_over_caller_supplied_actor(self):
+        # F-2: naming an admin in ACTOR must not pass when the trusted
+        # GITHUB_ACTOR is not an admin (fake gh: boss=admin, else write).
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                           "GITHUB_ACTOR": "someone"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "someone",
+                           "GITHUB_ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+
+    def test_forced_and_actor_newlines_cannot_forge_workflow_command(self):
+        # F-3: raw forced/actor values must not break out of ::error:: lines.
+        p, d = run_select({"FORCE_PROVIDER": "qwen\n::error::forged", "ACTOR": "boss",
+                           "GITHUB_ACTOR": "boss", "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "eve\n::error::forged",
+                           "GITHUB_ACTOR": "eve\n::error::forged", "FAKE_GH_PERMISSION": "write"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        self.assertEqual(len([ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]), 1, p.stderr)
 
     def test_provider_order_newline_cannot_forge_workflow_command(self):
         # F-4: raw provider_order must not break out of the ::error:: line.
@@ -340,10 +373,6 @@ class CompositeWiringTests(unittest.TestCase):
         self.assertEqual((d["provider"], d["reason"]), ("muse", "available"))
 
     def test_explicit_empty_through_composite_fails_closed(self):
-        # The env wiring has no `||` fallback that could reapply a default
-        # for an explicitly empty caller value; empty must reach the
-        # script as "" and fail closed, while unset (None, direct-script
-        # use only) still means the default.
         self.assertEqual(self._order_env_expr(), "${{ inputs.provider_order }}")
         p, d = run_select({"PROVIDER_ORDER": ""})
         self.assertEqual(p.returncode, 2, p.stderr)
@@ -356,6 +385,12 @@ class CompositeWiringTests(unittest.TestCase):
     def test_composite_wires_no_actor_permission(self):
         self.assertNotIn("actor_permission", self.yml)
         self.assertNotIn("ACTOR_PERMISSION", self.yml)
+
+    def test_composite_wires_actor_to_github_actor_only(self):
+        m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ github.actor }}")
+        self.assertNotIn("inputs.actor", self.yml)
 
 
 if __name__ == "__main__":

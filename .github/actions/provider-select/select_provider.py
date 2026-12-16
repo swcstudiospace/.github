@@ -157,8 +157,10 @@ def main():
                 out["payload_channel"] = payload["channel"]
             return out
         return entry
-    # GitHub context fallbacks for actor/repository.
-    cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
+    # Trusted GitHub context wins for actor: GITHUB_ACTOR is set by the
+    # runner to the triggering actor, so a caller-supplied ACTOR value
+    # naming another (e.g. admin) user can never pass the admin gate.
+    cfg["actor"] = env("GITHUB_ACTOR") or cfg["actor"]
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
     # Single source for provider_order: cfg carries the raw env value
     # (None when unset) so unset (-> default order) stays distinguishable
@@ -214,29 +216,29 @@ def main():
     if order != DEFAULT_ORDER.split(","):
         ok, detail = check_admin(cfg)
         if not ok:
-            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default hierarchy '{DEFAULT_ORDER}'; "
-                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {detail}).", file=sys.stderr)
+            print(f"::error::provider-select: provider_order '{escape_workflow_value(','.join(order))}' deviates from the default hierarchy '{escape_workflow_value(DEFAULT_ORDER)}'; "
+                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {escape_workflow_value(detail)}).", file=sys.stderr)
             return 2
         order_gate_detail = detail
-        print(f"::notice::provider-select: non-default provider_order '{','.join(order)}' "
-              f"approved by repo admin ({detail}).")
+        print(f"::notice::provider-select: non-default provider_order '{escape_workflow_value(','.join(order))}' "
+              f"approved by repo admin ({escape_workflow_value(detail)}).")
 
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
         if forced not in order:
-            print(f"::error::force_provider must be one of {order}, got '{forced}'.", file=sys.stderr)
+            print(f"::error::force_provider must be one of {escape_workflow_value(order)}, got '{escape_workflow_value(forced)}'.", file=sys.stderr)
             return 2
         if order_gate_detail is not None:
             detail = order_gate_detail
         else:
             ok, detail = check_admin(cfg)
             if not ok:
-                print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
+                print(f"::error::force_provider refused: repo-admin gate failed ({escape_workflow_value(detail)}). "
                       "Only a repository admin may force a provider.", file=sys.stderr)
                 return 2
         override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
-        print(f"::notice::provider-select OVERRIDE: force_provider={forced} used by actor "
-              f"{cfg['actor']} (repo-admin gate passed: {detail}). This run is an override run.")
+        print(f"::notice::provider-select OVERRIDE: force_provider={escape_workflow_value(forced)} used by actor "
+              f"{escape_workflow_value(cfg['actor'])} (repo-admin gate passed: {escape_workflow_value(detail)}). This run is an override run.")
         evidence.append(enrich({"provider": forced, "classification": "forced-override",
                                 "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")
@@ -255,7 +257,7 @@ def main():
             if cls == "usage-exhausted":
                 if idx == len(order) - 1:
                     write_selection("", "all-providers-usage-exhausted")
-                    print(f"::error::provider-select: all configured providers ({', '.join(order)}) are usage-exhausted; "
+                    print(f"::error::provider-select: all configured providers ({escape_workflow_value(', '.join(order))}) are usage-exhausted; "
                           "failing closed -- no review will run and nothing merges.", file=sys.stderr)
                     return 3
                 print(f"provider-select: {provider} usage-exhausted; advancing to {order[idx + 1]}.")
@@ -266,7 +268,7 @@ def main():
                 if backoff > 0:
                     time.sleep(backoff)
                 continue
-            print(f"::error::provider-select: {provider} failed with {cls} after one retry; failing loudly. "
+            print(f"::error::provider-select: {escape_workflow_value(provider)} failed with {escape_workflow_value(cls)} after one retry; failing loudly. "
                   "This failure class does NOT fall back to a weaker provider.", file=sys.stderr)
             write_selection("", f"failed-{cls}")
             return 2
