@@ -51,9 +51,9 @@ GUARD = extract_run_block("Guard validated outputs")
 
 
 class ValidateTests(unittest.TestCase):
-    def validate(self, ref):
+    def validate(self, ref, repo="swcstudiospace/core"):
         return run_block(VALIDATE, {
-            "CORE_REPO": "swcstudiospace/core",
+            "CORE_REPO": repo,
             "CORE_REF": ref,
             "CORE_PATH": ".org-core",
         })
@@ -67,6 +67,14 @@ class ValidateTests(unittest.TestCase):
         proc, published = self.validate(VALID_REF + "\n")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("ref=", published)
+
+    def test_repository_newline_rejected_and_case_normalized(self):
+        proc, published = self.validate(VALID_REF, repo="swcstudiospace/core\nref=attacker")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("attacker", published)
+        proc, published = self.validate(VALID_REF, repo="SWCSTUDIOSPACE/CORE")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("repository=swcstudiospace/core\n", published)
 
     def test_clean_ref_published_lowercased(self):
         proc, published = self.validate(VALID_REF)

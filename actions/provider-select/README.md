@@ -101,8 +101,14 @@ For testing, `force_provider: muse|qwen|openrouter` skips probing and
 selects that provider — **only** when the triggering actor is a repository
 admin. The gate follows the repo's `gh api` pattern: the action checks
 `gh api repos/<repo>/collaborators/<actor>/permission` and requires
-`admin`. A caller-supplied `actor_permission` value is never trusted
-(the input no longer exists); the check always runs in the action.
+`admin`. A caller-supplied `actor_permission` value is never trusted:
+the input is deprecated and ignored (kept only so existing callers do
+not break silently at the composite boundary; supplying it prints a
+deprecation warning) and `actor` is likewise deprecated/ignored --
+the check always runs in the action against `github.actor`. Migration:
+remove both inputs and ensure the job token can read collaborator
+permissions; callers that relied on delegating the check without `gh`
+access will now fail closed.
 A refused override fails the job. A honoured override records itself
 three ways: a `::notice::` log line naming the provider and actor, a
 job-summary entry, and `"override": {"used": true, "forced_provider": …,
@@ -123,7 +129,10 @@ Outputs: `provider`, `model`, `reason`, `selection_file`, `override_used`.
 non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. Unset uses
 the default; an explicitly empty value or empty comma segments
 (`muse,,qwen`, trailing commas) are invalid and fail with exit 2 before any
-probe runs, never silently normalized. Any order other than the default
+probe runs, never silently normalized to the default (segments are
+trimmed and lowercased first, so `MUSE, QWEN` resolves to `muse,qwen`
+and a value normalizing to the default order needs no admin gate --
+the resulting order is identical). Any order other than the default
 `muse,qwen,openrouter` — any reorder or trim, including muse-first
 trims/reorders such as `muse,openrouter` or `muse,openrouter,qwen`, and any
 non-muse-first order — deviates from the default hierarchy and requires a

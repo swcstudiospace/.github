@@ -27,7 +27,7 @@ caller's actor to be a repo admin (checked here via
 actor_permission value is never trusted) and is recorded in the log, the
 summary and the selection file.
 """
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -51,7 +51,10 @@ def resolve_order(raw):
     malformed value -- empty string, empty comma segments (leading,
     trailing or doubled commas), duplicates, unknown names -- is a
     configuration error (ValueError -> exit 2), never silently
-    normalized to the default.
+    normalized to the default. Segments are trimmed and lowercased
+    before comparison, so 'MUSE, QWEN' resolves to muse,qwen; a value
+    that normalizes to the default order is the default order for the
+    admin gate (the resulting order is identical either way).
     """
     if raw is None:
         raw = DEFAULT_ORDER
@@ -110,6 +113,14 @@ def check_admin(cfg):
     actor, repo = cfg.get("actor", ""), cfg.get("repository", "")
     if not actor or not repo:
         return False, "no actor/repository available for the admin check"
+    # A real GitHub login / owner-name pair only: anything else (e.g. an
+    # actor carrying a newline + forged workflow command, settable only
+    # by direct script use) can never be a collaborator, so fail closed
+    # here instead of building a collaborator URL gh would 404 anyway.
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", actor) or ".." in actor:
+        return False, f"invalid actor login for the admin check: {escape_workflow_value(actor)}"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+        return False, f"invalid repository for the admin check: {escape_workflow_value(repo)}"
     try:
         p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission",
                             "--jq", ".permission"], capture_output=True, text=True, timeout=30)
@@ -163,6 +174,16 @@ def main():
     # direct script use where ACTOR is unset/empty.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
+    # Deprecated caller inputs (actor / actor_permission): accepted at
+    # the composite boundary for compatibility but never trusted --
+    # warn loudly instead of silently ignoring them (migration: drop
+    # the inputs; the gate always checks github.actor via gh).
+    if env("ACTOR_PERMISSION"):
+        print("::warning::provider-select: actor_permission input is deprecated and ignored; "
+              "the repo-admin gate always checks github.actor via gh api. Remove the input.", file=sys.stderr)
+    if env("DEPRECATED_ACTOR"):
+        print("::warning::provider-select: actor input is deprecated and ignored; "
+              "the repo-admin gate always checks github.actor via gh api. Remove the input.", file=sys.stderr)
     # Single source for provider_order: cfg carries the raw env value
     # (None when unset) so unset (-> default order) stays distinguishable
     # from explicitly set-but-empty ("" -> configuration error, exit 2);
@@ -185,21 +206,26 @@ def main():
                 "reason": reason, "evidence": evidence, "override": override,
                 "provider_order": list(order),
                 **({"provider_order_gate": {"order": list(order), "approved": True,
-                                             "actor": escape_workflow_value(cfg["actor"]),
+                                             "actor": cfg["actor"],
                                              "detail": order_gate_detail}}
                    if order_gate_detail is not None else {}),
                 **({"payload": payload} if payload else {}),
                 "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
-                "repository": cfg["repository"], "actor": escape_workflow_value(cfg["actor"]),
+                "repository": cfg["repository"], "actor": cfg["actor"],
                 "schema": "provider-selection/v1"}
         Path(selection_file).write_text(json.dumps(data, indent=2) + "\n")
         out = env("GITHUB_OUTPUT")
         if out:
+            # $GITHUB_OUTPUT has its own heredoc protocol; values are
+            # written raw (never workflow-command-escaped) so downstream
+            # steps receive the real model/path, newlines included.
+            delim = "gho-" + uuid.uuid4().hex
             with open(out, "a") as fh:
-                fh.write(f"provider={provider}\nmodel={escape_workflow_value(model)}\n"
-                         f"reason={reason}\nselection_file={escape_workflow_value(selection_file)}\n"
-                         f"provider_order={','.join(order)}\n"
-                         f"override_used={str(override['used']).lower()}\n")
+                for key, value in (("provider", provider), ("model", model),
+                                   ("reason", reason), ("selection_file", selection_file),
+                                   ("provider_order", ",".join(order)),
+                                   ("override_used", str(override['used']).lower())):
+                    fh.write(f"{key}<<{delim}\n{value}\n{delim}\n")
         summary = env("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as fh:
@@ -247,7 +273,7 @@ def main():
                 print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
                       "Only a repository admin may force a provider.", file=sys.stderr)
                 return 2
-        override = {"used": True, "forced_provider": forced, "actor": escape_workflow_value(cfg["actor"]), "gate": detail}
+        override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
         print(f"::notice::provider-select OVERRIDE: force_provider={escape_workflow_value(forced)} used by actor "
               f"{escape_workflow_value(cfg['actor'])} (repo-admin gate passed: {detail}). This run is an override run.")
         evidence.append(enrich({"provider": forced, "classification": "forced-override",

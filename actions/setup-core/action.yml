@@ -37,6 +37,7 @@ runs:
         CORE_PATH: ${{ inputs.path }}
       run: |
         set -euo pipefail
+        [[ "$CORE_REPO" =~ [[:cntrl:]] ]] && { echo "::error::setup-core repository must not contain control characters (including newlines)." >&2; exit 1; }
         [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name." >&2; exit 1; }
         EXPECTED_CORE_REPO="swcstudiospace/core"
         [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO'." >&2; exit 1; }
@@ -48,7 +49,7 @@ runs:
         # Publish only the validated values; downstream steps consume
         # these outputs, never the raw inputs, so reordering or reusing
         # a later step cannot bypass this validation (empty if skipped).
-        { echo "repository=$CORE_REPO"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
+        { echo "repository=${CORE_REPO,,}"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
     - name: Guard validated outputs
       shell: bash
       working-directory: ${{ github.workspace }}

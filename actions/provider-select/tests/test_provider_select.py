@@ -126,7 +126,17 @@ def run_select(env_extra):
         # translated here into the fake's answer only) sets its reply.
         # FAKE_GH_EXIT=1 simulates gh unavailable/non-zero exit.
         # Default reply discriminates by actor in the URL: boss=admin, else write.
-        gh.write_text("#!/bin/sh\nif [ -n \"${FAKE_GH_EXIT:-}\" ]; then exit \"$FAKE_GH_EXIT\"; fi\ncase \"$*\" in *\"/collaborators/boss/permission\"*) echo \"${FAKE_GH_PERMISSION:-admin}\";; *) echo \"${FAKE_GH_PERMISSION:-write}\";; esac\n")
+        # Strict fake gh (F-1/F-6): 404s any actor that is not a real
+        # GitHub login, so a forged "boss\n::error::forged" actor can
+        # never read as admin; ACTOR_PERMISSION is NOT translated into
+        # the reply -- only FAKE_GH_PERMISSION (or boss=admin) decides.
+        gh.write_text(f"#!{sys.executable}\n"
+                      "import os, re, sys\n"
+                      "if os.environ.get('FAKE_GH_EXIT'): sys.exit(int(os.environ['FAKE_GH_EXIT']))\n"
+                      "m = re.search(r'/collaborators/([^/]+)/permission', ' '.join(sys.argv))\n"
+                      "actor = m.group(1) if m else ''\n"
+                      "if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', actor): sys.exit(1)\n"
+                      "print(os.environ.get('FAKE_GH_PERMISSION') or ('admin' if actor == 'boss' else 'write'))\n")
         gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
                "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
@@ -134,8 +144,6 @@ def run_select(env_extra):
                "REPOSITORY": "swcstudiospace/.github", **env_extra}
         if "GITHUB_ACTOR" not in env_extra:
             env.pop("GITHUB_ACTOR", None)  # trusted actor only when a case sets it
-        if "FAKE_GH_PERMISSION" not in env_extra and env_extra.get("ACTOR_PERMISSION"):
-            env["FAKE_GH_PERMISSION"] = env_extra["ACTOR_PERMISSION"]
         for k, v in env_extra.items():  # None means explicitly unset
             if v is None:
                 env.pop(k, None)
@@ -355,15 +363,52 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertTrue(d["override"]["used"])
 
     def test_admin_gate_detail_is_escaped_at_creation(self):
-        # F-4: detail stored in override/evidence must be single-line
-        # escaped at creation, not only at ::notice:: print sites.
+        # F-1: a forged actor ("boss\n::error::forged") is not a real
+        # GitHub login: production check_admin rejects it before gh and
+        # the fake gh 404s it, so the gate fails closed (exit 2, no
+        # selection file) instead of encoding a bypass.
         p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss\n::error::forged",
                            "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        self.assertNotIn("\n::error::forged", p.stdout + p.stderr)
+        self.assertEqual(len([ln for ln in (p.stdout + p.stderr).splitlines() if ln.startswith("::error::")]), 1, p.stdout + p.stderr)
+
+    def test_selection_file_actor_is_stored_raw(self):
+        # F-1: workflow-command escaping is for ::error:: lines only;
+        # the JSON audit fields store the raw actor (no %25 corruption).
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                           "ACTOR": "bo%ss"})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertNotIn("\n", d["override"]["gate"])
-        self.assertIn("%0A", d["override"]["gate"])
-        self.assertNotIn("\n", d["evidence"][0]["evidence_excerpt"])
-        self.assertNotIn("\n::error::forged", p.stdout)
+        self.assertEqual(d["actor"], "bo%ss")
+
+    def test_github_output_values_are_raw_heredoc(self):
+        # F-2: $GITHUB_OUTPUT uses heredoc format with raw values, so a
+        # model containing %/newline round-trips literally instead of
+        # arriving downstream as %25/%0A-escaped text.
+        fd, out_path = tempfile.mkstemp(suffix=".out")
+        os.close(fd)
+        try:
+            model = "evil\nline2%25x"
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "MUSE_MODEL": model, "GITHUB_OUTPUT": out_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(d["model"], model)
+            lines = Path(out_path).read_text().splitlines()
+            outputs, i = {}, 0
+            while i < len(lines):
+                if "<<" in lines[i]:
+                    key, delim = lines[i].split("<<", 1)
+                    buf = []
+                    i += 1
+                    while i < len(lines) and lines[i] != delim:
+                        buf.append(lines[i]); i += 1
+                    outputs[key] = "\n".join(buf)
+                i += 1
+            self.assertEqual(outputs["model"], model)
+            self.assertEqual(outputs["provider"], "muse")
+        finally:
+            Path(out_path).unlink(missing_ok=True)
 
     def test_forced_and_actor_newlines_cannot_forge_workflow_command(self):
         # F-3: raw forced/actor values must not break out of ::error:: lines.
@@ -484,15 +529,21 @@ class CompositeWiringTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(d["provider"], "muse")
 
-    def test_composite_wires_no_actor_permission(self):
-        self.assertNotIn("actor_permission", self.yml)
-        self.assertNotIn("ACTOR_PERMISSION", self.yml)
+    def test_composite_wires_actor_permission_as_deprecated_only(self):
+        # F-3: actor_permission exists only as a deprecated, ignored
+        # input wired to ACTOR_PERMISSION (script warns, never trusts).
+        self.assertIn("actor_permission:", self.yml)
+        m = re.search(r"(?m)^\s+ACTOR_PERMISSION:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ inputs.actor_permission }}")
 
     def test_composite_wires_actor_to_github_actor_only(self):
         m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "${{ github.actor }}")
-        self.assertNotIn("inputs.actor", self.yml)
+        # inputs.actor is wired only to DEPRECATED_ACTOR (warned/ignored).
+        self.assertEqual(self.yml.count("${{ inputs.actor }}"), 1)
+        self.assertIn("DEPRECATED_ACTOR: ${{ inputs.actor }}", self.yml)
 
 
 if __name__ == "__main__":

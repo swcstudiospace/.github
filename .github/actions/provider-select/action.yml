@@ -28,6 +28,10 @@ inputs:
     description: "Deprecated and ignored. The repo-admin gate always checks the workflow's triggering actor (github.actor); a caller-supplied value is never used."
     required: false
     default: ""
+  actor_permission:
+    description: "Deprecated and ignored, kept so existing callers do not break silently at the composite boundary. The repo-admin gate always checks the workflow's triggering actor (github.actor) via gh api and never trusts a caller-supplied permission; supplying this input prints a deprecation warning. Migration: remove the input and ensure the job token can read collaborator permissions."
+    required: false
+    default: ""
   provider_order:
     description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Empty values and empty comma segments fail with exit 2 before any probe; unset uses the default. Any order other than the default muse,qwen,openrouter (any reorder or trim, including muse-first trims/reorders such as muse,openrouter or muse,openrouter,qwen, and any non-muse-first order) requires a repo admin, like force_provider. A forced provider must be in this list."
     required: false
@@ -101,6 +105,8 @@ runs:
       env:
         FORCE_PROVIDER: ${{ inputs.force_provider }}
         ACTOR: ${{ github.actor }}
+        DEPRECATED_ACTOR: ${{ inputs.actor }}
+        ACTOR_PERMISSION: ${{ inputs.actor_permission }}
         REPOSITORY: ${{ github.repository }}
         PROVIDER_ORDER: ${{ inputs.provider_order }}
         BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
