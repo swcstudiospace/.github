@@ -374,6 +374,18 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertNotIn("\n::error::forged", p.stdout + p.stderr)
         self.assertEqual(len([ln for ln in (p.stdout + p.stderr).splitlines() if ln.startswith("::error::")]), 1, p.stdout + p.stderr)
 
+    def test_dot_only_or_leading_dot_repository_segments_fail_closed(self):
+        # F-3: '.'/'..' (or any leading-dot / '..'-bearing) owner or repo
+        # segment must be rejected as invalid before the gh api path is
+        # built, even when gh would otherwise answer admin for boss.
+        for repo in ("../..", "a/..", "./repo", ".owner/repo", "owner/.",
+                     "owner/..", "owner/.repo", "ow..ner/repo", "owner/re..po"):
+            p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                               "FAKE_GH_PERMISSION": "admin", "REPOSITORY": repo})
+            self.assertEqual(p.returncode, 2, (repo, p.stderr))
+            self.assertIsNone(d)
+            self.assertIn("invalid repository", p.stderr)
+
     def test_selection_file_actor_is_stored_raw(self):
         # F-1: workflow-command escaping is for ::error:: lines only;
         # the JSON audit fields store the raw actor (no %25 corruption).
@@ -536,6 +548,13 @@ class CompositeWiringTests(unittest.TestCase):
         m = re.search(r"(?m)^\s+ACTOR_PERMISSION:\s*(\$\{\{.*\}\})\s*$", self.yml)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "${{ inputs.actor_permission }}")
+
+    def test_composite_declares_provider_order_output(self):
+        # F-1: select_provider writes provider_order to $GITHUB_OUTPUT, so
+        # the composite must map it or callers silently read empty.
+        m = re.search(r"(?ms)^outputs:.*?^\s+provider_order:.*?^\s+value:\s*(\$\{\{ steps\.select\.outputs\.provider_order \}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ steps.select.outputs.provider_order }}")
 
     def test_composite_wires_actor_to_github_actor_only(self):
         m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)

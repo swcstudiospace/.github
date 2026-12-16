@@ -90,6 +90,9 @@ outputs:
   reason:
     description: "Selection reason: available | previous-provider-usage-exhausted | forced-override | all-providers-usage-exhausted | failed-<class>."
     value: ${{ steps.select.outputs.reason }}
+  provider_order:
+    description: "Resolved provider hierarchy as a comma-separated list (e.g. muse,qwen,openrouter)."
+    value: ${{ steps.select.outputs.provider_order }}
   selection_file:
     description: "Path of the selection file written by this action."
     value: ${{ steps.select.outputs.selection_file }}
