@@ -14,6 +14,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Superseded pull_request runs are cancelled; other events queue (owner decision H-B, 2026-12-16).
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   triage-issue:
     if: github.event_name == 'issues'
