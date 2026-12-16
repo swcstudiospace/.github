@@ -91,3 +91,8 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - Owner answers H-A to H-E recorded in `HITL-LOG.md`. Applied on this branch: H-A (review gate `cancel-in-progress: false`) and H-B (concurrency on four PR-triggered templates). H-C and H-E: no change. H-D: follow-up report-only PR prepared locally; it opens after PR #51 merges.
 - Ship status: the GSD phase-count gap no longer appears. Current gap: the OpenRouter credit is exhausted, so the judge is unavailable (advisory).
 - PR #51 stays on hold: no merge until a person reviews the bot commits. The branch is pushed so that H-A takes effect, since a pull_request run uses the workflow file from the PR head.
+
+## PR #51 merged (2026-12-16)
+
+- PR #51 merged to `main` at e5d4cf2 by owner exception H-H, pinned to the reviewed head 78e7adc. The Muse gate was not passed (last verdict 4/5 self-assessed, driver 3/5). Minor findings F-1 to F-11 are recorded in `HITL-LOG.md`; the stale-run residual is accepted under H-F.
+- This branch is the H-D follow-up: report-only zizmor and gitleaks. It opens after PR #51, as decided.
