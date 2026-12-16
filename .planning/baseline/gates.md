@@ -71,3 +71,8 @@ Run on this branch after the edits, before commit:
 - F-3: actor logins follow GitHub rules: single hyphens only, at most 39 characters. Checked on 12 sample logins.
 - F-4: `.github/workflows/red-team.yml` (workflow_call) groups on `run_id` for non-PR events.
 - Checks after the edits: hardening OK, pins OK, Red Team check-yaml OK, actionlint (known false positives only), Red Team enforce 8/8.
+
+## Verification after the group fix (2026-12-16)
+
+- Concurrency groups: seven workflows and templates now key non-PR runs on `run_id` (PR runs keep the PR number and cancel superseded runs).
+- Hardening OK, SHA pins OK, Red Team YAML check 0 non-OK lines, actionlint clean (no errors or warnings).

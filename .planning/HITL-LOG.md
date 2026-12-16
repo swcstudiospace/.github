@@ -74,3 +74,11 @@ H-F, decision needed. The H-A gate queues runs in one group. A run that is alrea
 1. Accept F-5 as a documented residual of H-A. The reviewer score stays below 5/5 until the finding closes, so a merge needs an explicit owner exception, as for PR #50.
 2. Revert H-A and wait for a driver change that posts before pushing, which needs the REVIEWER_REF bump (O1 blocks it).
 3. Keep H-A and do not merge PR #51.
+
+## Verdict on ec84d89 (2026-12-16)
+
+Self-assessed 4/5; driver score 3/5 with 8 minor and 1 nit open. The fix loop was not entered, because the PR touches workflow files.
+
+- F-1 to F-4: fixed in ec84d89. The ledger still carries them with the old line references and reports "0 addressed". Closing them needs a re-check of the new code, which this PR's fix loop cannot do. The verdict already marks an escalation to a Session Lane (Wonder).
+- F-5 to F-8: the H-A trade-off (a stale in-progress run finishes). Decision H-F.
+- F-9 (muse-triage: issues events shared one group with cancel-in-progress false): fixed, and the same class everywhere. GitHub replaces a pending run in a shared group with a newer one, so a shared group can drop a triage or a post-merge validation run. Every non-PR group now uses run_id. Changed: validate.yml, provider-select-tests.yml, the four templates and red-team.yml.
