@@ -5,9 +5,7 @@
 #
 #   1. SHA-pin policy guard (SPE-47674): every third-party uses: in this
 #      repo must be pinned to a full commit SHA.
-#   2. provider-select sync check (Wave 3): the two provider-select
-#      copies must stay byte-identical until a later wave dedups them.
-#   3. Red Team (catalogue 36, Code Actions Expansion Phase 5):
+#   2. Red Team (catalogue 36, Code Actions Expansion Phase 5):
 #      node red-team.mjs in enforce mode - every attack fixture must stay
 #      recognised by the guard semantics above (U4 flip, first green 8/8
 #      and a green enforce dispatch recorded in the ship PR).
@@ -30,7 +28,7 @@ concurrency:
 
 jobs:
   policy-checks:
-    name: Policy checks (pins + provider-select sync + workflow hardening)
+    name: Policy checks (pins + workflow hardening)
     # Same-repo fork guard (estate law, as in muse-review.yml): fork PRs
     # do not run this repo's policy jobs.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -47,9 +45,6 @@ jobs:
 
       - name: SHA-pin policy guard
         run: python3 tools/policy-checks/check_action_pins.py .
-
-      - name: provider-select sync check
-        run: python3 tools/policy-checks/check_provider_select_sync.py .
 
       - name: Workflow hardening guard
         run: python3 tools/policy-checks/check_workflow_hardening.py .

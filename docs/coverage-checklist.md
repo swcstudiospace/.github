@@ -17,7 +17,7 @@ Each row is one component of the toolkit or of this repository. A row is "docume
 | GSPL loop | this repository (profile) | [architecture.md](architecture.md) | `gspl-loop.svg` | documented |
 | Agents and bots (Omp, Muse, other) | this repository (examples) | [architecture.md](architecture.md) | `architecture.svg` | documented |
 | Models exposed through the Toolkit layer | this repository (action defaults) | [architecture.md](architecture.md) | `architecture.svg` | documented |
-| Composite actions (9 under `actions/`, plus one in-repo mirror) | this repository | `actions/README.md` (index) | none | text only: gap, no diagram |
+| Composite actions (9 under `actions/`) | this repository | `actions/README.md` (index) | none | text only: gap, no diagram |
 | Workflows (39) and workflow templates (5) | this repository | [catalogue](catalogue.md) | none | text only: gap, no diagram |
 | Detections | external repository | link only | none | link only (per default) |
 
