@@ -29,3 +29,7 @@ Proof levels follow the catalogue: **static-proven** = YAML and shape checks onl
 ## Pin bumps
 
 See [`docs/pin-bump-runbook.md`](../docs/pin-bump-runbook.md).
+
+## Source of truth for provider-select
+
+`actions/provider-select` is the consumer-facing composite. `.github/actions/provider-select` is the in-repo copy that this repository's own workflows call. Keep the two trees identical: edit `actions/provider-select` and copy the change to `.github/actions/provider-select`. The policy check `tools/policy-checks/check_provider_select_sync.py` runs in the Policy checks job and fails on any drift. Removing the duplicate is a later wave. Interface changes are listed in `actions/provider-select/MIGRATION.md`.
