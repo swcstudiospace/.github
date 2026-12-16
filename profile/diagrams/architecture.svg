@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="830" viewBox="0 0 1000 830" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Agents, layers, models, users</title>
+<desc id="d">Read top-down in design order: Agent/Bot → Layer → Models → User. Any agent or bot can drive the Toolkit.</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-indigo" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#6366F1"/></marker>
+<marker id="a-slate" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#64748B"/></marker>
+<marker id="a-green" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#10B981"/></marker>
+<marker id="a-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F59E0B"/></marker>
+<marker id="a-sky" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#0EA5E9"/></marker>
+</defs>
+<rect width="1000" height="830" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">Agents, layers, models, users</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">Read top-down in design order: Agent/Bot → Layer → Models → User. Any agent or bot can drive the Toolkit.</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="100" width="952" height="128" rx="16" fill="#EEF2FF" fill-opacity="0.35" stroke="#6366F1" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="122" font-size="11" font-weight="700" fill="#3730A3">1 · AGENT / BOT — what asks for work</text>
+<rect x="40" y="140" width="219.5" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="150" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="58" y="164" font-size="14.5" font-weight="700" fill="#3730A3">Muse</text>
+<text x="58" y="184" font-size="11.5" fill="#6B7280">Omp replacement · VPS</text>
+<text x="58" y="200" font-size="11.5" fill="#6B7280">bot: muse-code-review[bot]</text>
+<rect x="273.5" y="140" width="219.5" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="274.5" y="150" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="291.5" y="164" font-size="14.5" font-weight="700" fill="#3730A3">Omp</text>
+<text x="291.5" y="184" font-size="11.5" fill="#6B7280">harness with Task subagents</text>
+<text x="291.5" y="200" font-size="11.5" fill="#6B7280">installed in Actions as a CLI</text>
+<rect x="507" y="140" width="219.5" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="508" y="150" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="525" y="164" font-size="14.5" font-weight="700" fill="#3730A3">Actions bots</text>
+<text x="525" y="184" font-size="11.5" fill="#6B7280">review · triage · fix loops</text>
+<text x="525" y="200" font-size="11.5" fill="#6B7280">self-hosted vps runner</text>
+<rect x="740.5" y="140" width="219.5" height="76" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" stroke-dasharray="6 4" filter="url(#sh)"/>
+<rect x="741.5" y="150" width="4" height="56" rx="2" fill="#64748B"/>
+<text x="758.5" y="164" font-size="14.5" font-weight="700" fill="#1F2937">Other agents</text>
+<text x="758.5" y="184" font-size="11.5" fill="#6B7280">Cursor · Claude Code · Grok</text>
+<text x="758.5" y="200" font-size="11.5" fill="#6B7280">any MCP or CLI host</text>
+<path d="M500,228 L500,254" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<rect x="24" y="254" width="952" height="218" rx="16" fill="#ECFDF5" fill-opacity="0.35" stroke="#10B981" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="276" font-size="11" font-weight="700" fill="#065F46">2 · LAYER — Core (gsd-pstack) and the USSR Toolkit services</text>
+<rect x="40" y="290" width="297.3" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="300" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="58" y="314" font-size="14.5" font-weight="700" fill="#3730A3">GSD-Core · outer loop</text>
+<text x="58" y="334" font-size="11.5" fill="#6B7280">milestones · roadmap · phases</text>
+<text x="58" y="350" font-size="11.5" fill="#6B7280">.planning/ state on disk</text>
+<rect x="351.3" y="290" width="297.3" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="352.3" y="300" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="369.3" y="314" font-size="14.5" font-weight="700" fill="#3730A3">pstack · poteto-mode</text>
+<text x="369.3" y="334" font-size="11.5" fill="#6B7280">execution inside each plan</text>
+<text x="369.3" y="350" font-size="11.5" fill="#6B7280">workers · waves · ralph loops</text>
+<rect x="662.7" y="290" width="297.3" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="663.7" y="300" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="680.7" y="314" font-size="14.5" font-weight="700" fill="#3730A3">/gsd-poteto + subcommands</text>
+<text x="680.7" y="334" font-size="11.5" fill="#6B7280">one entry point, both plugins</text>
+<text x="680.7" y="350" font-size="11.5" fill="#6B7280">runner.py over tools.json</text>
+<rect x="40" y="380" width="172.8" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="390" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="58" y="404" font-size="14.5" font-weight="700" fill="#065F46">Ultrathink</text>
+<text x="58" y="424" font-size="11.5" fill="#6B7280">planning layer</text>
+<text x="58" y="440" font-size="11.5" fill="#6B7280">prompt → spec + graph</text>
+<rect x="226.8" y="380" width="172.8" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="227.8" y="390" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="244.8" y="404" font-size="14.5" font-weight="700" fill="#065F46">Substrate</text>
+<text x="244.8" y="424" font-size="11.5" fill="#6B7280">memory fabric</text>
+<text x="244.8" y="440" font-size="11.5" fill="#6B7280">ledger · memory · KB</text>
+<rect x="413.6" y="380" width="172.8" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="414.6" y="390" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="431.6" y="404" font-size="14.5" font-weight="700" fill="#065F46">Swarm</text>
+<text x="431.6" y="424" font-size="11.5" fill="#6B7280">task graphs · waves</text>
+<text x="431.6" y="440" font-size="11.5" fill="#6B7280">signed gate verdicts</text>
+<rect x="600.4" y="380" width="172.8" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="601.4" y="390" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="618.4" y="404" font-size="14.5" font-weight="700" fill="#065F46">Realm</text>
+<text x="618.4" y="424" font-size="11.5" fill="#6B7280">persistent sandboxes</text>
+<text x="618.4" y="440" font-size="11.5" fill="#6B7280">checkpoints · attach</text>
+<rect x="787.2" y="380" width="172.8" height="76" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="788.2" y="390" width="4" height="56" rx="2" fill="#F59E0B"/>
+<text x="805.2" y="404" font-size="14.5" font-weight="700" fill="#92400E">Review gate</text>
+<text x="805.2" y="424" font-size="11.5" fill="#6B7280">org Actions: 5/5</text>
+<text x="805.2" y="440" font-size="11.5" fill="#6B7280">+ green CI · humans</text>
+<path d="M500,472 L500,500" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<rect x="24" y="500" width="952" height="128" rx="16" fill="#F0F9FF" fill-opacity="0.35" stroke="#0EA5E9" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="522" font-size="11" font-weight="700" fill="#075985">3 · MODELS — exposed through the exhaustion-only provider hierarchy</text>
+<rect x="40" y="536" width="203" height="76" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="546" width="4" height="56" rx="2" fill="#0EA5E9"/>
+<text x="58" y="560" font-size="14.5" font-weight="700" fill="#075985">Tier 1 · Muse</text>
+<text x="58" y="580" font-size="11.5" fill="#6B7280">muse-ember-1.1 (default)</text>
+<text x="58" y="596" font-size="11.5" fill="#6B7280">preflight: muse usage</text>
+<rect x="279" y="536" width="203" height="76" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="280" y="546" width="4" height="56" rx="2" fill="#0EA5E9"/>
+<text x="297" y="560" font-size="14.5" font-weight="700" fill="#075985">Tier 2 · Qwen</text>
+<text x="297" y="580" font-size="11.5" fill="#6B7280">qwen4-max (default)</text>
+<text x="297" y="596" font-size="11.5" fill="#6B7280">classified on first call</text>
+<rect x="518" y="536" width="203" height="76" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="519" y="546" width="4" height="56" rx="2" fill="#0EA5E9"/>
+<text x="536" y="560" font-size="14.5" font-weight="700" fill="#075985">Tier 3 · OpenRouter</text>
+<text x="536" y="580" font-size="11.5" fill="#6B7280">meta/muse-ember-1.1:free</text>
+<text x="536" y="596" font-size="11.5" fill="#6B7280">HTTP 402 / 429 · quota text</text>
+<rect x="757" y="536" width="203" height="76" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" stroke-dasharray="6 4" filter="url(#sh)"/>
+<rect x="758" y="546" width="4" height="56" rx="2" fill="#64748B"/>
+<text x="775" y="560" font-size="14.5" font-weight="700" fill="#1F2937">More models</text>
+<text x="775" y="580" font-size="11.5" fill="#6B7280">new provider = probe +</text>
+<text x="775" y="596" font-size="11.5" fill="#6B7280">classifier + tier order</text>
+<path d="M243,574 L279,574" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M482,574 L518,574" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M721,574 L757,574" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M500,628 L500,656" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<rect x="24" y="656" width="952" height="128" rx="16" fill="#FFFBEB" fill-opacity="0.35" stroke="#F59E0B" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="678" font-size="11" font-weight="700" fill="#92400E">4 · USER — the operator and the human gates (HITL decisions flow back up)</text>
+<rect x="40" y="692" width="442" height="76" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="702" width="4" height="56" rx="2" fill="#F59E0B"/>
+<text x="58" y="716" font-size="14.5" font-weight="700" fill="#92400E">Operator</text>
+<text x="58" y="736" font-size="11.5" fill="#6B7280">sets intent · answers HITL</text>
+<text x="58" y="752" font-size="11.5" fill="#6B7280">reads the verdict and the PR</text>
+<rect x="518" y="692" width="442" height="76" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="519" y="702" width="4" height="56" rx="2" fill="#F59E0B"/>
+<text x="536" y="716" font-size="14.5" font-weight="700" fill="#92400E">Human gates</text>
+<text x="536" y="736" font-size="11.5" fill="#6B7280">merge of record · deploys</text>
+<text x="536" y="752" font-size="11.5" fill="#6B7280">deletes · licences · money</text>
+<line x1="24" y1="800" x2="976" y2="800" stroke="#E5E7EB"/>
+<text x="24" y="818" font-size="10.5" fill="#6B7280">Versions and counts: profile record (2026-12-08) and Core skill text (2026-12-15). Not re-verified live.</text>
+<text x="976" y="818" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
+</svg>

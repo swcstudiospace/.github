@@ -1,32 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-label="Substrate — the memory fabric">
-<rect width="960" height="400" fill="#FFFFFF"/>
-<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 Z" fill="#047857"/></marker></defs>
-<rect x="0" y="0" width="960" height="64" fill="#ECFDF5"/>
-<rect x="0" y="64" width="960" height="3" fill="#10B981"/>
-<text x="28" y="34" font-size="21" font-weight="700" fill="#1F2937" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Substrate — the memory fabric</text>
-<text x="28" y="55" font-size="12.5" fill="#6B7280" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">The unified memory and coordination layer every agent in the stack reads and writes</text>
-<rect x="28" y="110" width="292" height="104" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
-<text x="174.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Coordination index</text>
-<text x="174.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Postgres — sessions,</text>
-<text x="174.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">work orders, HTIL bus</text>
-<rect x="336" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
-<text x="482.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Ledger</text>
-<text x="482.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">append-only, hash-chained</text>
-<text x="482.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">event record (GreptimeDB)</text>
-<rect x="644" y="110" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
-<text x="790.0" y="134" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Memory graph</text>
-<text x="790.0" y="154" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Hindsight — derived</text>
-<text x="790.0" y="170" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">memory over the corpus</text>
-<rect x="28" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
-<text x="174.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Knowledge base</text>
-<text x="174.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">LightRAG over the</text>
-<text x="174.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">curated project corpora</text>
-<rect x="336" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
-<text x="482.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Anchors</text>
-<text x="482.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Solana devnet — roots</text>
-<text x="482.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">and counts only</text>
-<rect x="644" y="240" width="292" height="104" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6"/>
-<text x="790.0" y="264" font-size="14.5" font-weight="700" fill="#1F2937" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Work-order queue</text>
-<text x="790.0" y="284" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">event-driven wake</text>
-<text x="790.0" y="300" font-size="11.5" fill="#6B7280" text-anchor="middle" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">first-claim-wins</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="530" viewBox="0 0 1000 530" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Substrate · the memory fabric</title>
+<desc id="d">Shared memory and coordination: Postgres index, hash-chained ledger, memory graph, knowledge base</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-sky" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#0EA5E9"/></marker>
+<marker id="a-green" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#10B981"/></marker>
+<marker id="a-indigo" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#6366F1"/></marker>
+<marker id="a-white" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#9CA3AF"/></marker>
+</defs>
+<rect width="1000" height="530" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">Substrate · the memory fabric</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">Shared memory and coordination: Postgres index, hash-chained ledger, memory graph, knowledge base</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="140" width="260" height="70" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="150" width="4" height="50" rx="2" fill="#0EA5E9"/>
+<text x="42" y="164" font-size="14.5" font-weight="700" fill="#075985">Sessions and events</text>
+<text x="42" y="184" font-size="11.5" fill="#6B7280">agents write; HTIL bus reads</text>
+<rect x="24" y="220" width="260" height="70" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="230" width="4" height="50" rx="2" fill="#0EA5E9"/>
+<text x="42" y="244" font-size="14.5" font-weight="700" fill="#075985">Project planning state</text>
+<text x="42" y="264" font-size="11.5" fill="#6B7280">.planning ingested as graph</text>
+<rect x="24" y="300" width="260" height="70" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="310" width="4" height="50" rx="2" fill="#0EA5E9"/>
+<text x="42" y="324" font-size="14.5" font-weight="700" fill="#075985">Ledger writes</text>
+<text x="42" y="344" font-size="11.5" fill="#6B7280">from Ultrathink, Swarm, Realm</text>
+<rect x="716" y="140" width="260" height="70" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="717" y="150" width="4" height="50" rx="2" fill="#10B981"/>
+<text x="734" y="164" font-size="14.5" font-weight="700" fill="#065F46">Recall for next task</text>
+<text x="734" y="184" font-size="11.5" fill="#6B7280">memory steers the next loop</text>
+<rect x="716" y="220" width="260" height="70" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="717" y="230" width="4" height="50" rx="2" fill="#10B981"/>
+<text x="734" y="244" font-size="14.5" font-weight="700" fill="#065F46">Queued work orders</text>
+<text x="734" y="264" font-size="11.5" fill="#6B7280">to the session lane</text>
+<rect x="716" y="300" width="260" height="70" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="717" y="310" width="4" height="50" rx="2" fill="#10B981"/>
+<text x="734" y="324" font-size="14.5" font-weight="700" fill="#065F46">Anchor roots</text>
+<text x="734" y="344" font-size="11.5" fill="#6B7280">roots and counts only</text>
+<rect x="320" y="100" width="360" height="286" rx="16" fill="#EEF2FF" fill-opacity="0.35" stroke="#6366F1" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="338" y="122" font-size="11" font-weight="700" fill="#3730A3">INTERNALS</text>
+<rect x="334" y="140" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="335" y="150" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="352" y="164" font-size="13" font-weight="700" fill="#1F2937">Coordination</text>
+<text x="352" y="184" font-size="11.5" fill="#6B7280">Postgres · sessions</text>
+<text x="352" y="200" font-size="11.5" fill="#6B7280">HTIL bus</text>
+<rect x="506" y="140" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="507" y="150" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="524" y="164" font-size="13" font-weight="700" fill="#1F2937">Work orders</text>
+<text x="524" y="184" font-size="11.5" fill="#6B7280">event-driven queue</text>
+<text x="524" y="200" font-size="11.5" fill="#6B7280">first claim wins</text>
+<rect x="334" y="218" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="335" y="228" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="352" y="242" font-size="13" font-weight="700" fill="#1F2937">Ledger</text>
+<text x="352" y="262" font-size="11.5" fill="#6B7280">hash-chained log</text>
+<text x="352" y="278" font-size="11.5" fill="#6B7280">GreptimeDB backend</text>
+<rect x="506" y="218" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="507" y="228" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="524" y="242" font-size="13" font-weight="700" fill="#1F2937">Memory graph</text>
+<text x="524" y="262" font-size="11.5" fill="#6B7280">derived memory</text>
+<text x="524" y="278" font-size="11.5" fill="#6B7280">Hindsight</text>
+<rect x="334" y="296" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="335" y="306" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="352" y="320" font-size="13" font-weight="700" fill="#1F2937">Knowledge base</text>
+<text x="352" y="340" font-size="11.5" fill="#6B7280">LightRAG corpora</text>
+<text x="352" y="356" font-size="11.5" fill="#6B7280">project-curated</text>
+<rect x="506" y="296" width="160" height="70" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="507" y="306" width="4" height="50" rx="2" fill="#9CA3AF"/>
+<text x="524" y="320" font-size="13" font-weight="700" fill="#1F2937">Anchors</text>
+<text x="524" y="340" font-size="11.5" fill="#6B7280">Solana devnet</text>
+<text x="524" y="356" font-size="11.5" fill="#6B7280">roots + counts</text>
+<rect x="24" y="406" width="952" height="76" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="416" width="4" height="56" rx="2" fill="#9CA3AF"/>
+<text x="42" y="430" font-size="14.5" font-weight="700" fill="#1F2937">Status (profile record)</text>
+<text x="42" y="450" font-size="11.5" fill="#6B7280">LIVE: 89 MCP tools at operator parity, including the queue's five.</text>
+<text x="42" y="466" font-size="11.5" fill="#6B7280">Two-claimant queue proof passed on the production deployment.</text>
+<line x1="24" y1="500" x2="976" y2="500" stroke="#E5E7EB"/>
+<text x="24" y="518" font-size="10.5" fill="#6B7280">Source: profile record as of 2026-12-08. Counts and status are the profile's own record, not re-verified here.</text>
+<text x="976" y="518" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
 </svg>

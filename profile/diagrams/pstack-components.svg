@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="580" viewBox="0 0 1000 580" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">pstack: execution inside each plan</title>
+<desc id="d">poteto-mode principles judge each change; workbooks, workpool waves and ralph loops run it; HITL-only pauses guard it</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-green" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#10B981"/></marker>
+<marker id="a-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F59E0B"/></marker>
+</defs>
+<rect width="1000" height="580" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">pstack: execution inside each plan</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">poteto-mode principles judge each change; workbooks, workpool waves and ralph loops run it; HITL-only pauses guard it</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="100" width="952" height="136" rx="16" fill="#ECFDF5" fill-opacity="0.35" stroke="#10B981" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="122" font-size="11" font-weight="700" fill="#065F46">PRINCIPLES · how every change is judged</text>
+<rect x="40" y="134" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="144" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="58" y="158" font-size="14.5" font-weight="700" fill="#065F46">smallest change</text>
+<text x="58" y="178" font-size="11.5" fill="#6B7280">least diff that meets the</text>
+<text x="58" y="194" font-size="11.5" fill="#6B7280">goal; no drive-by edits</text>
+<rect x="273.5" y="134" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="274.5" y="144" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="291.5" y="158" font-size="14.5" font-weight="700" fill="#065F46">delete before add</text>
+<text x="291.5" y="178" font-size="11.5" fill="#6B7280">remove dead code first,</text>
+<text x="291.5" y="194" font-size="11.5" fill="#6B7280">then add the minimum</text>
+<rect x="507" y="134" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="508" y="144" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="525" y="158" font-size="14.5" font-weight="700" fill="#065F46">name the data shape</text>
+<text x="525" y="178" font-size="11.5" fill="#6B7280">shape the data first,</text>
+<text x="525" y="194" font-size="11.5" fill="#6B7280">then write the code</text>
+<rect x="740.5" y="134" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="741.5" y="144" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="758.5" y="158" font-size="14.5" font-weight="700" fill="#065F46">prove it works</text>
+<text x="758.5" y="178" font-size="11.5" fill="#6B7280">against the real artifact,</text>
+<text x="758.5" y="194" font-size="11.5" fill="#6B7280">never a proxy or a compile</text>
+<rect x="24" y="252" width="952" height="136" rx="16" fill="#ECFDF5" fill-opacity="0.35" stroke="#10B981" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="274" font-size="11" font-weight="700" fill="#065F46">EXECUTION · fan-out and loops</text>
+<rect x="40" y="286" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="296" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="58" y="310" font-size="14.5" font-weight="700" fill="#065F46">workbook selection</text>
+<text x="58" y="330" font-size="11.5" fill="#6B7280">GSD workbooks for phases;</text>
+<text x="58" y="346" font-size="11.5" fill="#6B7280">matching workbook otherwise</text>
+<rect x="273.5" y="286" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="274.5" y="296" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="291.5" y="310" font-size="14.5" font-weight="700" fill="#065F46">workpool waves</text>
+<text x="291.5" y="330" font-size="11.5" fill="#6B7280">one pool per phase step;</text>
+<text x="291.5" y="346" font-size="11.5" fill="#6B7280">one yield per wave unit</text>
+<rect x="507" y="286" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="508" y="296" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="525" y="310" font-size="14.5" font-weight="700" fill="#065F46">poteto-autonomous</text>
+<text x="525" y="330" font-size="11.5" fill="#6B7280">one playbook per phase type;</text>
+<text x="525" y="346" font-size="11.5" fill="#6B7280">one background Task per unit</text>
+<rect x="740.5" y="286" width="219.5" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="741.5" y="296" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="758.5" y="310" font-size="14.5" font-weight="700" fill="#065F46">ralph loops</text>
+<text x="758.5" y="330" font-size="11.5" fill="#6B7280">exec · milestone · debug;</text>
+<text x="758.5" y="346" font-size="11.5" fill="#6B7280">milestone: cap or stall → HITL</text>
+<rect x="24" y="404" width="952" height="136" rx="16" fill="#FFFBEB" fill-opacity="0.35" stroke="#F59E0B" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="426" font-size="11" font-weight="700" fill="#92400E">GUARDS · what stops a run</text>
+<rect x="40" y="438" width="297.3" height="86" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="448" width="4" height="66" rx="2" fill="#F59E0B"/>
+<text x="58" y="462" font-size="14.5" font-weight="700" fill="#92400E">HITL-only pauses</text>
+<text x="58" y="482" font-size="11.5" fill="#6B7280">deploys · deleted data · force-push</text>
+<text x="58" y="498" font-size="11.5" fill="#6B7280">outside messages · failing head</text>
+<text x="58" y="514" font-size="11.5" fill="#6B7280">user-visible bug · validation request</text>
+<rect x="351.3" y="438" width="297.3" height="86" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="352.3" y="448" width="4" height="66" rx="2" fill="#F59E0B"/>
+<text x="369.3" y="462" font-size="14.5" font-weight="700" fill="#92400E">retry once, then HITL</text>
+<text x="369.3" y="482" font-size="11.5" fill="#6B7280">verify fails: one bounded retry</text>
+<text x="369.3" y="498" font-size="11.5" fill="#6B7280">with the evidence attached;</text>
+<text x="369.3" y="514" font-size="11.5" fill="#6B7280">then HITL, both verdicts in STATE</text>
+<rect x="662.7" y="438" width="297.3" height="86" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="663.7" y="448" width="4" height="66" rx="2" fill="#F59E0B"/>
+<text x="680.7" y="462" font-size="14.5" font-weight="700" fill="#92400E">fresh worker per retry</text>
+<text x="680.7" y="482" font-size="11.5" fill="#6B7280">follow-ups get a fresh worker</text>
+<text x="680.7" y="498" font-size="11.5" fill="#6B7280">with the original brief and the</text>
+<text x="680.7" y="514" font-size="11.5" fill="#6B7280">prior report; never resume one</text>
+<line x1="24" y1="550" x2="976" y2="550" stroke="#E5E7EB"/>
+<text x="24" y="568" font-size="10.5" fill="#6B7280">Source: Core skill text, gsd-poteto Poteto-inner section (2026-12-15). Suite table: 32 named entries plus the workbook fallback.</text>
+<text x="976" y="568" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
+</svg>
