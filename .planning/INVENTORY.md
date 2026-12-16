@@ -6,7 +6,7 @@ Counts from commands run on the PR #51 head. Re-run the commands to reproduce.
 - 10 action.yml files: 9 under `actions/` and one in-repo mirror `.github/actions/provider-select`.
 - Runtime: all composite. No node or docker actions, so no deprecated node runtime.
 - Names: install-muse-cli, install-omp-cli, install-qwen-cli, muse-auth, provider-select, qwen-auth, setup-bun-pinned, setup-core, setup-node-pinned.
-- Tests: provider-select (51 per copy), setup-core (7). The other composites have no tests in this repo.
+- Tests: provider-select (56 per copy), setup-core (7). The other composites have no tests in this repo.
 
 ## Workflows
 - 39 workflow files in `.github/workflows/`; 36 declare `workflow_call` (reusable).

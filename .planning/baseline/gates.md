@@ -62,3 +62,12 @@ Run on this branch after the edits, before commit:
 - Red Team YAML check: 0 non-OK lines across `.github/workflows` and `workflow-templates`.
 - actionlint on changed files: only the two known false positives (`workflow_repository` and `workflow_sha`, `muse-review-reusable.yml` lines 117 and 118). They exist on `main`.
 - YAML parse: the seven changed files parse; concurrency values are as intended.
+
+## Review fixes F-1 to F-4 (2026-12-16)
+
+- provider-select: 56 tests per copy (two new). Both copies identical (`check_provider_select_sync.py`).
+- F-1: the job summary and the `selected` stdout line flatten newlines to spaces; `::error::` and `::notice::` lines keep workflow-command escaping.
+- F-2: the force_provider error lists providers as `muse, qwen, openrouter`.
+- F-3: actor logins follow GitHub rules: single hyphens only, at most 39 characters. Checked on 12 sample logins.
+- F-4: `.github/workflows/red-team.yml` (workflow_call) groups on `run_id` for non-PR events.
+- Checks after the edits: hardening OK, pins OK, Red Team check-yaml OK, actionlint (known false positives only), Red Team enforce 8/8.

@@ -111,7 +111,7 @@ same logic; org workflows that check out `./.org-ci` use these, as they use
 | — | Install Qwen CLI | `actions/install-qwen-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; npm pin `0.28.6`, no runtime claim) |
 | — | Install Omp CLI | `actions/install-omp-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; installer has no version pin — optional expected-version check fails closed on mismatch) |
 | — | Qwen auth (soft-fail) | `actions/qwen-auth/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; empty secret is a no-op note so Muse-only runs never break, malformed bundles fail closed) |
-| — | Provider select (exhaustion-only, `provider_order`) | `actions/provider-select/action.yml` | composite step (review template) | C probes · D selects | built | unit-proven by `provider-select-tests.yml` (54 tests per copy) |
+| — | Provider select (exhaustion-only, `provider_order`) | `actions/provider-select/action.yml` | composite step (review template) | C probes · D selects | built | unit-proven by `provider-select-tests.yml` (56 tests per copy) |
 | — | Setup Core (gsd-pstack) | `actions/setup-core/action.yml` | composite step (org workflows) | D only | built | static-proven; first run is in the ship packet |
 
 ---

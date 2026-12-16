@@ -56,3 +56,21 @@ Not decided here, owner or admin actions: O1 (three-bot budget and opt-outs, blo
 | H-E | keep | Recorded as a documented open risk. No change. |
 
 Still open (owner or admin): O1 (three-bot budget and opt-outs; blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (judge unavailable), and the person review of bot commits required before PR #51 can merge.
+
+## Review findings on PR #51 after H-A (2026-12-16)
+
+The first review under the H-A gate posted a verdict (3/5, round 1). The fix loop was not entered: the App token cannot push workflow-file changes, and this PR touches them. So the bot will not push fixes here; each push is a re-review.
+
+| ID | Finding | Status |
+| --- | --- | --- |
+| F-1 | Summary and stdout percent-encoded values | fixed: flattened to one line; tests updated |
+| F-2 | force_provider error printed a Python list repr | fixed |
+| F-3 | actor rule allowed consecutive hyphens | fixed; rule matches GitHub logins |
+| F-4 | red-team (workflow_call) concurrency group keyed on caller name and ref | fixed: run_id for non-PR events |
+| F-5 | stale review runs are no longer cancelled (the H-A consequence) | OPEN: owner decision H-F |
+
+H-F, decision needed. The H-A gate queues runs in one group. A run that is already in progress finishes; a newer run waits and posts last, and GitHub replaces any queued run with a newer one. So the newest head's verdict is the last to post. The merge gate reads the check run on the current head, so a stale verdict cannot satisfy it. The cost is one stale review that runs to completion. Options:
+
+1. Accept F-5 as a documented residual of H-A. The reviewer score stays below 5/5 until the finding closes, so a merge needs an explicit owner exception, as for PR #50.
+2. Revert H-A and wait for a driver change that posts before pushing, which needs the REVIEWER_REF bump (O1 blocks it).
+3. Keep H-A and do not merge PR #51.
