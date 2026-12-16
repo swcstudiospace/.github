@@ -1,0 +1,12 @@
+{
+  "programme": {"notion_parent": "P-SPE-15 .github Upgrade Programme (existing — extend, never duplicate)", "task_title": "Code Actions Expansion — 3-Bot Review, Detection-as-Code, Red Team CI/CD", "graph_id": "gsd-code-actions-expansion-2026-12-14"},
+  "rows": [
+    {"idempotency_key": "gsd-code-actions-expansion-p1", "type": "Issue", "title": "[Phase 1] Three-bot review contract", "status": "Implementing", "gsd_path": ".planning/phases/01-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p1"},
+    {"idempotency_key": "gsd-code-actions-expansion-p2", "type": "Issue", "title": "[Phase 2] Full .github suite gaps", "status": "Implementing", "gsd_path": ".planning/phases/02-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p2"},
+    {"idempotency_key": "gsd-code-actions-expansion-p3", "type": "Issue", "title": "[Phase 3] Detection-as-Code harness+", "status": "Implementing", "gsd_path": ".planning/phases/03-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p3"},
+    {"idempotency_key": "gsd-code-actions-expansion-p4", "type": "Issue", "title": "[Phase 4] Red Team CI/CD pack (L1)", "status": "Implementing", "gsd_path": ".planning/phases/04-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p4"},
+    {"idempotency_key": "gsd-code-actions-expansion-p5", "type": "Issue", "title": "[Phase 5] Enterprise quality gate", "status": "Implementing", "gsd_path": ".planning/phases/05-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p5"},
+    {"idempotency_key": "gsd-code-actions-expansion-p6", "type": "Issue", "title": "[Phase 6] Verification + ship packet", "status": "Implementing", "gsd_path": ".planning/phases/06-*/PLAN.md", "linear_key": "gsd-code-actions-expansion-p6"}
+  ],
+  "sync_rule": "Notion mirrors Linear 1:1 by idempotency_key; PR URL + phase status written back on open/merge. Sub-issue rows mirror expansion-linear-issues.json sub_issues."
+}

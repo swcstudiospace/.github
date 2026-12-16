@@ -1,0 +1,22 @@
+title: "[Q] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Usage questions for org workflows, templates and the Muse
+        Review gate. Link the run or PR you are asking about.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Include repo, workflow name, and run/PR URL where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What have you tried or checked?
+      description: Docs, catalogue entry, check output - anything already ruled out.
+    validations:
+      required: false

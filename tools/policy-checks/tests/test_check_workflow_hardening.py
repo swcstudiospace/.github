@@ -51,6 +51,34 @@ jobs:
       - run: echo hi
 """
 
+FORK_ONLY_OK = """name: ok
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: exit 1
+"""
+
+FORK_ONLY_CHECKOUT = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+"""
+
 OVER_CAP_SECOND = """name: bad
 on:
   workflow_dispatch:
@@ -89,6 +117,15 @@ class HardeningGuardTests(unittest.TestCase):
 
     def test_comment_only_guard_and_flow_form_fail(self):
         p = run_guard({"bad.yml": COMMENT_ONLY_GUARD})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("fork guard", p.stdout)
+
+    def test_fork_only_fail_closed_job_passes(self):
+        p = run_guard({"ok.yml": FORK_ONLY_OK})
+        self.assertEqual(p.returncode, 0, p.stdout)
+
+    def test_fork_only_job_with_checkout_fails(self):
+        p = run_guard({"bad.yml": FORK_ONLY_CHECKOUT})
         self.assertEqual(p.returncode, 1)
         self.assertIn("fork guard", p.stdout)
 

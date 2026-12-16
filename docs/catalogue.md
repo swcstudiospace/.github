@@ -28,7 +28,7 @@ escalate to the session lane; adoption follows activity. "Split" =
 
 | # | Action | Code | Trigger | Split | Status | Proof |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Review | per-repo caller from `workflow-templates/muse-review.yml` (ADR-0021) | PR opened/updated, dispatch | C reviews/fixes (three-bot hierarchy: Muse > Qwen > OpenRouter, replace-on-failure, any-error trigger, sticky per run — `docs/three-bot-review.md`) · D gates/merges | live | live-proven (org-wide gate; in this repo: PRs #14/#15); the three-bot hierarchy wiring is static-proven only — inert until the REVIEWER_REF bump lands the hierarchy driver |
+| 1 | Review | per-repo caller from `workflow-templates/muse-review.yml` (ADR-0021) | PR opened/updated, dispatch | C reviews/fixes (three-bot hierarchy: Muse > Qwen > OpenRouter, ordered fallback, split trigger (gate exhaustion-only / advisory any-error), sticky per run — `docs/three-bot-review.md`) · D gates/merges | live | live-proven (org-wide gate; in this repo: PRs #14/#15); the three-bot hierarchy wiring is static-proven only — inert until the REVIEWER_REF bump lands the hierarchy driver |
 | 2 | Triage | `.github/workflows/muse-triage.yml` + template | issue/PR opened | C proposes · D applies | scaffold | static-proven |
 | 3 | Bug-fix | `.github/workflows/muse-bug-fix.yml` | `muse:fix` label / dispatch | C implements · D tests · gate merges | built (Wave 3d) | dispatch-proven machinery (guard/checkout/loop/diagnostic all run end-to-end on the scratch fixture); fix convergence NOT proven — two attempts (60-min timeout; bounded attempt, no verified fix, no verdict recorded). Parked with evidence; see RUNLOG |
 | 4 | Feature-request | `.github/workflows/muse-feature-request.yml` | `muse:feature` label / dispatch | C uplifts · H confirms scope | built (Wave 3d) | dispatch-proven (scratch fixture: sub-issues created, uplift comment posted) |
@@ -51,6 +51,7 @@ escalate to the session lane; adoption follows activity. "Split" =
 | 16 | Container & IaC Scan Triage | `.github/workflows/container-iac-scan-triage.yml` | Trivy/Checkov results | C assesses · D re-scan is the verdict | built (Wave 3b) | dispatch-proven (scratch Trivy fixture) |
 | 17 | Advisory Impact Analysis | `.github/workflows/advisory-impact-analysis.yml` | new advisory / audit failure | C analyses · D verifies | built (Wave 3b) | dispatch-proven (scratch: GHSA-m6qr-m48x-3xhh reachability analysis) |
 | 18 | Supply-Chain Pin Audit | `.github/workflows/supply-chain-pin-audit.yml` | monthly + workflow-file PRs | D only | built (Wave 3a) | dispatch-proven (scratch: clean scan + standing issue filed) |
+| 36 | Red Team CI/CD | `red-team.mjs` + `red-team.cases.json`, `.github/workflows/red-team.yml` | PRs touching CI/CD + weekly + dispatch | D only | built (expansion) | dispatch-proven (8/8 report and enforce on the PR head); enforcing since the U4 flip, required-check change pending admin (O2) |
 
 ## Compliance & policy
 

@@ -1,0 +1,1 @@
+{"description":"Detection-as-Code gauntlet caller: lint/schema, Sigma checks, fixture replay both directions, false-positive sweep, backend compile proof and ATT&CK coverage for a detection rule corpus (e.g. swcstudiospace/detections). Detection PRs stay human-merge-only.","filePatterns":["rules/**","tests/**","baselines/**"],"name":"Detection Pipeline (org)"}

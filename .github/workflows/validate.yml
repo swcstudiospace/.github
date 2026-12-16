@@ -7,6 +7,10 @@
 #      repo must be pinned to a full commit SHA.
 #   2. provider-select sync check (Wave 3): the two provider-select
 #      copies must stay byte-identical until a later wave dedups them.
+#   3. Red Team (catalogue 36, Code Actions Expansion Phase 5):
+#      node red-team.mjs in enforce mode - every attack fixture must stay
+#      recognised by the guard semantics above (U4 flip, first green 8/8
+#      and a green enforce dispatch recorded in the ship PR).
 #
 # Action refs below copy the exact SHA pins already used across this
 # repo (Wave 1 forensic pin audit), so this file passes its own guard.
@@ -48,3 +52,51 @@ jobs:
 
       - name: Workflow hardening guard tests
         run: python3 -m unittest discover -s tools/policy-checks/tests
+
+  # Fail-closed twin for fork PRs. The `Red Team` job below is skipped on a
+  # fork PR (estate fork guard) and GitHub counts a skipped required check as
+  # passing; this job shares its name and fails, so the required check cannot
+  # be satisfied by a fork. It checks out nothing and uses no secrets.
+  red-team-fork-block:
+    name: Red Team
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed on fork PRs
+        run: |
+          echo "::error::Red Team does not run on fork PRs; a maintainer must re-open the change from a branch in this repository."
+          exit 1
+
+  red-team-l1:
+    name: Red Team
+    # Same-repo fork guard (estate law, as above).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Enforcing (HITL U4): flipped in the ship PR after the first green
+      # 8/8 report and a green enforce dispatch. A missed attack fails the
+      # job. The check name `Red Team` is the context for the admin-applied
+      # required-check change (O2). Node is preinstalled on ubuntu-24.04
+      # runners; the pack has zero deps.
+      - name: Red Team cases (enforce)
+        run: |
+          set -euo pipefail
+          node --version
+          node red-team.mjs --mode enforce --out red-team-report.json | tee red-team-report.txt
+          {
+            echo "### Red Team (enforce)"
+            echo ""
+            echo '```'
+            cat red-team-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Structural YAML check (red-team surfaces)
+        run: node red-team.mjs --check-yaml .github/workflows/*.yml workflow-templates/*.yml
