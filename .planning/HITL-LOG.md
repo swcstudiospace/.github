@@ -44,3 +44,15 @@ Recommendations, not applied. Status PENDING owner for every row.
 | H-E | install-omp-cli pinning (toolkit open risk 1): the installer script is fetched unpinned from omp.sh | (1) keep as a documented open risk; (2) vendor the installer with a digest; (3) download the pinned release asset with a digest | (1) for this PR |
 
 Not decided here, owner or admin actions: O1 (three-bot budget and opt-outs, blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (the judge is unavailable; the ship gate is advisory), and the hold on PR #51.
+
+## Owner answers, 2026-12-16 (poteto pass 5 form)
+
+| ID | Answer | What happens on this branch |
+| --- | --- | --- |
+| H-A | gate | Applied: `cancel-in-progress: false` on `.github/workflows/muse-review.yml`, `workflow-templates/muse-review.yml` and `.github/workflows/muse-review-reusable.yml`. A run that pushes a fix now posts its verdict. The loop runs to convergence; the owner reviews the final commits. |
+| H-B | add | Applied: concurrency on `workflow-templates/ci-standard.yml`, `detection-pipeline.yml`, `muse-triage.yml` and `red-team.yml`. `cancel-in-progress` only for `pull_request`. |
+| H-C | toolkit scope | Recorded: no composite or workflow diagrams; no tests for the seven untouched composites. P4 and P5 close at this scope. |
+| H-D | follow-up PR, report-only | Prepared on a local branch from `origin/main`, not pushed. It opens after PR #51 merges, so it does not run under the current gate, which cancels pushing runs. |
+| H-E | keep | Recorded as a documented open risk. No change. |
+
+Still open (owner or admin): O1 (three-bot budget and opt-outs; blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (judge unavailable), and the person review of bot commits required before PR #51 can merge.

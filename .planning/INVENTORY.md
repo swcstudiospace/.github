@@ -12,7 +12,7 @@ Counts from commands run on the PR #51 head. Re-run the commands to reproduce.
 - 39 workflow files in `.github/workflows/`; 36 declare `workflow_call` (reusable).
 - Top-level `permissions:` present in 39 of 39.
 - `timeout-minutes` present in 39 of 39 (the hardening guard enforces per-job caps).
-- `concurrency:` present in 5 of 39 workflows (`muse-review`, `muse-review-reusable`, `provider-select-tests`, `red-team`, `validate`) and in 1 of 5 templates (`muse-review`). Counted by `.planning/baseline/inventory_csv.py`.
+- `concurrency:` present in 5 of 39 workflows (`muse-review`, `muse-review-reusable`, `provider-select-tests`, `red-team`, `validate`) and in 5 of 5 templates (`muse-review`, `ci-standard`, `detection-pipeline`, `muse-triage`, `red-team`). Counted by `.planning/baseline/inventory_csv.py`.
 - `pull_request_target`: mentioned in 1 file (policy-as-code-check.yml). It appears in comments; the hardening guard forbids it as a trigger.
 - Workflow templates: 5 in `workflow-templates/`.
 

@@ -50,3 +50,15 @@ Every row is an observed result from this run. "NOT RUN" means the gate did not 
 - gitleaks 8.30.1: RUN (was NOT RUN). 0 findings on the working tree and across 32 commits.
 - Toolkit generator checks (fit, margin, overlap, XML) are present in `profile/diagrams/make_diagrams.mjs` and `svg_kit.mjs`.
 - No code changed in this pass; the docs and planning files changed. The gates recorded above at 6f7b73b still describe the code.
+
+## Verification after H-A and H-B (2026-12-16)
+
+Run on this branch after the edits, before commit:
+
+- Workflow hardening: OK, 39 workflows (`check_workflow_hardening.py`).
+- SHA pins: OK, 54 files (`check_action_pins.py`).
+- Provider-select copies: identical (`check_provider_select_sync.py`).
+- Policy unit tests: OK (`tools/policy-checks/tests`).
+- Red Team YAML check: 0 non-OK lines across `.github/workflows` and `workflow-templates`.
+- actionlint on changed files: only the two known false positives (`workflow_repository` and `workflow_sha`, `muse-review-reusable.yml` lines 117 and 118). They exist on `main`.
+- YAML parse: the seven changed files parse; concurrency values are as intended.

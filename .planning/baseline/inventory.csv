@@ -38,11 +38,11 @@ path,kind,triggers,workflow_call,concurrency,top_permissions,jobs_missing_timeou
 .github/workflows/test-gap-hunter.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
 .github/workflows/validate.yml,workflow,pull_request push,False,True,True,0,3,3,0,0,0
 .github/workflows/version-law-enforcement.yml,workflow,workflow_call,True,False,True,0,2,2,0,0,0
-workflow-templates/ci-standard.yml,workflow-template,pull_request push,False,False,True,0,2,0,0,2,0
-workflow-templates/detection-pipeline.yml,workflow-template,pull_request,False,False,True,0,1,0,0,1,0
+workflow-templates/ci-standard.yml,workflow-template,pull_request push,False,True,True,0,2,0,0,2,0
+workflow-templates/detection-pipeline.yml,workflow-template,pull_request,False,True,True,0,1,0,0,1,0
 workflow-templates/muse-review.yml,workflow-template,pull_request workflow_dispatch,False,True,True,0,6,6,0,0,0
-workflow-templates/muse-triage.yml,workflow-template,issues pull_request,False,False,True,0,2,0,0,2,0
-workflow-templates/red-team.yml,workflow-template,pull_request schedule workflow_dispatch,False,False,True,0,1,0,0,1,0
+workflow-templates/muse-triage.yml,workflow-template,issues pull_request,False,True,True,0,2,0,0,2,0
+workflow-templates/red-team.yml,workflow-template,pull_request schedule workflow_dispatch,False,True,True,0,1,0,0,1,0
 actions/install-muse-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0
 actions/install-omp-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0
 actions/install-qwen-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0

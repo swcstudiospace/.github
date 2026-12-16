@@ -97,8 +97,8 @@ This update supersedes the Run 4 table for the phases listed.
 | 1. Discovery and ground truth | done: baseline recorded; required checks read with admin evidence (`baseline/required-checks.md`) |
 | 2. Inventory | done: per-file CSV `baseline/inventory.csv` (54 rows) from `baseline/inventory_csv.py`; INVENTORY counts corrected |
 | 3. Tracker mapping | done: n1 closures and toolkit supersession recorded; host-only sync items in SYNC-QUEUE |
-| 4. Actions upgrade | partial: provider-select, setup-core and concurrency on the PR workflows done. Open: Q8 for four PR-triggered templates; per-action tests for the other seven composites (decision H-C) |
-| 5. Diagrams and docs | toolkit scope content verified (V1 to V4): 12 SVGs, 9 pages, catalogue rows, runbook risks, front door. Open: diagrams for composites and workflows (decision H-C) |
-| 6. Critique and HITL batch | partial: decisions H-A to H-E pending in `HITL-LOG.md` |
-| 7. Verification gates | done for evidence: zizmor and gitleaks run (`baseline/scans.md`). Q10 open (H-D) |
-| 8. Integration, milestone audit, complete, cleanup | not started: blocked by H-A to H-E, the hold on PR #51, and the exhausted OpenRouter credit (judge unavailable). The complete step is irreversible |
+| 4. Actions upgrade | done at the decided scope: provider-select, setup-core, concurrency on the PR workflows and on the four PR-triggered templates (H-B). Per-action tests for the seven untouched composites are out of scope (H-C) |
+| 5. Diagrams and docs | done at the toolkit scope (H-C): 12 SVGs, 9 pages, catalogue rows, runbook risks and front door verified (V1 to V4). Composite and workflow diagrams are out of scope (H-C) |
+| 6. Critique and HITL batch | done: owner answers H-A to H-E recorded in `HITL-LOG.md`; H-A and H-B applied on this branch |
+| 7. Verification gates | done for evidence: zizmor and gitleaks run (`baseline/scans.md`). Q10 decided (H-D): report-only follow-up PR, prepared locally, opened after PR #51 merges |
+| 8. Integration, milestone audit, complete, cleanup | not started: blocked by the hold on PR #51, the owner items O1, O2 and Q9, and the exhausted OpenRouter credit. The complete step is irreversible |

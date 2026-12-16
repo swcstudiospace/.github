@@ -87,7 +87,7 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 ## Run 5 (2026-12-16, poteto pass 5)
 
 - Scans run: zizmor 1.33.1 (83 active, all on code already on `main`) and gitleaks 8.30.1 (clean). See `baseline/scans.md`.
-- Toolkit spec checked against the repository (V1 to V4): diagrams, component pages, catalogue rows, runbook risks and front door present. One stale catalogue row fixed (provider-select).
+- Toolkit spec checked (V1 to V4). One stale catalogue row fixed (provider-select).
+- Owner answers H-A to H-E recorded in `HITL-LOG.md`. Applied on this branch: H-A (review gate `cancel-in-progress: false`) and H-B (concurrency on four PR-triggered templates). H-C and H-E: no change. H-D: follow-up report-only PR prepared locally; it opens after PR #51 merges.
 - Ship status: the GSD phase-count gap no longer appears. Current gap: the OpenRouter credit is exhausted, so the judge is unavailable (advisory).
-- PR #51 stays on hold. Its head on origin is 6f7b73b. Local commits after it are not pushed.
-- Decisions H-A to H-E are pending in `HITL-LOG.md`.
+- PR #51 stays on hold: no merge until a person reviews the bot commits. The branch is pushed so that H-A takes effect, since a pull_request run uses the workflow file from the PR head.
