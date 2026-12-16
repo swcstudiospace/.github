@@ -8,6 +8,40 @@ whole loop.
 
 ![How the two plugins compose](../profile/diagrams/core-gsd-pstack.svg)
 
+*Figure: Core (gsd-pstack): how the two plugins compose.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+GSD-Core owns the outer loop; pstack runs inside each plan; /gsd-poteto and runner.py join them
+
+- GSD-CORE · OUTER LOOP · PSTACK · EXECUTION
+- Milestones & phases · poteto-mode
+- one command for both plugins
+- ROADMAP · STATE · phase dirs · executes inside each plan
+- free text or <subcommand>
+- discuss → plan → execute · smallest change · prove it
+- subcommand or free text
+- Gates · Workpool waves
+- plan-checker · UAT · verify · wave units, one yield each
+- runner.py · dispatch
+- discuss is the question layer · Swarm workpool protocol
+- exact first token wins
+- else scored · HITL on near-tie
+- Lifecycle record · Ralph loops
+- .planning/ on disk · exec · milestone · debug
+- dispatch
+- GSD-Core owns this state · milestone: cap or stall → HITL
+- tools.json · registry
+- 71 tools, validated
+- run state → .gsd/<tool>/runs
+- .planning/ · GSD record · .gsd/<tool>/runs · Core · Done = evidenced pass
+- STATE · ROADMAP · phase plans · recorded before work begins · verifying → done on a pass
+- GSD lifecycle truth · selections.jsonl per dispatch · verdict from the verify leg
+- Registry and suite counts: Core skill text as of 2026-12-15. Dispatch order is the runner contract.
+
+</details>
+
 ## Parts
 
 | Part | Role | What it owns or does |

@@ -89,7 +89,7 @@ function coreComposition() {
 
 function gsplLoop() {
   const d = new Doc('gspl-loop.svg', 430, 'The GSPL loop: one phase, end to end',
-    'Graph State Phase Loop: each programme is a state machine walked phase by phase, gate by gate',
+    'uplift, decompose, execute, verify, gate, record: one pass per phase; state lives in files, not chat',
     'Fail-closed: a red gate stops the loop; checks are never weakened to pass. Human gates stay human.');
   const stages = [
     ['Uplift', ['prompt \u2192 XML spec', 'graph of thought'], 'green'],
@@ -125,7 +125,7 @@ function providerHierarchy() {
   d.link([[863, 216], [863, 268]], { tone: 'rose', label: 'exhausted', lx: 873, ly: 246 });
   d.card(M, 372, W - 2 * M, 110, { title: 'Classification rules (classify.py)', lines: [
     'Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127) \u2192 provider-outage, never usage-exhausted.',
-    'HTTP 402 / 429 \u2192 usage-exhausted \u00b7 401 / 403 \u2192 auth-invalid \u00b7 500\u2013504 \u2192 provider-outage.',
+    'HTTP 402 / 429 \u2192 usage-exhausted \u00b7 401 / 403 \u2192 auth-invalid \u00b7 500, 502\u2013504 \u2192 provider-outage.',
     'An explicit HTTP status is checked before spawn text; exit-0 output is a provider response.',
     'Retryable classes get exactly one retry after backoff; they never advance the hierarchy.'], tone: 'white' });
   return d;
@@ -258,12 +258,12 @@ const components = {
 
 function gsdCoreComponents() {
   const d = new Doc('gsd-core-components.svg', 600, 'GSD-Core: the outer loop',
-    'Milestones, roadmap and phases on disk; every phase runs discuss, plan, execute, verify; irreversible steps wait for an override',
+    'new-milestone opens a milestone once; each phase runs discuss, plan, execute, verify; irreversible steps wait for an override',
     'Source: Core skill list and gsd-poteto workflow (2026-12-15); profile record (2026-12-08) for the gates.');
   const grid = cols(5, M, W - M, 14);
   d.frame(M, 100, W - 2 * M, 146, 'PER PHASE · repeats for every phase in ROADMAP.md', 'indigo');
   const top = [
-    ['new-milestone', ['update PROJECT.md', 'route to requirements']],
+    ['next phase', ['from ROADMAP.md', 'one phase at a time']],
     ['discuss', ['adaptive questions', 'before planning']],
     ['plan', ['PLAN.md per phase', 'plan-checker gate']],
     ['execute', ['dependency-aware', 'waves of plans']],
@@ -274,14 +274,14 @@ function gsdCoreComponents() {
   d.frame(M, 268, W - 2 * M, 146, 'CLOSE A MILESTONE · irreversible steps are gated', 'indigo');
   // Row two runs right to left under verify, so the hand-off is one vertical arrow.
   const bottom = [
-    ['ship', ['PR and review', 'after verify passes']],
-    ['audit', ['vs original intent', 'gap-closure phases']],
-    ['complete', ['archive the milestone', 'needs explicit override']],
-    ['cleanup', ['archive phase dirs', 'of completed milestones']],
-  ].map(([title, lines], k) => d.card(grid[4 - k][0], 302, grid[4 - k][1], 86, { title, lines, tone: 'indigo' }));
+    ['ship', ['PR and review', 'after verify passes'], 'indigo'],
+    ['audit', ['vs original intent', 'gap-closure phases'], 'indigo'],
+    ['Human gate', ['explicit override', 'before complete'], 'amber'],
+    ['complete', ['archive the milestone', 'after the override'], 'indigo'],
+    ['cleanup', ['archive phase dirs', 'of completed milestones'], 'indigo'],
+  ].map(([title, lines, tone], k) => d.card(grid[4 - k][0], 302, grid[4 - k][1], 86, { title, lines, tone, dashed: tone === 'amber' }));
   d.link([top[4].b, bottom[0].t], { tone: 'indigo' });
-  for (let k = 0; k < 3; k++) d.link([bottom[k].l, bottom[k + 1].r], { tone: 'indigo' });
-  d.card(grid[0][0], 302, grid[0][1], 86, { title: 'Human gate', lines: ['explicit override', 'before complete'], tone: 'amber', dashed: true });
+  for (let k = 0; k < 4; k++) d.link([bottom[k].l, bottom[k + 1].r], { tone: 'indigo' });
 
   d.frame(M, 436, W - 2 * M, 128, 'STATE · GATES · TOOLS', 'slate');
   const row3 = cols(3, M, W - M, 14);

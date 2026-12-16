@@ -6,6 +6,34 @@ semantics the other FSM programmes conform to.
 
 ![Ultrathink](../profile/diagrams/component-ultrathink.svg)
 
+*Figure: Ultrathink · the planning layer.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Rewrites a raw prompt into an XML-tagged spec and a Graph of Thought before any code exists
+
+- INTERNALS
+- Operator prompt · Uplift · XML spec + graph
+- raw request, kept verbatim · prompt → XML spec · nodes → branches → · constraints, acceptance, nodes
+- constraints · checks · critique → synthesis
+- Client loop · Decisions
+- Host agent · Issues and mirror
+- host answers stages · recorded fallbacks
+- answers each planning stage · issues, sub-issues, Notion
+- server assembles · provider + reasons
+- Tracking · ADLC FSM
+- Operator decisions · Loop Contract
+- Linear sub-issues · Loop Contract
+- HITL answers, one at a time · reference semantics for FSMs
+- mirrored in Notion · reference semantics
+- Status (profile record)
+- LIVE: 9 connector tools at parity with the Omp surface.
+- Release-train anchor leg is dry-run only; first live submit awaits authorisation.
+- Source: profile record as of 2026-12-08. Counts and status are the profile's own record, not re-verified here.
+
+</details>
+
 ## Parts
 
 | Part | What it does |

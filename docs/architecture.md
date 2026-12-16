@@ -9,6 +9,36 @@ Read the diagram top-down in design order: **Agent/Bot → Layer → Models → 
 
 ![Agents, layers, models, users](../profile/diagrams/architecture.svg)
 
+*Figure: Agents, layers, models, users.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Read top-down in design order: Agent/Bot → Layer → Models → User. Any agent or bot can drive the Toolkit.
+
+- 1 · AGENT / BOT — what asks for work
+- Muse · Omp · Actions bots · Other agents
+- Omp replacement · VPS · harness with Task subagents · review · triage · fix loops · Cursor · Claude Code · Grok
+- bot: muse-code-review[bot] · installed in Actions as a CLI · self-hosted vps runner · any MCP or CLI host
+- 2 · LAYER — Core (gsd-pstack) and the USSR Toolkit services
+- GSD-Core · outer loop · pstack · poteto-mode · /gsd-poteto + subcommands
+- milestones · roadmap · phases · execution inside each plan · one entry point, both plugins
+- .planning/ state on disk · workers · waves · ralph loops · runner.py over tools.json
+- Ultrathink · Substrate · Swarm · Realm · Review gate
+- planning layer · memory fabric · task graphs · waves · persistent sandboxes · org Actions: 5/5
+- prompt → spec + graph · ledger · memory · KB · signed gate verdicts · checkpoints · attach · + green CI · humans
+- 3 · MODELS — exposed through the exhaustion-only provider hierarchy
+- Tier 1 · Muse · Tier 2 · Qwen · Tier 3 · OpenRouter · More models
+- muse-ember-1.1 (default) · qwen4-max (default) · meta/muse-ember-1.1:free · new provider = probe +
+- preflight: muse usage · classified on first call · HTTP 402 / 429 · quota text · classifier + tier order
+- 4 · USER — the operator and the human gates (HITL decisions flow back up)
+- Operator · Human gates
+- sets intent · answers HITL · merge of record · deploys
+- reads the verdict and the PR · deletes · licences · money
+- Versions and counts: profile record (2026-12-08) and Core skill text (2026-12-15). Not re-verified live.
+
+</details>
+
 ## 1 · Agent / Bot — what asks for work
 
 | Actor | Role today | How it attaches |
@@ -78,9 +108,45 @@ and is recorded in `.planning/` or the tracker of record.
 
 ![The GSPL loop](../profile/diagrams/gspl-loop.svg)
 
+*Figure: The GSPL loop: one phase, end to end.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+uplift, decompose, execute, verify, gate, record: one pass per phase; state lives in files, not chat
+
+- prompt → XML spec · phases and plans · poteto-mode · tests · receipts · review 5/5 and · memory and ledger
+- graph of thought · tracked issues · inside each plan · exit codes, · green CI, or a · state for the
+- not claims · human gate · next loop
+- repeats per phase: state lives in files, not chat
+- Fail-closed throughout
+- a red gate stops the loop; nothing is weakened to pass
+- state lives in files and ledgers, never in conversation memory
+- Fail-closed: a red gate stops the loop; checks are never weakened to pass. Human gates stay human.
+
+</details>
+
 ## The review gate
 
 ![Review gate](../profile/diagrams/review-gate.svg)
+
+*Figure: Review gate: from PR to main.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Every change lands as a PR; it merges only at a genuine 5/5 with all CI green on its own head
+
+- PR opened · Policy gates · Providers · Review + fix · Verdict + CI
+- caller template · pins · hardening · tier order · driver scores · auto-merge armed
+- per repo · provider sync · exhaustion only · fix loop on head · only at 5/5 + CI
+- Exceptions: a human or a fail-closed stop, never a quiet route-around
+- Red gate → fix loop · Providers exhausted · Detections repo · Human gates
+- a failing check stops the loop · all configured tiers used up · human-merge-only exception · deploys · deletes · licences
+- checks are never weakened · exit 3 · nothing merges · never auto-merged · agents prepare, humans decide
+- Source: org .github README and catalogue (platform laws). Gate detail: docs/architecture.md.
+
+</details>
 
 A PR merges only when the review scores a genuine 5/5 **and** the PR's own CI is
 green on its head. A red gate stops the loop; it is never weakened. Exceptions
@@ -99,3 +165,7 @@ are human or fail-closed by design.
 Counts and versions come from the profile record (2026-12-08) and the Core skill
 text (2026-12-15). They were not re-verified against live services for this page.
 Component pages say where each claim comes from.
+
+## Coverage
+
+Per-component coverage, with the gaps named, is in the [coverage checklist](coverage-checklist.md).

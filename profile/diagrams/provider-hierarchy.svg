@@ -72,7 +72,7 @@
 <rect x="25" y="382" width="4" height="90" rx="2" fill="#9CA3AF"/>
 <text x="42" y="396" font-size="14.5" font-weight="700" fill="#1F2937">Classification rules (classify.py)</text>
 <text x="42" y="416" font-size="11.5" fill="#6B7280">Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127) → provider-outage, never usage-exhausted.</text>
-<text x="42" y="432" font-size="11.5" fill="#6B7280">HTTP 402 / 429 → usage-exhausted · 401 / 403 → auth-invalid · 500–504 → provider-outage.</text>
+<text x="42" y="432" font-size="11.5" fill="#6B7280">HTTP 402 / 429 → usage-exhausted · 401 / 403 → auth-invalid · 500, 502–504 → provider-outage.</text>
 <text x="42" y="448" font-size="11.5" fill="#6B7280">An explicit HTTP status is checked before spawn text; exit-0 output is a provider response.</text>
 <text x="42" y="464" font-size="11.5" fill="#6B7280">Retryable classes get exactly one retry after backoff; they never advance the hierarchy.</text>
 <line x1="24" y1="490" x2="976" y2="490" stroke="#E5E7EB"/>

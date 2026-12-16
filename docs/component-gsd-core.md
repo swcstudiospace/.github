@@ -4,6 +4,29 @@
 
 ![GSD-Core: the outer loop](../profile/diagrams/gsd-core-components.svg)
 
+*Figure: GSD-Core: the outer loop.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+new-milestone opens a milestone once; each phase runs discuss, plan, execute, verify; irreversible steps wait for an override
+
+- PER PHASE · repeats for every phase in ROADMAP.md
+- next phase
+- from ROADMAP.md · adaptive questions · PLAN.md per phase · dependency-aware · conversational UAT
+- one phase at a time · before planning · plan-checker gate · waves of plans · UAT gate
+- CLOSE A MILESTONE · irreversible steps are gated
+- cleanup · complete · Human gate · audit · ship
+- archive phase dirs · archive the milestone · explicit override · vs original intent · PR and review
+- of completed milestones · after the override · before complete · gap-closure phases · after verify passes
+- STATE · GATES · TOOLS
+- State on disk · Gates · Tools and agents
+- STATE.md · ROADMAP.md · plan-checker before execute · gsd-core/bin/gsd-tools.cjs (node)
+- phase dirs: CONTEXT · PLAN · SUMMARY · UAT before ship · workflows/ · agents/ · skills
+- Source: Core skill list and gsd-poteto workflow (2026-12-15); profile record (2026-12-08) for the gates.
+
+</details>
+
 ## Components
 
 | Component | What it does | Where it lives |

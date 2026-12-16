@@ -5,6 +5,33 @@ and writes. It keeps the record that steers the next task.
 
 ![Substrate](../profile/diagrams/component-substrate.svg)
 
+*Figure: Substrate · the memory fabric.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Shared memory and coordination: Postgres index, hash-chained ledger, memory graph, knowledge base
+
+- INTERNALS
+- Sessions and events · Work orders · Recall for next task
+- agents write; HTIL bus reads · Postgres · sessions · event-driven queue · memory steers the next loop
+- HTIL bus · first claim wins
+- Project planning state · Queued work orders
+- hash-chained log · derived memory
+- .planning ingested as graph · to the session lane
+- GreptimeDB backend · Hindsight
+- Anchors
+- Ledger writes · Anchor roots
+- LightRAG corpora · Solana devnet
+- from Ultrathink, Swarm, Realm · roots and counts only
+- project-curated · roots + counts
+- Status (profile record)
+- LIVE: 89 MCP tools at operator parity, including the queue's five.
+- Two-claimant queue proof passed on the production deployment.
+- Source: profile record as of 2026-12-08. Counts and status are the profile's own record, not re-verified here.
+
+</details>
+
 ## Parts
 
 | Part | What it does |

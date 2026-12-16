@@ -5,6 +5,32 @@ reconciled against finite states, and the workspace root is fail-closed.
 
 ![Realm](../profile/diagrams/component-realm.svg)
 
+*Figure: Realm · persistent sandboxes.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Per-project sandboxes: runtimes and worktrees reconciled to finite states, with secure attach
+
+- INTERNALS
+- Sandbox requests · Event log · Persistent sandbox
+- per project and per graph · reconciled states · per-graph JSONL · runtimes and worktrees per project
+- source of truth
+- Checkpoints
+- Operator attach · Event log
+- snapshot · restore · rcap2 UCAN + SIWS
+- rcap2 UCAN + SIWS · source of truth for the graph
+- Root guard · Anchor publish
+- Checkpoint requests · Anchor publish
+- fail-closed roots · admitted, not run
+- snapshot and restore · deliberately not yet run
+- Status (profile record)
+- LIVE: 36 connector tools (MCP + ACP); blocked list empty.
+- Anchor publish admitted but unexercised; the FSM programme has not started.
+- Source: profile record as of 2026-12-08. Counts and status are the profile's own record, not re-verified here.
+
+</details>
+
 ## Parts
 
 | Part | What it does |

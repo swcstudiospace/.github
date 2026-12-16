@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="430" viewBox="0 0 1000 430" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
 <title id="t">The GSPL loop: one phase, end to end</title>
-<desc id="d">Graph State Phase Loop: each programme is a state machine walked phase by phase, gate by gate</desc>
+<desc id="d">uplift, decompose, execute, verify, gate, record: one pass per phase; state lives in files, not chat</desc>
 <defs>
 <linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
 <linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
@@ -16,7 +16,7 @@
 <rect width="1000" height="78" fill="url(#hd)"/>
 <rect y="78" width="1000" height="3" fill="url(#ac)"/>
 <text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">The GSPL loop: one phase, end to end</text>
-<text x="24" y="64" font-size="12" fill="#6B7280">Graph State Phase Loop: each programme is a state machine walked phase by phase, gate by gate</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">uplift, decompose, execute, verify, gate, record: one pass per phase; state lives in files, not chat</text>
 <rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
 <text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
 <rect x="24" y="128" width="140.3" height="96" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>

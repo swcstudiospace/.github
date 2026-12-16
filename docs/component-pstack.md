@@ -4,6 +4,30 @@
 
 ![pstack components](../profile/diagrams/pstack-components.svg)
 
+*Figure: pstack: execution inside each plan.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+poteto-mode principles judge each change; workbooks, workpool waves and ralph loops run it; HITL-only pauses guard it
+
+- PRINCIPLES · how every change is judged
+- smallest change · delete before add · name the data shape · prove it works
+- least diff that meets the · remove dead code first, · shape the data first, · against the real artifact,
+- goal; no drive-by edits · then add the minimum · then write the code · never a proxy or a compile
+- EXECUTION · fan-out and loops
+- workbook selection · poteto-autonomous
+- GSD workbooks for phases; · one pool per phase step; · one playbook per phase type; · exec · milestone · debug;
+- matching workbook otherwise · one yield per wave unit · one background Task per unit · milestone: cap or stall → HITL
+- GUARDS · what stops a run
+- retry once, then HITL · fresh worker per retry
+- deploys · deleted data · force-push · verify fails: one bounded retry · follow-ups get a fresh worker
+- outside messages · failing head · with the evidence attached; · with the original brief and the
+- user-visible bug · validation request · then HITL, both verdicts in STATE · prior report; never resume one
+- Source: Core skill text, gsd-poteto Poteto-inner section (2026-12-15). Suite table: 32 named entries plus the workbook fallback.
+
+</details>
+
 ## Principles (poteto-mode)
 
 | Principle | What it changes |

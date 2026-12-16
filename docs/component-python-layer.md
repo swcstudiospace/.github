@@ -4,6 +4,43 @@
 
 ![runner.py dispatch flow](../profile/diagrams/dispatch-flow.svg)
 
+*Figure: runner.py: from request to a verified run.*
+
+<details>
+<summary>Text description of this diagram</summary>
+
+Explicit first token wins; otherwise scored; HITL on a near-tie; every run is recorded before work begins
+
+- Request
+- /gsd-poteto <tool> <prompt>
+- or free text; --tool beats the token
+- First token a registry name? · Explicit tool
+- yes
+- exact match after one leading / · mode explicit_first_token is recorded;
+- lowercased; trailing :;, stripped · the run is verified like any other
+- no: score the full prompt
+- Score the prompt
+- suite router patterns + the
+- registry's declared cues · Fallback: workbook-select
+- below the confidence threshold,
+- the workbook-select route runs
+- One clear winner?
+- materially different ties park;
+- weak scores fall back
+- Park for HITL
+- clear winner
+- two materially different tools
+- inside the ambiguity margin: ask
+- Record before work
+- .gsd/<tool>/runs · selections.jsonl
+- then the work starts
+- Work → verifying → done · Status and resume
+- done only on an evidenced pass · runner.py status / resume --run <id>
+- from the tool's verify leg · reports recorded state and owed work
+- Source: Core skill text, gsd-poteto subcommand dispatch (2026-12-15). Implementation: Core omp-plugin/scripts/runner.py.
+
+</details>
+
 ## Scripts
 
 | Script | What it does | Notes |
