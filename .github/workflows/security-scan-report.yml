@@ -50,8 +50,9 @@ jobs:
         run: |
           set -uo pipefail
           zizmor --version
-          zizmor --offline --format plain .github/workflows workflow-templates actions > zizmor.txt 2>&1
-          rc=$?
+          # The runner runs bash with -e: capture the exit code instead of letting it end the step.
+          rc=0
+          zizmor --offline --format plain .github/workflows workflow-templates actions > zizmor.txt 2>&1 || rc=$?
           {
             echo "## zizmor 1.33.1 (report only)"
             echo
