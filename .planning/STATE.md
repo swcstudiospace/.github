@@ -69,3 +69,11 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - Enforce dispatch green on the PR head: run 49784302403.
 - Flip commit: `validate.yml` job `Red Team` runs `--mode enforce`; template default `enforce`.
 - **Enforcing job, not yet required:** the admin adds `Red Team` to branch protection after merge (O2).
+
+## Run 4 status (2026-12-16)
+
+- PR #50 (Expansion) merged to main at b9df53d under the owner's HITL answer "Merge on receipts (owner exception, as #42/#48)". Reviewer 3/5, driver 0/5 at merge. Main has no branch protection, so the process gate was bypassed, not a protection rule (required-checks.md).
+- U4 flip evidence: report 8/8 run 49782816049; enforce dispatch run 49784302403. The Validate run on main (b9df53d) passed.
+- PR #51 (toolkit: diagrams, Core docs, component pages, actions) is open against main. The Muse review loop was cancelled; see HITL-LOG Q7.
+- Wave 0 artifacts written: baseline/gates.md, baseline/required-checks.md, INVENTORY.md, TRACKER-MAP.md, SYNC-QUEUE.md, HITL-LOG.md.
+- Not done: per-component coverage for composites and workflows (docs/coverage-checklist.md names the gaps); Actions upgrade beyond provider-select and setup-core; code-quality pass; GSD phases for the current milestone (none exist in .planning); milestone audit, complete, cleanup.

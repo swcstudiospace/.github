@@ -41,3 +41,13 @@ Phase plans: `.gsd/expansion-phase-0N-PLAN.md` (normalised to
 - Detection rule packs themselves (q1/H5 — `detections` repo phases).
 - Settings-baseline adoption (owner decision §14.5 still open; drift
   action stays report-only). FUNDING.yml (no verified funding handles).
+
+## Run 4 update (2026-12-16)
+
+This update supersedes the Progress table above.
+
+| Phase | Status |
+| --- | --- |
+| 1 to 6 (Expansion) | merged to main at b9df53d (PR #50); U4 flip done; required-check step blocked (main has no protection) |
+| 7 to 10 (Toolkit) | on PR #51, open; review loop escalated (HITL-LOG Q7) |
+| Current milestone (gsd-poteto request) | Wave 0 artifacts written; no GSD phases created yet; discuss, plan and execute not yet run per phase |
