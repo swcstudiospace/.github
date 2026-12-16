@@ -1,0 +1,81 @@
+{
+  "programme": {"linear_project": "P-SPE-15", "action": "extend-existing", "milestone_title": "Code Actions Expansion — 3-Bot Review, Detection-as-Code, Red Team CI/CD"},
+  "issues": [
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p1",
+      "phase_plan": ".planning/phases/01-*/PLAN.md",
+      "title": "[Phase 1] Three-bot review contract: split fallback trigger + activation runbook",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "review", "gsd-phase"],
+      "description": "Reconcile the any-error driver contract (docs/three-bot-review.md) with the exhaustion-only provider-select contract under HITL H2 (2026-12-14): merge-gate reviews advance Muse→Qwen→OpenRouter on usage exhaustion only; advisory reviews fall through on any transport error. Ship the REVIEWER_REF activation runbook the ultrathink driver implements against.\n\nAcceptance: single documented contract; catalogue entry 1 wording matches; runbook lists driver env contract, per-leg proof (admin force_provider fixture PRs), rollout + rollback.\n\n<!-- idempotency: gsd-code-actions-expansion-p1 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p1-a", "title": "Split-trigger policy in docs/three-bot-review.md + catalogue entry 1"},
+        {"idempotency_key": "gsd-code-actions-expansion-p1-b", "title": "docs/three-bot-activation.md runbook (driver contract, proof, rollout, rollback)"},
+        {"idempotency_key": "gsd-code-actions-expansion-p1-c", "title": "Cross-repo: ultrathink driver implements split trigger; REVIEWER_REF bump in every caller", "repo": "swcstudiospace/ultrathink"}
+      ]
+    },
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p2",
+      "phase_plan": ".planning/phases/02-*/PLAN.md",
+      "title": "[Phase 2] Full .github suite gaps: org health files + new caller templates",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "org-health", "gsd-phase"],
+      "description": "Complete the org-default community health surface (CODE_OF_CONDUCT.md, SUPPORT.md, discussion templates) and offer Red Team + Detection Pipeline caller templates org-wide. FUNDING.yml deliberately omitted: no verified funding handles.\n\nAcceptance: health files present; templates pass pin guard (placeholder ref) and structural YAML check; discussion-template bodies specced in docs/github-suite-gaps.md for host creation (build sandbox cannot mkdir).\n\n<!-- idempotency: gsd-code-actions-expansion-p2 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p2-a", "title": "CODE_OF_CONDUCT.md + SUPPORT.md (enforcement routed via SECURITY.md channel)"},
+        {"idempotency_key": "gsd-code-actions-expansion-p2-b", "title": ".github/DISCUSSION_TEMPLATE ideas + q-and-a forms (host mkdir per docs/github-suite-gaps.md)"},
+        {"idempotency_key": "gsd-code-actions-expansion-p2-c", "title": "workflow-templates: red-team + detection-pipeline callers (+properties.json)"}
+      ]
+    },
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p3",
+      "phase_plan": ".planning/phases/03-*/PLAN.md",
+      "title": "[Phase 3] Detection-as-Code harness+: pack schema + evasion loop (packs execute in detections)",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "detection-as-code", "gsd-phase"],
+      "description": "Name the general + Web3 detection pack data shape (rule frontmatter, fixtures both directions, ATT&CK mapping, quality scale), document the pipeline stage map, and wire the Red Team evasion-fixture loop so every evasion becomes a detection fixture. Packs themselves execute as phases in swcstudiospace/detections per settled q1/H5; detection PRs stay human-merge-only.\n\nAcceptance: docs/detection-as-code.md names schema + detections phase specs; evasion case in red-team.cases.json references the schema.\n\n<!-- idempotency: gsd-code-actions-expansion-p3 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p3-a", "title": "docs/detection-as-code.md: stage map, pack schema (general + Web3), quality law"},
+        {"idempotency_key": "gsd-code-actions-expansion-p3-b", "title": "Detections-repo phase specs: general pack, Web3 pack (execute in detections)", "repo": "swcstudiospace/detections"},
+        {"idempotency_key": "gsd-code-actions-expansion-p3-c", "title": "Evasion→fixture loop documented with Phase 4 detection-evasion case"}
+      ]
+    },
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p4",
+      "phase_plan": ".planning/phases/04-*/PLAN.md",
+      "title": "[Phase 4] Red Team CI/CD pack: adversarial fixtures proving the gates hold (L1 report-only)",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "red-team", "security", "gsd-phase"],
+      "description": "8 inert adversarial cases across pwn-request, injection, supply-chain, gate-abuse, detection-evasion (H4) in red-team.cases.json. Fixture text is data inside the cases file — never a file under .github/workflows/, so GitHub can never execute it; materialise locally with node red-team.mjs --emit-fixtures. Zero-dependency node runner asserts each attack is caught by the named guard semantics; L1 workflow reports without blocking merges (H3, repo loop law). L2 flip criteria in docs/red-team.md.\n\nAcceptance: node red-team.mjs --mode enforce exits 0 (all attacks caught); structural YAML check passes on the new workflow/templates; no fixture workflow under .github/workflows/.\n\n<!-- idempotency: gsd-code-actions-expansion-p4 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p4-a", "title": "Case schema + 8 cases (5 attack classes) in red-team.cases.json"},
+        {"idempotency_key": "gsd-code-actions-expansion-p4-b", "title": "red-team.mjs detectors + report/enforce modes + --check-yaml structural linter"},
+        {"idempotency_key": "gsd-code-actions-expansion-p4-c", "title": ".github/workflows/red-team.yml (L1) + caller template; L1→L2 flip criteria"}
+      ]
+    },
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p5",
+      "phase_plan": ".planning/phases/05-*/PLAN.md",
+      "title": "[Phase 5] Enterprise quality gate: validate.yml + catalogue/README honesty pass",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "quality-gate", "gsd-phase"],
+      "description": "validate.yml gains a Red Team L1 job beside the pin/sync/hardening guards (existing job untouched). Catalogue gains entry 36 (Red Team CI/CD) with honest proof level; README gains Red Team + Detection-as-Code pointers.\n\nAcceptance: validate.yml diff is additive; catalogue/README proof wording matches expansion-STATE.md.\n\n<!-- idempotency: gsd-code-actions-expansion-p5 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p5-a", "title": "validate.yml: red-team-l1 job (node only, fork guard, report mode)"},
+        {"idempotency_key": "gsd-code-actions-expansion-p5-b", "title": "Catalogue entry 36 + entry 1 trigger wording; README section"}
+      ]
+    },
+    {
+      "idempotency_key": "gsd-code-actions-expansion-p6",
+      "phase_plan": ".planning/phases/06-*/PLAN.md",
+      "title": "[Phase 6] Verification + ship packet: PR to main at 5/5 + green CI, tracker sync",
+      "repo": "swcstudiospace/.github",
+      "labels": ["code-actions", "ship", "gsd-phase"],
+      "description": "Run the full local verification set over real artifacts; produce the host-side packet (branch feat/code-actions-expansion-3bot-dac-redteam, per-phase commits, PR body with Linear keys, tracker creation order, rollback). Merge only at genuine 5/5 + all-green CI; no exception.\n\nAcceptance: verification evidence recorded; PR merged via gate; Linear/Notion rows linked both ways.\n\n<!-- idempotency: gsd-code-actions-expansion-p6 -->",
+      "sub_issues": [
+        {"idempotency_key": "gsd-code-actions-expansion-p6-a", "title": "Verification run + evidence in expansion-STATE/HANDOFF"},
+        {"idempotency_key": "gsd-code-actions-expansion-p6-b", "title": "Host execution: branch, commits, PR, gate to 5/5, merge, tracker sync"}
+      ]
+    }
+  ]
+}
