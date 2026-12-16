@@ -33,7 +33,7 @@ inputs:
     required: false
     default: ""
   provider_order:
-    description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Empty values and empty comma segments fail with exit 2 before any probe; unset uses the default. An order that is not muse-first (qwen/openrouter first, or muse trimmed) requires a repo admin, like force_provider. A forced provider must be in this list."
+    description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Empty values and empty comma segments fail with exit 2 before any probe; unset uses the default. Any order other than the default muse,qwen,openrouter (any reorder or trim, including muse-first trims/reorders such as muse,openrouter or muse,openrouter,qwen, and any non-muse-first order) requires a repo admin, like force_provider. A forced provider must be in this list."
     required: false
     default: "muse,qwen,openrouter"
   backoff_seconds:

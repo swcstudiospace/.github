@@ -17,7 +17,7 @@ inputs:
     required: false
     default: ""
   path:
-    description: "Checkout path relative to the workspace. Must not be absolute, contain '..', or contain control characters."
+    description: "Dedicated Core checkout path relative to the workspace. Must be exactly '.org-core' (the default) and must not already exist; '.', absolute paths, '..', control characters, and any existing directory (e.g. 'actions/provider-select' or '.git') are refused so checkout cannot clean or overwrite workspace code."
     required: false
     default: ".org-core"
 outputs:
@@ -40,9 +40,8 @@ runs:
         [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO', got '$CORE_REPO'." >&2; exit 1; }
         [[ "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
         [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
-        case "$CORE_PATH" in
-          ""|/*|*..*) echo "::error::setup-core path must be a relative path inside the workspace, got '$CORE_PATH'." >&2; exit 1 ;;
-        esac
+        [[ "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core path must be the dedicated '.org-core' directory inside the workspace, got '$CORE_PATH'." >&2; exit 1; }
+        if [ -e "$CORE_PATH" ] || [ -L "$CORE_PATH" ]; then echo "::error::setup-core path '$CORE_PATH' already exists; refusing to check out over existing workspace contents." >&2; exit 1; fi
     - name: Check out Core
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

@@ -208,19 +208,21 @@ def main():
         write_selection(forced, "forced-override")
         return 0
 
-    # F-2: a non-muse-first order (qwen/openrouter first, or muse trimmed)
-    # would otherwise be an ungated equivalent of force_provider -- it
-    # selects the first provider with reason `available` and no probe of
-    # muse. Deviating from the default muse-first hierarchy therefore
-    # requires the same repo-admin gate as force_provider (which, above,
-    # has already passed when forced is set).
-    if order[0] != "muse":
+    # Any deviation from the default order -- a reorder (including a
+    # muse-first reorder such as muse,openrouter,qwen) or a trim
+    # (including muse-first trims such as muse,openrouter or muse alone)
+    # -- would otherwise be an ungated equivalent of force_provider: it
+    # can skip a stronger tier on exhaustion and select a weaker one
+    # with no admin approval. Deviating from the default hierarchy
+    # therefore requires the same repo-admin gate as force_provider
+    # (which, above, has already passed when forced is set).
+    if order != DEFAULT_ORDER.split(","):
         ok, detail = check_admin(cfg)
         if not ok:
-            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default muse-first hierarchy; "
-                  f"only a repository admin may reorder or trim muse out of first place (repo-admin gate failed: {detail}).", file=sys.stderr)
+            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default hierarchy '{DEFAULT_ORDER}'; "
+                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {detail}).", file=sys.stderr)
             return 2
-        print(f"::notice::provider-select: non-default muse-first-deviating provider_order '{','.join(order)}' "
+        print(f"::notice::provider-select: non-default provider_order '{','.join(order)}' "
               f"approved by repo admin ({detail}).")
 
     for idx, provider in enumerate(order):

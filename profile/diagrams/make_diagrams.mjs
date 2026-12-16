@@ -120,7 +120,7 @@ function providerHierarchy() {
   d.card(M, 268, 190, 84, { title: 'Selection file', lines: ['provider-selection.json', 'written before review'], tone: 'green' });
   d.card(250, 268, 220, 84, { title: 'Retry once, then stop', lines: ['auth \u00b7 subscription \u00b7 outage', 'malformed \u2192 exit 2'], tone: 'amber' });
   d.card(500, 268, 220, 84, { title: 'Unknown output', lines: ['\u2192 malformed-output', 'never usage-exhausted'], tone: 'slate' });
-  d.card(750, 268, 226, 84, { title: 'All three exhausted', lines: ['exit 3 \u00b7 no review runs', 'nothing merges'], tone: 'rose' });
+  d.card(750, 268, 226, 84, { title: 'All configured exhausted', lines: ['exit 3 \u00b7 no review runs', 'nothing merges'], tone: 'rose', compact: true });
   d.link([[119, 216], [119, 268]], { tone: 'green', label: 'ok at any tier', lx: 130, ly: 246 });
   d.link([[863, 216], [863, 268]], { tone: 'rose', label: 'exhausted', lx: 873, ly: 246 });
   d.card(M, 372, W - 2 * M, 110, { title: 'Classification rules (classify.py)', lines: [
@@ -146,7 +146,7 @@ function reviewGate() {
   d.text(M, 268, 'Exceptions: a human or a fail-closed stop, never a quiet route-around', { size: 12, bold: true });
   flow(d, 286, 96, [
     { title: 'Red gate \u2192 fix loop', lines: ['a failing check stops the loop', 'checks are never weakened'], tone: 'amber' },
-    { title: 'Providers exhausted', lines: ['all three tiers used up', 'exit 3 \u00b7 nothing merges'], tone: 'rose' },
+    { title: 'Providers exhausted', lines: ['all configured tiers used up', 'exit 3 \u00b7 nothing merges'], tone: 'rose' },
     { title: 'Detections repo', lines: ['human-merge-only exception', 'never auto-merged'], tone: 'indigo' },
     { title: 'Human gates', lines: ['deploys \u00b7 deletes \u00b7 licences', 'agents prepare, humans decide'], tone: 'slate' },
   ], { gap: 14, arrows: false });

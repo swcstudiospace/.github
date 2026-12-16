@@ -63,7 +63,7 @@
 <rect x="265.5" y="286" width="227.5" height="96" rx="10" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.4" filter="url(#sh)"/>
 <rect x="266.5" y="296" width="4" height="76" rx="2" fill="#F43F5E"/>
 <text x="283.5" y="310" font-size="14.5" font-weight="700" fill="#9F1239">Providers exhausted</text>
-<text x="283.5" y="330" font-size="11.5" fill="#6B7280">all three tiers used up</text>
+<text x="283.5" y="330" font-size="11.5" fill="#6B7280">all configured tiers used up</text>
 <text x="283.5" y="346" font-size="11.5" fill="#6B7280">exit 3 · nothing merges</text>
 <rect x="507" y="286" width="227.5" height="96" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
 <rect x="508" y="296" width="4" height="76" rx="2" fill="#6366F1"/>

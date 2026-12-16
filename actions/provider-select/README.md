@@ -122,10 +122,12 @@ Outputs: `provider`, `model`, `reason`, `selection_file`, `override_used`.
 non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. Unset uses
 the default; an explicitly empty value or empty comma segments
 (`muse,,qwen`, trailing commas) are invalid and fail with exit 2 before any
-probe runs, never silently normalized. An order that is not muse-first
-(qwen/openrouter first, or muse trimmed) deviates from the default hierarchy
-and requires a repo admin, like `force_provider` — otherwise reordering would
-be an ungated equivalent of forcing a weaker provider. A forced provider must
+probe runs, never silently normalized. Any order other than the default
+`muse,qwen,openrouter` — any reorder or trim, including muse-first
+trims/reorders such as `muse,openrouter` or `muse,openrouter,qwen`, and any
+non-muse-first order — deviates from the default hierarchy and requires a
+repo admin, like `force_provider` — otherwise reordering would be an
+ungated equivalent of forcing a weaker provider. A forced provider must
 appear in the configured order. Adding a fourth provider needs a probe, a classifier pattern
 set and a `DEFAULT_MODELS` entry in `select_provider.py`; the input alone does not
 add one.

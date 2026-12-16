@@ -205,15 +205,18 @@ class ProviderOrderTests(unittest.TestCase):
         self.assertEqual((d["provider"], d["reason"]), ("qwen", "available"))
 
     def test_non_muse_first_order_requires_admin(self):
-        # F-2: reordering qwen first -- or trimming muse entirely -- must not
+        # F-2: any non-default order -- reordering qwen first, trimming
+        # muse entirely, or a muse-first skip/reorder/trim such as
+        # muse,openrouter / muse,openrouter,qwen / muse -- must not
         # silently downgrade the reviewer without admin approval.
-        for order in ("qwen,muse", "openrouter,muse", "qwen"):
+        for order in ("qwen,muse", "openrouter,muse", "qwen",
+                      "muse,openrouter", "muse,openrouter,qwen", "muse", "muse,qwen"):
             p, d = run_select({"PROVIDER_ORDER": order, "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
             self.assertEqual(p.returncode, 2, (order, p.stderr))
             self.assertIsNone(d)
 
     def test_single_provider_exhausted_fails_closed(self):
-        p, d = run_select({"PROVIDER_ORDER": "muse", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
+        p, d = run_select({"PROVIDER_ORDER": "muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertEqual(d["reason"], "all-providers-usage-exhausted")
         # F-1: message names the configured hierarchy, not a hard-coded three.
