@@ -110,11 +110,20 @@ job-summary entry, and `"override": {"used": true, "forced_provider": …,
 ## Inputs / outputs
 
 See `action.yml` — every input and output carries a description there.
-Inputs: `force_provider`, `actor`, `actor_permission`, `backoff_seconds`,
+Inputs: `force_provider`, `actor`, `actor_permission`, `provider_order`, `backoff_seconds`,
 `selection_file`, `muse_model`, `qwen_model`, `openrouter_model`,
 `muse_usage_output_file`, `qwen_probe_output_file`,
 `openrouter_probe_output_file`, `openrouter_http_status`.
 Outputs: `provider`, `model`, `reason`, `selection_file`, `override_used`.
+
+## Provider order
+
+`provider_order` (default `muse,qwen,openrouter`) sets the hierarchy: an ordered,
+non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. An invalid
+value fails with exit 2 before any probe runs. A forced provider must appear in
+the configured order. Adding a fourth provider needs a probe, a classifier pattern
+set and a `DEFAULT_MODELS` entry in `select_provider.py`; the input alone does not
+add one.
 
 ## Tests
 

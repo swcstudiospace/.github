@@ -195,5 +195,34 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(d["override"]["forced_provider"], "qwen")
 
 
+class ProviderOrderTests(unittest.TestCase):
+    def test_order_reorders_hierarchy(self):
+        # Qwen has no preflight: first in the order, it is selected as available.
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("qwen", "available"))
+
+    def test_single_provider_exhausted_fails_closed(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual(d["reason"], "all-providers-usage-exhausted")
+
+    def test_unknown_provider_is_a_configuration_error(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,gemini"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_duplicate_provider_is_a_configuration_error(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,muse"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_forced_provider_must_be_in_order(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,qwen", "FORCE_PROVIDER": "openrouter",
+                           "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

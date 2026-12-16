@@ -32,6 +32,10 @@ inputs:
     description: "Optional pre-checked collaborator permission for the actor (admin | maintain | write | read). When empty, the action checks it itself with `gh api repos/<repo>/collaborators/<actor>/permission` (requires GH_TOKEN in the caller step env)."
     required: false
     default: ""
+  provider_order:
+    description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Invalid values fail with exit 2 before any probe. A forced provider must be in this list."
+    required: false
+    default: "muse,qwen,openrouter"
   backoff_seconds:
     description: "Backoff in seconds before the single retry of a non-exhaustion failure."
     required: false
@@ -103,6 +107,7 @@ runs:
         ACTOR: ${{ inputs.actor || github.actor }}
         REPOSITORY: ${{ github.repository }}
         ACTOR_PERMISSION: ${{ inputs.actor_permission }}
+        PROVIDER_ORDER: ${{ inputs.provider_order }}
         BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
         SELECTION_FILE: ${{ inputs.selection_file }}
         MUSE_MODEL: ${{ inputs.muse_model }}

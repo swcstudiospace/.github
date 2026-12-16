@@ -1,0 +1,66 @@
+name: Setup Core (gsd-pstack, org pinned)
+description: >-
+  Check out Core (GSD-Core + pstack, shipped together as gsd-pstack) at a pinned
+  full commit SHA and prove its python entry points run, so a workflow or bot can
+  drive /gsd-poteto and the python subcommands (runner.py, memory_bridge.py,
+  ralph_milestone.py). Fails closed: there is no default repository or ref, and
+  branches and tags are refused.
+inputs:
+  repository:
+    description: "Core repository as owner/name, holding omp-plugin/. Required; no default."
+    required: true
+  ref:
+    description: "Full 40-hex commit SHA of Core to check out. Required; branch and tag names are refused."
+    required: true
+  token:
+    description: "Token that can read the Core repository when it is private (fine-grained PAT or App token, contents:read). Empty uses the workflow token, which cannot read other repositories."
+    required: false
+    default: ""
+  path:
+    description: "Checkout path relative to the workspace. Must not be absolute or contain '..'."
+    required: false
+    default: ".org-core"
+outputs:
+  path:
+    description: "Path of the checked-out Core tree."
+    value: ${{ steps.check.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        CORE_REPO: ${{ inputs.repository }}
+        CORE_REF: ${{ inputs.ref }}
+        CORE_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name, got '$CORE_REPO'." >&2; exit 1; }
+        [[ "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
+        case "$CORE_PATH" in
+          ""|/*|*..*) echo "::error::setup-core path must be a relative path inside the workspace, got '$CORE_PATH'." >&2; exit 1 ;;
+        esac
+    - name: Check out Core
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.ref }}
+        token: ${{ inputs.token || github.token }}
+        path: ${{ inputs.path }}
+        persist-credentials: false
+    - name: Prove Core entry points run
+      id: check
+      shell: bash
+      env:
+        CORE_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        for f in omp-plugin/registry/tools.json omp-plugin/scripts/runner.py omp-plugin/scripts/memory_bridge.py omp-plugin/scripts/ralph_milestone.py; do
+          if [ ! -f "$CORE_PATH/$f" ]; then
+            echo "::error::setup-core: $f is missing at the pinned ref." >&2
+            exit 1
+          fi
+        done
+        python3 "$CORE_PATH/omp-plugin/scripts/memory_bridge.py" --help > /dev/null
+        python3 "$CORE_PATH/omp-plugin/scripts/ralph_milestone.py" --help > /dev/null
+        echo "path=$CORE_PATH" >> "$GITHUB_OUTPUT"

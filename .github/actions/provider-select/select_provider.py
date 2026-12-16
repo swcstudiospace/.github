@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provider selection for the provider-select composite action.
 
-Hierarchy (strict, never parallel): muse -> qwen -> openrouter.
+Hierarchy (strict, never parallel): muse -> qwen -> openrouter by default; the provider_order input reorders or trims it.
 Only a `usage-exhausted` classification advances the hierarchy. Every
 other failure class is retried once (after `backoff_seconds`) and then
 fails loudly (exit 2) -- it never silently downgrades to a weaker
@@ -33,10 +33,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from classify import classify  # noqa: E402
 
-ORDER = ["muse", "qwen", "openrouter"]
+DEFAULT_ORDER = "muse,qwen,openrouter"
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
 RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
+
+
+def resolve_order(raw):
+    """Parse provider_order: an ordered, non-empty, duplicate-free subset of the known providers."""
+    names = [p.strip().lower() for p in (raw or DEFAULT_ORDER).split(",") if p.strip()]
+    if not names or len(set(names)) != len(names) or set(names) - set(DEFAULT_MODELS):
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)}, got '{raw}'")
+    return names
 
 
 def env(name, default=""):
@@ -101,7 +109,7 @@ def main():
         "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
         "muse_http_status", "qwen_http_status", "openrouter_http_status",
         "muse_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
-        "muse_usage_command", "payload_size_bytes", "payload_channel"]}
+        "muse_usage_command", "payload_size_bytes", "payload_channel", "provider_order"]}
     # E2BIG observability: when the caller knows the review payload's size
     # and delivery channel (file/stdin/argv), every attempt's evidence and
     # the selection file record them, so a size incident is visible in the
@@ -133,8 +141,13 @@ def main():
     # GitHub context fallbacks for actor/repository.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
+    try:
+        order = resolve_order(cfg.get("provider_order"))
+    except ValueError as exc:
+        print(f"::error::provider-select: {exc}", file=sys.stderr)
+        return 2
     backoff = float(cfg.get("backoff_seconds") or 5)
-    models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in ORDER}
+    models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in DEFAULT_MODELS}
     selection_file = cfg.get("selection_file") or "provider-selection.json"
     evidence, override = [], {"used": False}
 
@@ -165,8 +178,8 @@ def main():
 
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
-        if forced not in ORDER:
-            print(f"::error::force_provider must be one of {ORDER}, got '{forced}'.", file=sys.stderr)
+        if forced not in order:
+            print(f"::error::force_provider must be one of {order}, got '{forced}'.", file=sys.stderr)
             return 2
         ok, detail = check_admin(cfg)
         if not ok:
@@ -181,7 +194,7 @@ def main():
         write_selection(forced, "forced-override")
         return 0
 
-    for idx, provider in enumerate(ORDER):
+    for idx, provider in enumerate(order):
         attempt = 0
         while True:
             attempt += 1
@@ -192,12 +205,12 @@ def main():
                 write_selection(provider, "available" if idx == 0 else "previous-provider-usage-exhausted")
                 return 0
             if cls == "usage-exhausted":
-                if idx == len(ORDER) - 1:
+                if idx == len(order) - 1:
                     write_selection("", "all-providers-usage-exhausted")
                     print("::error::provider-select: all three providers are usage-exhausted; "
                           "failing closed -- no review will run and nothing merges.", file=sys.stderr)
                     return 3
-                print(f"provider-select: {provider} usage-exhausted; advancing to {ORDER[idx + 1]}.")
+                print(f"provider-select: {provider} usage-exhausted; advancing to {order[idx + 1]}.")
                 break
             if cls in RETRYABLE and attempt == 1:
                 print(f"provider-select: {provider} classified {cls}; retrying once after {backoff}s backoff "
