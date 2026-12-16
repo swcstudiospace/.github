@@ -135,15 +135,31 @@ def run_select(env_extra):
                       "if os.environ.get('FAKE_GH_EXIT'): sys.exit(int(os.environ['FAKE_GH_EXIT']))\n"
                       "m = re.search(r'/collaborators/([^/]+)/permission', ' '.join(sys.argv))\n"
                       "actor = m.group(1) if m else ''\n"
-                      "if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', actor): sys.exit(1)\n"
+                      "if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?', actor): sys.exit(1)\n"
                       "print(os.environ.get('FAKE_GH_PERMISSION') or ('admin' if actor == 'boss' else 'write'))\n")
         gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
                "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
                "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
                "REPOSITORY": "swcstudiospace/.github", **env_extra}
-        if "GITHUB_ACTOR" not in env_extra:
-            env.pop("GITHUB_ACTOR", None)  # trusted actor only when a case sets it
+        # Pop provider-select variables inherited from the ambient env by
+        # default, so a stray FORCE_PROVIDER/PROVIDER_ORDER/ACTOR/MUSE_MODEL
+        # etc. in the invoking environment cannot leak into a case and make
+        # it pass/fail for the wrong reason (or mask unset-vs-empty).
+        # Variables set above (BACKOFF_SECONDS/SELECTION_FILE/GITHUB_OUTPUT/
+        # GITHUB_STEP_SUMMARY/PATH/REPOSITORY) are intentional defaults.
+        for _k in ("FORCE_PROVIDER", "PROVIDER_ORDER", "ACTOR", "MUSE_MODEL",
+                   "QWEN_MODEL", "OPENROUTER_MODEL", "MUSE_USAGE_OUTPUT_FILE",
+                   "QWEN_PROBE_OUTPUT_FILE", "OPENROUTER_PROBE_OUTPUT_FILE",
+                   "MUSE_HTTP_STATUS", "QWEN_HTTP_STATUS", "OPENROUTER_HTTP_STATUS",
+                   "MUSE_PROBE_EXIT_CODE", "QWEN_PROBE_EXIT_CODE",
+                   "OPENROUTER_PROBE_EXIT_CODE", "MUSE_USAGE_COMMAND",
+                   "PAYLOAD_SIZE_BYTES", "PAYLOAD_CHANNEL", "ACTOR_PERMISSION",
+                   "DEPRECATED_ACTOR", "GITHUB_ACTOR", "GITHUB_REPOSITORY",
+                   "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                   "FAKE_GH_PERMISSION", "FAKE_GH_EXIT"):
+            if _k not in env_extra:
+                env.pop(_k, None)
         for k, v in env_extra.items():  # None means explicitly unset
             if v is None:
                 env.pop(k, None)
@@ -403,6 +419,61 @@ class AdminGateTrustTests(unittest.TestCase):
                            "ACTOR": "bo%ss"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(d["actor"], "bo%ss")
+
+    def test_bot_actor_suffix_passes_admin_gate(self):
+        # F-1: bot logins (dependabot[bot]/muse-code-review[bot]) are valid
+        # actors; gh is still queried and decides admin vs not.
+        for actor in ("dependabot[bot]", "muse-code-review[bot]"):
+            p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": actor,
+                               "FAKE_GH_PERMISSION": "admin"})
+            self.assertEqual(p.returncode, 0, (actor, p.stderr))
+            self.assertTrue(d["override"]["used"])
+            self.assertEqual(d["actor"], actor)
+            self.assertIn(actor, d["override"]["gate"])
+
+    def test_gate_detail_is_raw_not_workflow_escaped(self):
+        # F-2: check_admin returns the raw detail (%/newline intact) so the
+        # JSON audit fields store it verbatim; escaping is emission-only.
+        import select_provider
+        orig_run = select_provider.subprocess.run
+
+        class _R:
+            returncode = 0
+            stdout = "admin%\nforged\n"
+
+        try:
+            select_provider.subprocess.run = lambda *a, **k: _R()
+            ok, detail = select_provider.check_admin(
+                {"actor": "boss", "repository": "swcstudiospace/.github"})
+        finally:
+            select_provider.subprocess.run = orig_run
+        self.assertFalse(ok)
+        self.assertIn("%", detail)
+        self.assertIn("\nforged", detail)
+        self.assertNotIn("%25", detail)
+        self.assertNotIn("%0A", detail)
+
+    def test_ambient_provider_env_does_not_leak_into_run_select(self):
+        # F-3: stray ambient provider-select vars must not leak into a case.
+        keys = ("PROVIDER_ORDER", "FORCE_PROVIDER", "ACTOR", "MUSE_MODEL",
+                "ACTOR_PERMISSION", "FAKE_GH_PERMISSION")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ.update({"PROVIDER_ORDER": "qwen", "FORCE_PROVIDER": "qwen",
+                               "ACTOR": "boss", "MUSE_MODEL": "evil%model",
+                               "ACTOR_PERMISSION": "admin", "FAKE_GH_PERMISSION": "admin"})
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "muse")
+        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertEqual(d["model"], "muse-ember-1.1")
+        self.assertFalse(d["override"]["used"])
 
     def test_github_output_values_are_raw_heredoc(self):
         # F-2: $GITHUB_OUTPUT uses heredoc format with raw values, so a
