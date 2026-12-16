@@ -378,6 +378,7 @@ class AdminGateTrustTests(unittest.TestCase):
         # F-3: '.'/'..' (or any leading-dot / '..'-bearing) owner or repo
         # segment must be rejected as invalid before the gh api path is
         # built, even when gh would otherwise answer admin for boss.
+        # Exception: '.github' is a legitimate repo name (see below).
         for repo in ("../..", "a/..", "./repo", ".owner/repo", "owner/.",
                      "owner/..", "owner/.repo", "ow..ner/repo", "owner/re..po"):
             p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
@@ -385,6 +386,15 @@ class AdminGateTrustTests(unittest.TestCase):
             self.assertEqual(p.returncode, 2, (repo, p.stderr))
             self.assertIsNone(d)
             self.assertIn("invalid repository", p.stderr)
+
+    def test_dot_github_repository_name_passes_admin_gate(self):
+        # F-1: swcstudiospace/.github is a legitimate repository, so a
+        # leading-dot repo name must not fail the admin gate closed.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                           "FAKE_GH_PERMISSION": "admin",
+                           "REPOSITORY": "swcstudiospace/.github"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
 
     def test_selection_file_actor_is_stored_raw(self):
         # F-1: workflow-command escaping is for ::error:: lines only;

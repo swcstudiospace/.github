@@ -122,7 +122,10 @@ def check_admin(cfg):
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
         return False, f"invalid repository for the admin check: {escape_workflow_value(repo)}"
     owner, repo_name = repo.split("/", 1)
-    if owner.startswith(".") or repo_name.startswith(".") or ".." in owner or ".." in repo_name:
+    # '.github' is a legitimate GitHub repository name (e.g.
+    # swcstudiospace/.github, this repo) and must pass; other
+    # leading-dot names and '.'/'..' segments still fail closed.
+    if owner.startswith(".") or (repo_name.startswith(".") and repo_name.lower() != ".github") or ".." in owner or ".." in repo_name:
         return False, f"invalid repository for the admin check: {escape_workflow_value(repo)}"
     try:
         p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission",

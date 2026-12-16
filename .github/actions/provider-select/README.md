@@ -117,11 +117,12 @@ job-summary entry, and `"override": {"used": true, "forced_provider": …,
 ## Inputs / outputs
 
 See `action.yml` — every input and output carries a description there.
-Inputs: `force_provider`, `actor`, `provider_order`, `backoff_seconds`,
+Inputs: `force_provider`, `actor`, `actor_permission` (deprecated,
+ignored — remove it), `provider_order`, `backoff_seconds`,
 `selection_file`, `muse_model`, `qwen_model`, `openrouter_model`,
 `muse_usage_output_file`, `qwen_probe_output_file`,
 `openrouter_probe_output_file`, `openrouter_http_status`.
-Outputs: `provider`, `model`, `reason`, `selection_file`, `override_used`.
+Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order
 
