@@ -371,7 +371,7 @@ class SetupCoreGuardTests(unittest.TestCase):
         path = next((p for p in candidates if p.exists()), None)
         self.assertIsNotNone(path, candidates)
         yml = path.read_text()
-        guard, checkout = yml.index("Guard validated outputs"), yml.index("Check out Core")
+        guard, checkout = yml.index("- name: Guard validated outputs"), yml.index("- name: Check out Core")
         self.assertLess(guard, checkout)
         block = yml[guard:checkout]
         self.assertIn('-n "$CORE_REPO"', block)
@@ -387,7 +387,7 @@ class CompositeWiringTests(unittest.TestCase):
         cls.yml = (ACTION / "action.yml").read_text()
 
     def _input_default(self, name):
-        m = re.search(rf"(?ms)^{re.escape(name)}:.*?^\s+default:\s*\"([^\"]*)\"", self.yml)
+        m = re.search(rf"(?ms)^\s+{re.escape(name)}:.*?^\s+default:\s*\"([^\"]*)\"", self.yml)
         self.assertIsNotNone(m, name)
         return m.group(1)
 
@@ -397,6 +397,8 @@ class CompositeWiringTests(unittest.TestCase):
         return m.group(1)
 
     def test_omitted_provider_order_uses_composite_default(self):
+        # Caller omits the input -> GH applies the action default, so the
+        # env arrives as the default string (never unset) in the composite.
         default = self._input_default("provider_order")
         self.assertEqual(default, "muse,qwen,openrouter")
         p, d = run_select({"PROVIDER_ORDER": default,

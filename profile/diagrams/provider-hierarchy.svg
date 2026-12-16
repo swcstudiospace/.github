@@ -61,7 +61,7 @@
 <text x="518" y="328" font-size="11.5" fill="#6B7280">never usage-exhausted</text>
 <rect x="750" y="268" width="226" height="84" rx="10" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.4" filter="url(#sh)"/>
 <rect x="751" y="278" width="4" height="64" rx="2" fill="#F43F5E"/>
-<text x="768" y="292" font-size="14.5" font-weight="700" fill="#9F1239">All configured exhausted</text>
+<text x="768" y="292" font-size="13" font-weight="700" fill="#9F1239">All configured exhausted</text>
 <text x="768" y="312" font-size="11.5" fill="#6B7280">exit 3 · no review runs</text>
 <text x="768" y="328" font-size="11.5" fill="#6B7280">nothing merges</text>
 <path d="M119,216 L119,268" fill="none" stroke="#10B981" stroke-width="1.8" marker-end="url(#a-green)"/>
