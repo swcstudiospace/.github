@@ -51,3 +51,39 @@ This update supersedes the Progress table above.
 | 1 to 6 (Expansion) | merged to main at b9df53d (PR #50); U4 flip done; required-check step blocked (main has no protection) |
 | 7 to 10 (Toolkit) | on PR #51, open; review loop escalated (HITL-LOG Q7) |
 | Current milestone (gsd-poteto request) | Wave 0 artifacts written; no GSD phases created yet; discuss, plan and execute not yet run per phase |
+
+## Milestone: gsd-poteto request (2026-12-16)
+
+Phases for the remaining work. Status is the state on PR #51 head afc63c4, not a plan for future work.
+
+### Phase 1: Discovery and ground truth
+**Goal:** repo facts, gate baseline and the blocking questions, recorded before any change.
+**Status:** partial. Baseline in .planning/baseline/gates.md; required checks read (no protection on main).
+
+### Phase 2: Inventory of actions, workflows, detections and plugins
+**Goal:** counts from commands, re-runnable.
+**Status:** partial. Counts in .planning/INVENTORY.md; no per-file CSV yet.
+
+### Phase 3: Tracker mapping
+**Goal:** one ledger from milestones to GSD phases, Linear, Notion and PRs.
+**Status:** partial. .planning/TRACKER-MAP.md written; sub-issue closures and toolkit rows queued in SYNC-QUEUE.md.
+
+### Phase 4: Actions upgrade
+**Goal:** upgrade the org actions without breaking callers.
+**Status:** partial. provider_order and setup-core on PR #51; actor inputs changed (HITL Q5). Workflow concurrency (2 of 39) and per-action tests for the other composites are not done (HITL Q8).
+
+### Phase 5: Diagrams and docs
+**Goal:** Agent/Bot, Layer, Models, User diagrams; per-component text and diagram.
+**Status:** mostly built on PR #51: 12 SVGs reviewed, captions and text descriptions added. Composites and workflows have no diagrams (docs/coverage-checklist.md).
+
+### Phase 6: Critique and HITL batch
+**Goal:** every blocking question answered by a person.
+**Status:** partial. Batch recorded in .planning/HITL-LOG.md; answers pending.
+
+### Phase 7: Verification gates
+**Goal:** the gate list, each result recorded as PASS, FAIL or NOT RUN.
+**Status:** partial. zizmor and gitleaks NOT RUN (not installed); all others recorded.
+
+### Phase 8: Integration, milestone audit, complete and cleanup
+**Goal:** STATE and ROADMAP reflect true progress; audit, complete and cleanup done.
+**Status:** not started. Blocked by Phases 4 to 7 open items and by HITL answers.

@@ -25,3 +25,63 @@ Each row is one component of the toolkit or of this repository. A row is "docume
 
 - The composite actions and the workflows have text but no per-component diagram. They are not documented as "fully covered".
 - The external components are summaries. Their counts and statuses come from the profile record dated 2026-12-08 and were not re-verified here.
+
+## Exhaustive inventory coverage
+
+Generated from the files on this head. A row says named when the file stem appears in the catalogue, the actions index or the README: a name match, not a description. A row says MISSING when it does not. Diagrams are none for every row; no per-component diagram exists for these.
+
+| Kind | Component | Text | Diagram |
+| --- | --- | --- | --- |
+| workflow | adr-drafter | named | none |
+| workflow | advisory-impact-analysis | named | none |
+| workflow | ci-first-responder | named | none |
+| workflow | ci-standard | named | none |
+| workflow | container-iac-scan-triage | named | none |
+| workflow | cost-usage-anomaly | named | none |
+| workflow | coverage-delta-review | named | none |
+| workflow | detection-author | named | none |
+| workflow | detection-deploy | named | none |
+| workflow | detection-pipeline | named | none |
+| workflow | detection-tune | named | none |
+| workflow | engineering-digest | named | none |
+| workflow | flaky-test-quarantine | named | none |
+| workflow | intel-intake | named | none |
+| workflow | licence-compliance | named | none |
+| workflow | muse-bug-fix | named | none |
+| workflow | muse-dependabot-fix | named | none |
+| workflow | muse-docs-changelog | named | none |
+| workflow | muse-feature-request | named | none |
+| workflow | muse-review-reusable | MISSING | none |
+| workflow | muse-review | named | none |
+| workflow | muse-triage | named | none |
+| workflow | performance-regression-watch | named | none |
+| workflow | policy-as-code-check | named | none |
+| workflow | postmortem-drafter | named | none |
+| workflow | provenance-verify | named | none |
+| workflow | provider-select-tests | named | none |
+| workflow | red-team | named | none |
+| workflow | release-gatekeeper | named | none |
+| workflow | release-notes-composer | named | none |
+| workflow | runner-queue-health | named | none |
+| workflow | sast-finding-triage | named | none |
+| workflow | secret-leak-response | named | none |
+| workflow | security-standard | named | none |
+| workflow | settings-drift | named | none |
+| workflow | supply-chain-pin-audit | named | none |
+| workflow | test-gap-hunter | named | none |
+| workflow | validate | named | none |
+| workflow | version-law-enforcement | named | none |
+| composite | install-muse-cli | named | none |
+| composite | install-omp-cli | named | none |
+| composite | install-qwen-cli | named | none |
+| composite | muse-auth | named | none |
+| composite | provider-select | named | none |
+| composite | qwen-auth | named | none |
+| composite | setup-bun-pinned | named | none |
+| composite | setup-core | named | none |
+| composite | setup-node-pinned | named | none |
+| template | ci-standard | named | none |
+| template | detection-pipeline | named | none |
+| template | muse-review | named | none |
+| template | muse-triage | named | none |
+| template | red-team | named | none |

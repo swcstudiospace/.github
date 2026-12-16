@@ -14,3 +14,11 @@ BLOCKING items pause only the work they affect. Defaults applied are reversible.
 | O1 | open gate | Three-bot activation: budget ceiling, opt-outs, terms (docs/three-bot-activation.md section 0). Blocks the REVIEWER_REF bump. | none | PENDING owner |
 | O2 | open gate | Required check `Red Team`. Main has no branch protection to attach it to. | none | PENDING owner: create protection first, then add the check |
 | O5 | open gate | Open PR collision check | done in Expansion run; PR #46 overlap noted | closed |
+
+## Decisions added after the judge review (2026-12-16)
+
+| ID | Kind | Question | Recommended default | Status |
+| --- | --- | --- | --- | --- |
+| Q8 | BLOCKING for CI behaviour | Add concurrency groups to the 37 workflows that have none? It changes CI: cancel-in-progress would cancel runs that now finish. | add to pull_request workflows only, cancel-in-progress true; leave detection, release and deploy workflows as they are | PENDING owner |
+| Q9 | policy | Dedupe the provider-select copies (point the in-repo callers at actions/provider-select, drop the sync check)? | defer to the later dedupe wave; the sync check keeps the copies identical until then | PENDING owner |
+| Q10 | policy | Run zizmor and gitleaks in CI with pinned binaries? Neither is installed here, so the gate is NOT RUN. | add both in a follow-up PR with pinned versions and a required-check-free job first | PENDING owner |
