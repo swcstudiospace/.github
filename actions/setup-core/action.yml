@@ -39,14 +39,14 @@ runs:
         [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name, got '$CORE_REPO'." >&2; exit 1; }
         EXPECTED_CORE_REPO="swcstudiospace/core"
         [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO', got '$CORE_REPO'." >&2; exit 1; }
-        [[ "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
+        [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
         [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
         [[ "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core path must be the dedicated '.org-core' directory inside the workspace, got '$CORE_PATH'." >&2; exit 1; }
         if [ -e "$CORE_PATH" ] || [ -L "$CORE_PATH" ]; then echo "::error::setup-core path '$CORE_PATH' already exists; refusing to check out over existing workspace contents." >&2; exit 1; fi
         # Publish only the validated values; downstream steps consume
         # these outputs, never the raw inputs, so reordering or reusing
         # a later step cannot bypass this validation (empty if skipped).
-        { echo "repository=$CORE_REPO"; echo "ref=$CORE_REF"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
+        { echo "repository=$CORE_REPO"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
     - name: Check out Core
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

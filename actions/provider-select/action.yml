@@ -28,10 +28,6 @@ inputs:
     description: "Actor to check against the repo-admin gate for force_provider. Defaults to the workflow's triggering actor (github.actor)."
     required: false
     default: ""
-  actor_permission:
-    description: "Optional pre-checked collaborator permission for the actor (admin | maintain | write | read). When empty, the action checks it itself with `gh api repos/<repo>/collaborators/<actor>/permission` (requires GH_TOKEN in the caller step env)."
-    required: false
-    default: ""
   provider_order:
     description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Empty values and empty comma segments fail with exit 2 before any probe; unset uses the default. Any order other than the default muse,qwen,openrouter (any reorder or trim, including muse-first trims/reorders such as muse,openrouter or muse,openrouter,qwen, and any non-muse-first order) requires a repo admin, like force_provider. A forced provider must be in this list."
     required: false
@@ -106,7 +102,6 @@ runs:
         FORCE_PROVIDER: ${{ inputs.force_provider }}
         ACTOR: ${{ inputs.actor || github.actor }}
         REPOSITORY: ${{ github.repository }}
-        ACTOR_PERMISSION: ${{ inputs.actor_permission }}
         PROVIDER_ORDER: ${{ inputs.provider_order }}
         BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
         SELECTION_FILE: ${{ inputs.selection_file }}

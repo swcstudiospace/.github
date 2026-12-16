@@ -101,7 +101,8 @@ For testing, `force_provider: muse|qwen|openrouter` skips probing and
 selects that provider — **only** when the triggering actor is a repository
 admin. The gate follows the repo's `gh api` pattern: the action checks
 `gh api repos/<repo>/collaborators/<actor>/permission` and requires
-`admin` (a caller may pass a pre-checked value as `actor_permission`).
+`admin`. A caller-supplied `actor_permission` value is never trusted
+(the input no longer exists); the check always runs in the action.
 A refused override fails the job. A honoured override records itself
 three ways: a `::notice::` log line naming the provider and actor, a
 job-summary entry, and `"override": {"used": true, "forced_provider": …,
@@ -110,7 +111,7 @@ job-summary entry, and `"override": {"used": true, "forced_provider": …,
 ## Inputs / outputs
 
 See `action.yml` — every input and output carries a description there.
-Inputs: `force_provider`, `actor`, `actor_permission`, `provider_order`, `backoff_seconds`,
+Inputs: `force_provider`, `actor`, `provider_order`, `backoff_seconds`,
 `selection_file`, `muse_model`, `qwen_model`, `openrouter_model`,
 `muse_usage_output_file`, `qwen_probe_output_file`,
 `openrouter_probe_output_file`, `openrouter_http_status`.

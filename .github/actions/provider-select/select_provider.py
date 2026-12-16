@@ -23,9 +23,9 @@ Writes the job-scoped selection file BEFORE any review step runs and,
 when GITHUB_OUTPUT / GITHUB_STEP_SUMMARY are set, the step outputs and a
 job-summary block. A forced override (force_provider) requires the
 caller's actor to be a repo admin (checked here via
-`gh api repos/<repo>/collaborators/<actor>/permission`, or a pre-checked
-actor_permission input) and is recorded in the log, the summary and the
-selection file.
+`gh api repos/<repo>/collaborators/<actor>/permission`; a caller-supplied
+actor_permission value is never trusted) and is recorded in the log, the
+summary and the selection file.
 """
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -37,6 +37,11 @@ DEFAULT_ORDER = "muse,qwen,openrouter"
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
 RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
+
+
+def escape_workflow_value(value):
+    """Escape a value for safe interpolation into a ::error::/::notice:: line."""
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def resolve_order(raw):
@@ -52,10 +57,10 @@ def resolve_order(raw):
         raw = DEFAULT_ORDER
     segments = raw.split(",")
     if any(not p.strip() for p in segments):
-        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)} with no empty segments, got '{raw}'")
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)} with no empty segments, got '{escape_workflow_value(raw)}'")
     names = [p.strip().lower() for p in segments]
     if len(set(names)) != len(names) or set(names) - set(DEFAULT_MODELS):
-        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)}, got '{raw}'")
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)}, got '{escape_workflow_value(raw)}'")
     return names
 
 
@@ -99,9 +104,9 @@ def _file_exit(cfg, provider, text):
 
 
 def check_admin(cfg):
-    perm = cfg.get("actor_permission", "")
-    if perm:
-        return perm == "admin", f"actor_permission input = {perm}"
+    # F-2: never trust a caller-supplied permission value (actor_permission /
+    # ACTOR_PERMISSION env): any step that can set it could claim admin.
+    # The gate is always the gh api collaborator-permission check.
     actor, repo = cfg.get("actor", ""), cfg.get("repository", "")
     if not actor or not repo:
         return False, "no actor/repository available for the admin check"
@@ -109,6 +114,8 @@ def check_admin(cfg):
         p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission",
                             "--jq", ".permission"], capture_output=True, text=True, timeout=30)
         perm = (p.stdout or "").strip()
+        if p.returncode != 0:
+            return False, f"gh api collaborator permission for {actor} on {repo} unavailable (exit {p.returncode})"
         return perm == "admin", f"gh api collaborator permission for {actor} on {repo} = {perm or 'unavailable'}"
     except Exception as exc:
         return False, f"admin check failed: {exc}"
@@ -116,7 +123,7 @@ def check_admin(cfg):
 
 def main():
     cfg = {k: env(k.upper()) for k in [
-        "force_provider", "actor", "repository", "actor_permission", "backoff_seconds",
+        "force_provider", "actor", "repository", "backoff_seconds",
         "selection_file", "muse_model", "qwen_model", "openrouter_model",
         "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
         "muse_http_status", "qwen_http_status", "openrouter_http_status",

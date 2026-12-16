@@ -4,7 +4,7 @@
 Run: python3 -m unittest discover -s actions/provider-select/tests -v
      (or python3 actions/provider-select/tests/test_provider_select.py)
 """
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -117,8 +117,24 @@ class ClassifierTests(unittest.TestCase):
 def run_select(env_extra):
     with tempfile.TemporaryDirectory() as td:
         sel = str(Path(td) / "sel.json")
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        # F-2: production code ignores ACTOR_PERMISSION and always calls
+        # `gh api .../permission`; this fake gh is that API's stand-in.
+        # FAKE_GH_PERMISSION (or legacy ACTOR_PERMISSION in older cases,
+        # translated here into the fake's answer only) sets its reply.
+        gh.write_text("#!/bin/sh\necho \"${FAKE_GH_PERMISSION:-write}\"\n")
+        gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
-               "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "", **env_extra}
+               "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
+               "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+               "REPOSITORY": "swcstudiospace/.github", **env_extra}
+        if "FAKE_GH_PERMISSION" not in env_extra and env_extra.get("ACTOR_PERMISSION"):
+            env["FAKE_GH_PERMISSION"] = env_extra["ACTOR_PERMISSION"]
+        for k, v in env_extra.items():  # None means explicitly unset
+            if v is None:
+                env.pop(k, None)
         p = subprocess.run([sys.executable, str(ACTION / "select_provider.py")],
                            capture_output=True, text=True, env=env)
         data = json.loads(Path(sel).read_text()) if Path(sel).exists() else None
@@ -265,6 +281,81 @@ class ProviderOrderTests(unittest.TestCase):
                            "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIsNone(d)
+
+
+class AdminGateTrustTests(unittest.TestCase):
+    def test_caller_supplied_actor_permission_is_never_trusted(self):
+        # F-2: ACTOR_PERMISSION=admin alone must not pass when gh says write,
+        # for either force_provider or a non-default provider_order.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_PERMISSION": "write", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_PERMISSION": "write", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        # And gh=admin passes even when the caller claims write.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "write",
+                           "FAKE_GH_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+
+    def test_provider_order_newline_cannot_forge_workflow_command(self):
+        # F-4: raw provider_order must not break out of the ::error:: line.
+        p, d = run_select({"PROVIDER_ORDER": "muse\n::error::forged"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        self.assertIn("%0A", p.stderr)
+        error_lines = [ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]
+        self.assertEqual(len(error_lines), 1, p.stderr)
+
+
+class CompositeWiringTests(unittest.TestCase):
+    """F-5: pin the composite boundary, where GH applies input defaults."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.yml = (ACTION / "action.yml").read_text()
+
+    def _input_default(self, name):
+        m = re.search(rf"(?ms)^{re.escape(name)}:.*?^\s+default:\s*\"([^\"]*)\"", self.yml)
+        self.assertIsNotNone(m, name)
+        return m.group(1)
+
+    def _order_env_expr(self):
+        m = re.search(r"(?m)^\s+PROVIDER_ORDER:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_omitted_provider_order_uses_composite_default(self):
+        # Caller omits the input -> GH applies the action default, so the
+        # env arrives as the default string (never unset) in the composite.
+        default = self._input_default("provider_order")
+        self.assertEqual(default, "muse,qwen,openrouter")
+        p, d = run_select({"PROVIDER_ORDER": default,
+                           "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("muse", "available"))
+
+    def test_explicit_empty_through_composite_fails_closed(self):
+        # The env wiring has no `||` fallback that could reapply a default
+        # for an explicitly empty caller value; empty must reach the
+        # script as "" and fail closed, while unset (None, direct-script
+        # use only) still means the default.
+        self.assertEqual(self._order_env_expr(), "${{ inputs.provider_order }}")
+        p, d = run_select({"PROVIDER_ORDER": ""})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": None,
+                           "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "muse")
+
+    def test_composite_wires_no_actor_permission(self):
+        self.assertNotIn("actor_permission", self.yml)
+        self.assertNotIn("ACTOR_PERMISSION", self.yml)
 
 
 if __name__ == "__main__":
