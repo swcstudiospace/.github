@@ -5,20 +5,20 @@ programmes as finite-state machines — planned before they're built, gated
 before they merge, and remembered after they ship.**
 
 This is the long-form home of the **USSR Toolkit**: five tools built by
-Spectrum Web Co in Sydney, bound together by a method layer and, since
+Spectrum Web Co in Sydney, bound together by Core (gsd-pstack) and, since
 2026-12-08, by a single agent hub. It exists because long-running autonomous
 work — sessions of hours to days — fails in predictable ways: context rots,
 claims outrun evidence, and "done" stops meaning done. The Toolkit is the
 machinery that keeps it honest.
 
-![Toolkit overview](diagrams/overview.svg)
+![Toolkit architecture: agents, layers, models, users](diagrams/architecture.svg)
 
 ## Who it's for
 
 - **The operator** (one human): sets each task, holds the human gates, and
   answers decisions one at a time — everything else is the machines' job.
-- **The agents**: Muse sessions wearing the Omega-Prime armour, working in
-  the VPS codebases under the stack's own discipline.
+- **The agents and bots**: Muse (the default hub), Omp, the Actions bots, and any
+  other agent that speaks the Core surfaces, under the stack's own discipline.
 - **Anyone building agent systems** who needs the unglamorous parts —
   planning, memory, sandboxes, gates, receipts — to actually work together.
 
@@ -32,7 +32,7 @@ into memory — where it steers the next loop.
 
 ![The GSPL loop](diagrams/gspl-loop.svg)
 
-![Lifecycle of a task](diagrams/lifecycle.svg)
+![Review gate: PR to main](diagrams/review-gate.svg)
 
 *As of 2026-12-08: the loop is the working method of every active programme
 in this org (FSM programmes, the KB programme, this very page's programme).*
@@ -111,14 +111,16 @@ Its FSM programme is the one stack programme not yet run — it starts on the
 operator's word, and the Release Train holds 3 of 4 closeout leaves until it
 does.*
 
-### The method layer — GSD-Core, pstack, token-optimisation
+### Core (gsd-pstack) — GSD-Core and pstack, one entry point
 
-![The method layer](diagrams/method-layer.svg)
+![How the two plugins compose](diagrams/core-gsd-pstack.svg)
 
 **GSD-Core** owns the outer loop (milestones, roadmaps, phases, `.planning/`
 state on disk; discuss is the only question layer; plan-checker and UAT are
 the only gates). **pstack / poteto-mode** executes inside each plan.
-Named together — *gsd-poteto* — they are how every programme here runs.
+They are now one plugin set, **Core (gsd-pstack)**: `/gsd-poteto` and the python
+subcommands run both through one dispatcher, and every programme here runs that
+way. Details: [docs/core-gsd-pstack.md](../docs/core-gsd-pstack.md). Parts: [GSD-Core](../docs/component-gsd-core.md) · [pstack](../docs/component-pstack.md) · [python layer](../docs/component-python-layer.md).
 **token-optimisation** keeps the context lean enough for sessions that run
 for days.
 
@@ -126,9 +128,9 @@ for days.
 Muse environment with the combined-mode wiring verified byte-identical
 through the latest update.*
 
-## The connection layer — Muse as the hub
+## Bots, agents and models — Muse is the default hub, not the only one
 
-![Connection layer](diagrams/connection-layer.svg)
+![Provider hierarchy: exhaustion-only, fail-closed](diagrams/provider-hierarchy.svg)
 
 Until December 2026 this stack ran inside Omp. It now runs in **Muse**:
 the operator directed that the four tools be connected *the same way they
@@ -136,11 +138,11 @@ work on the VPS for Omp*, with Muse as the Omp replacement — and parity was
 proven tool-by-tool, not asserted (Ultrathink 9, Swarm 12, Substrate 89,
 Realm 36 tools; the same server-side gates Omp faces, including the refusals).
 
-![System map](diagrams/system-map.svg)
+Bot-agnostic by construction: any agent that speaks the Core surfaces attaches to
+the same layers, and the models are an ordered tier list (`provider_order`), not a
+fixed pair.
 
 ## What makes it special
-
-![Trust](diagrams/trust.svg)
 
 - **Receipts or it didn't happen.** Every claim of completion cites a
   command and its exit code. No receipt, not done.
@@ -164,12 +166,12 @@ Realm 36 tools; the same server-side gates Omp faces, including the refusals).
 | [`swarm`](https://github.com/swcstudiospace/swarm) | Graph engineering & subagents |
 | [`realm`](https://github.com/swcstudiospace/realm) | Persistent sandboxes |
 | [`OmpOS`](https://github.com/swcstudiospace/OmpOS) | Autonogrammer — the desktop agent app built on this stack |
-| [`.github`](https://github.com/swcstudiospace/.github) | The org's CI/CD home: Muse Code Actions, templates, this profile |
+| [`.github`](https://github.com/swcstudiospace/.github) | The org's CI/CD home: Code Actions (Muse is the default bot), templates, this profile |
 
-All AGPL-3.0. Automation: the **Muse Code Actions** platform (see the
+All AGPL-3.0. Automation: the **Code Actions** platform, bot-agnostic (Muse is the default bot; see the
 `.github` repo README) — a review gate that merges only at a genuine 5/5
 with green CI, and a growing catalogue of guarded actions.
 
 *This page is maintained by the .github Upgrade Programme (Linear P-SPE-15).
 Chapter as-of lines are refreshed when the state they describe changes;
-diagrams are hand-built SVGs whose sources live in `profile/diagrams/`.*
+diagrams are generated by `profile/diagrams/make_diagrams.mjs` (`node profile/diagrams/make_diagrams.mjs`).*
