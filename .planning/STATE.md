@@ -77,3 +77,9 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - PR #51 (toolkit: diagrams, Core docs, component pages, actions) is open against main. The Muse review loop was cancelled; see HITL-LOG Q7.
 - Wave 0 artifacts written: baseline/gates.md, baseline/required-checks.md, INVENTORY.md, TRACKER-MAP.md, SYNC-QUEUE.md, HITL-LOG.md.
 - Not done: per-component coverage for composites and workflows (docs/coverage-checklist.md names the gaps); Actions upgrade beyond provider-select and setup-core; code-quality pass; GSD phases for the current milestone (none exist in .planning); milestone audit, complete, cleanup.
+
+## Run 4, after the owner's answers (2026-12-16)
+
+- PR #51 is on hold: no merge until a person reviews the bot commits and the Muse driver defect is fixed.
+- The provider-select actor change is approved (Q5). Scope and breaking-change defaults are confirmed (Q1, Q2). Concurrency is applied to the three PR-triggered workflows (Q8).
+- Still open: Q9 (dedupe), Q10 (zizmor and gitleaks), O1 (three-bot budget and opt-outs), O2 (required check; main has no protection).

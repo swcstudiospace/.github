@@ -7,3 +7,9 @@
 | 3 | Linear Expansion sub-issues in graph-mapping (n1: 48834, 48835, 48836, 48837, 48838, 48840, 48841) | close on PR evidence | not verified this run; closing needs each issue read and its Notion row found |
 | 4 | Linear SPE-48839 (n1 host-pending: branch-protection reads) | record: main has no protection, rulesets none | the evidence is in required-checks.md; posting after the admin decision |
 | 5 | Notion and Linear rows for toolkit phases 7 to 10 | create | not done: kickoff owns row creation (see TRACKER-MAP) |
+
+## Status update (2026-12-16)
+
+- Done: item 1 (Notion Task Checks set to Blocked), item 2 (Linear SPE-48827 comment posted).
+- Done: six Linear nodes set to In Progress (SPE-50942, 50943, 50944, 50947, 50948, 50949).
+- Still queued: items 3, 4 and 5 above.

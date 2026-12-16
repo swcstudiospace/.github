@@ -30,3 +30,11 @@ Every row is an observed result from this run. "NOT RUN" means the gate did not 
 | Main, after PR #50 merge | gh run list --branch main | Validate: completed/success @b9df53d;pip in /tools/detection-pipeline for yamllint - Update #1786687354: completed/success @b4768e6;github_actions in / for actions/setup-dotnet, actions/setup-node, github/codeql-action/init, github/codeql-action/analyze - Update #1786687353: completed/success @b4768e6;github_actions in /. - Update #1786687266: completed/success @b4768e6;pip in /tools/detection-pipeline - Update #1786687269: completed/success @b4768e6;Provider-select tests: completed/success @b4768e6; |
 | PR #51 checks | gh pr checks 51 | Ultrathink Muse Review: fail;Policy checks (pins + provider-select sync + workflow hardening): pass;Red Team: pass;test: pass; |
 | Muse Review, PR #51 | verdict comment | none posted. 9 bot commits since 17ed859; each push cancelled the previous review run. Run 49806909125 cancelled by the orchestrator to stop the loop. Escalated: see HITL-LOG. |
+
+## Re-run after the owner's concurrency decision (2026-12-16)
+
+- provider-select unit tests: 54 per copy, OK. setup-core: 7, OK. Policy checks: 6, OK.
+- Copy sync: 23 files identical. SHA pins: 54 files OK. Workflow hardening: 39 workflows OK.
+- Red Team enforce: 8/8. --check-yaml over workflows and templates: 0 failing.
+- actionlint on the three changed workflows: no findings other than the known workflow_repository and workflow_sha false positives.
+- Muse Review: no verdict. Runs cancelled by the orchestrator to stop the fix loop: 49809844701, 49810480198, 49811519604, 49811969029. The PR is on hold (HITL-LOG).

@@ -70,7 +70,7 @@ Phases for the remaining work. Status is the state on PR #51 head afc63c4, not a
 
 ### Phase 4: Actions upgrade
 **Goal:** upgrade the org actions without breaking callers.
-**Status:** partial. provider_order and setup-core on PR #51; actor inputs changed (HITL Q5). Workflow concurrency (2 of 39) and per-action tests for the other composites are not done (HITL Q8).
+**Status:** partial. provider_order and setup-core on PR #51; actor inputs changed (approved, Q5). Concurrency added to the three PR-triggered workflows (owner decision Q8); the review gate is excluded. Per-action tests for the other composites are not done.
 
 ### Phase 5: Diagrams and docs
 **Goal:** Agent/Bot, Layer, Models, User diagrams; per-component text and diagram.
@@ -78,7 +78,7 @@ Phases for the remaining work. Status is the state on PR #51 head afc63c4, not a
 
 ### Phase 6: Critique and HITL batch
 **Goal:** every blocking question answered by a person.
-**Status:** partial. Batch recorded in .planning/HITL-LOG.md; answers pending.
+**Status:** partial. Batch recorded in .planning/HITL-LOG.md; answered 2026-12-16 (Q1, Q2, Q5, Q7, Q8).
 
 ### Phase 7: Verification gates
 **Goal:** the gate list, each result recorded as PASS, FAIL or NOT RUN.

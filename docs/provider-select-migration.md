@@ -21,5 +21,5 @@ This is an interface change that needs owner approval before the next tag (see S
 
 ## Status
 
-- Breaking for a caller that passed `actor` or `actor_permission` on a gated run. Under the org rules this needs owner approval, a new major tag, and a deprecation window. Not approved at the time of writing. No tag is cut.
+- Breaking for a caller that passed `actor` or `actor_permission` on a gated run. Under the org rules this needs owner approval, a new major tag, and a deprecation window. Approved by the owner on 2026-12-16 (HITL Q5). The release that carries it gets a new major tag, and the old tag stays through a deprecation window. No tag is cut yet.
 - Restoring the old behaviour would reopen the bypass. The fix stays; the open question is the migration window.
