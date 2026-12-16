@@ -128,6 +128,16 @@ on the VPS. Detection PRs are **human-merge-only** — the platform's one
 deliberate exception to gate auto-merge. The four Detection actions above are
 its automation surface.
 
+### Red Team CI/CD
+
+The estate red-teams its own pipeline: 8 inert adversarial fixtures
+(pwn-request, injection, supply-chain, gate-abuse,
+detection-evasion) must be caught by the guards they name —
+`red-team.mjs` + `red-team.cases.json`. Rollout is enforcement in
+the ship PR after first green proof (U4); criteria in
+`docs/red-team.md`. Detection-as-Code contract:
+`docs/detection-as-code.md`.
+
 ## Repository layout
 
 | Path | What it is |
@@ -136,6 +146,8 @@ its automation surface.
 | `.github/workflows/` | Reusable workflows + org standards |
 | `actions/` | Composite actions |
 | `profile/` | The org profile (USSR Toolkit documentation) |
+| `red-team.mjs`, `red-team.cases.json` | Red Team harness and its inert fixtures |
+| `.planning/` | GSD-Core state: roadmap, phases, decisions |
 | `.github/ISSUE_TEMPLATE/`, `pull_request_template.md` | Org-default community health files |
 
 Programme record: Linear P-SPE-15 · `~/workspace/muse-code-actions/RUNLOG.md`.
