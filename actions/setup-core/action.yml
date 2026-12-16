@@ -30,6 +30,7 @@ runs:
     - name: Validate inputs
       id: validate
       shell: bash
+      working-directory: ${{ github.workspace }}
       env:
         CORE_REPO: ${{ inputs.repository }}
         CORE_REF: ${{ inputs.ref }}
@@ -49,6 +50,7 @@ runs:
         { echo "repository=$CORE_REPO"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
     - name: Guard validated outputs
       shell: bash
+      working-directory: ${{ github.workspace }}
       env:
         CORE_REPO: ${{ steps.validate.outputs.repository }}
         CORE_REF: ${{ steps.validate.outputs.ref }}
@@ -70,6 +72,7 @@ runs:
     - name: Prove Core entry points run
       id: check
       shell: bash
+      working-directory: ${{ github.workspace }}
       env:
         CORE_PATH: ${{ steps.validate.outputs.path }}
       run: |

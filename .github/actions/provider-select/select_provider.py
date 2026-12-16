@@ -177,10 +177,17 @@ def main():
     models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in DEFAULT_MODELS}
     selection_file = cfg.get("selection_file") or "provider-selection.json"
     evidence, override = [], {"used": False}
+    order_gate_detail = None  # set below when a non-default order passes the admin gate
 
     def write_selection(provider, reason):
-        data = {"provider": provider, "model": models.get(provider, ""),
+        model = models.get(provider, "")
+        data = {"provider": provider, "model": model,
                 "reason": reason, "evidence": evidence, "override": override,
+                "provider_order": list(order),
+                **({"provider_order_gate": {"order": list(order), "approved": True,
+                                             "actor": escape_workflow_value(cfg["actor"]),
+                                             "detail": order_gate_detail}}
+                   if order_gate_detail is not None else {}),
                 **({"payload": payload} if payload else {}),
                 "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
                 "repository": cfg["repository"], "actor": escape_workflow_value(cfg["actor"]),
@@ -189,18 +196,21 @@ def main():
         out = env("GITHUB_OUTPUT")
         if out:
             with open(out, "a") as fh:
-                fh.write(f"provider={provider}\nmodel={models.get(provider,'')}\n"
-                         f"reason={reason}\nselection_file={selection_file}\n"
+                fh.write(f"provider={provider}\nmodel={escape_workflow_value(model)}\n"
+                         f"reason={reason}\nselection_file={escape_workflow_value(selection_file)}\n"
+                         f"provider_order={','.join(order)}\n"
                          f"override_used={str(override['used']).lower()}\n")
         summary = env("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as fh:
-                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({models.get(provider,'')})\n"
-                         f"- Reason: `{reason}`\n- Override used: {override['used']}"
+                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({escape_workflow_value(model)})\n"
+                         f"- Reason: `{reason}`\n- Provider order: `{','.join(order)}`"
+                         + (f" (non-default order approved by repo admin: {order_gate_detail})" if order_gate_detail is not None else "")
+                         + f"\n- Override used: {override['used']}"
                          + (f" (force_provider={escape_workflow_value(override.get('forced_provider'))}, actor={escape_workflow_value(cfg['actor'])})" if override["used"] else "")
                          + "\n- Evidence: " + json.dumps(evidence) + "\n")
-        print(f"provider-select: selected {provider} ({models.get(provider,'')}); reason={reason}; "
-              f"selection written to {selection_file}")
+        print(f"provider-select: selected {provider} ({escape_workflow_value(model)}); reason={reason}; "
+              f"selection written to {escape_workflow_value(selection_file)}")
         return data
 
     # Any deviation from the default order -- a reorder (including a

@@ -224,6 +224,32 @@ class ProviderOrderTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual((d["provider"], d["reason"]), ("qwen", "available"))
 
+    def test_nondefault_order_recorded_in_selection_and_summary(self):
+        # F-2: an admin-approved non-default order must be auditable in
+        # the selection file and job summary, not only in ::notice:: stdout
+        # (override stays unused when force_provider is unset).
+        fd, summary_path = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        try:
+            p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin",
+                               "ACTOR": "boss", "GITHUB_STEP_SUMMARY": summary_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(d["provider_order"], ["qwen", "muse"])
+            self.assertTrue(d["provider_order_gate"]["approved"])
+            self.assertEqual(d["provider_order_gate"]["order"], ["qwen", "muse"])
+            self.assertFalse(d["override"]["used"])
+            summary = Path(summary_path).read_text()
+            self.assertIn("Provider order: `qwen,muse`", summary)
+            self.assertIn("non-default order approved by repo admin", summary)
+        finally:
+            Path(summary_path).unlink(missing_ok=True)
+
+    def test_default_order_recorded_without_gate(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertNotIn("provider_order_gate", d)
+
     def test_non_muse_first_order_requires_admin(self):
         # F-2: any non-default order -- reordering qwen first, trimming
         # muse entirely, or a muse-first skip/reorder/trim such as
@@ -351,6 +377,33 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertNotIn("\n::error::forged", p.stderr)
         self.assertEqual(len([ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]), 1, p.stderr)
 
+    def test_model_and_selection_file_newlines_cannot_forge_summary_or_stdout(self):
+        # F-1: model/selection_file values must be escaped in the job
+        # summary Provider line and the 'selected ...' stdout line.
+        fd, summary_path = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        try:
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "MUSE_MODEL": "evil\n::error::forged",
+                               "GITHUB_STEP_SUMMARY": summary_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            summary = Path(summary_path).read_text()
+            self.assertNotIn("\n::error::forged", p.stdout)
+            self.assertNotIn("\n::error::forged", summary)
+            self.assertIn("%0A", p.stdout)
+            self.assertIn("%0A", summary)
+        finally:
+            Path(summary_path).unlink(missing_ok=True)
+        sel = str(Path(tempfile.gettempdir()) / "ps-sel-\n::error::forged.json")
+        try:
+            p, _ = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "SELECTION_FILE": sel})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("\n::error::forged", p.stdout)
+            self.assertIn("%0A", p.stdout)
+        finally:
+            Path(sel).unlink(missing_ok=True)
+
     def test_provider_order_newline_cannot_forge_workflow_command(self):
         # F-4: raw provider_order must not break out of the ::error:: line.
         p, d = run_select({"PROVIDER_ORDER": "muse\n::error::forged"})
@@ -377,6 +430,21 @@ class SetupCoreGuardTests(unittest.TestCase):
         self.assertIn('-n "$CORE_REPO"', block)
         self.assertIn('-n "$CORE_REF"', block)
         self.assertIn('"$CORE_PATH" == ".org-core"', block)
+
+    def test_run_steps_pin_workspace_working_directory(self):
+        # F-3: Validate/Guard/Prove use workspace-relative paths, so a
+        # caller defaults.run.working-directory must not redirect them.
+        candidates = [ACTION.parent / "setup-core" / "action.yml",
+                      ACTION.parent.parent.parent / "actions" / "setup-core" / "action.yml"]
+        path = next((p for p in candidates if p.exists()), None)
+        self.assertIsNotNone(path, candidates)
+        yml = path.read_text()
+        for name in ("Validate inputs", "Guard validated outputs", "Prove Core entry points run"):
+            start = yml.index(f"- name: {name}")
+            rest = yml[start + 1:]
+            nxt = rest.find("\n    - name: ")
+            block = rest if nxt == -1 else rest[:nxt]
+            self.assertIn("working-directory: ${{ github.workspace }}", block, name)
 
 
 class CompositeWiringTests(unittest.TestCase):
