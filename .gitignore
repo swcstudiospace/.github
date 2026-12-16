@@ -1,4 +1,3 @@
 __pycache__/
-# Generated shadow-review output; never commit (F-4). The tracked
-# .muse-review-artifacts/shadow-1.json must be removed with `git rm`.
+# Generated shadow-review output; never commit.
 .muse-review-artifacts/
