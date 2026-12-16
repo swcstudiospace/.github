@@ -39,6 +39,14 @@ security:
       - any-glob-to-any-file: ".github/workflows/licence-compliance.yml"
       - any-glob-to-any-file: ".github/codeql-config.yml"
 
+red-team:
+  - changed-files:
+      - any-glob-to-any-file: "red-team.mjs"
+      - any-glob-to-any-file: "red-team.cases.json"
+      - any-glob-to-any-file: ".github/workflows/red-team.yml"
+      - any-glob-to-any-file: "workflow-templates/red-team.yml"
+      - any-glob-to-any-file: "docs/red-team.md"
+
 detections:
   - changed-files:
       - any-glob-to-any-file: "tools/detection-pipeline/**"

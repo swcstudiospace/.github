@@ -1,0 +1,88 @@
+# Red Team CI/CD (org reusable + this repo's L1 runner): attacks our own
+# CI/CD gates with the inert fixtures in red-team.cases.json and proves
+# each attack is recognised by the guard semantics it names. Fixture
+# text is data inside the cases file - it is never a workflow file, so
+# GitHub can never execute an attack fixture.
+#
+# L1 posture (HITL H3, 2026-12-14; repo loop law L1 before L2): report
+# mode - misses print as warnings, the job does not block merges and
+# must not be added to required checks until the flip criteria in
+# docs/red-team.md are met. Dispatch with mode=enforce to rehearse L2.
+name: Red Team CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "report (L1, never fails on a miss) | enforce (L2 rehearsal)"
+        type: string
+        required: false
+        default: "report"
+  pull_request:
+    paths:
+      - "red-team.mjs"
+      - "red-team.cases.json"
+      - ".github/workflows/red-team.yml"
+      - ".github/workflows/validate.yml"
+      - "workflow-templates/**"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "report (L1) | enforce (L2 rehearsal)"
+        required: false
+        type: choice
+        options: ["report", "enforce"]
+        default: "report"
+
+permissions:
+  contents: read
+
+jobs:
+  red-team:
+    name: Red Team pack (L1 report)
+    # Same-repo fork guard (estate law, as in validate.yml).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # The pack is self-contained: runner + cases come from this repo at
+      # the exact commit the workflow was called at (job.workflow_sha),
+      # the same pattern ci-standard uses for composites.
+      - name: Checkout org CI home (red-team pack)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Run Red Team cases
+        env:
+          MODE: ${{ inputs.mode || 'report' }}
+        run: |
+          set -euo pipefail
+          node --version
+          node .org-ci/red-team.mjs --mode "$MODE" --out red-team-report.json | tee red-team-report.txt
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Red Team CI/CD (L1, mode: ${{ inputs.mode || 'report' }})"
+            echo ""
+            echo '```'
+            cat red-team-report.txt 2>/dev/null || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: red-team-${{ github.run_id }}
+          path: |
+            red-team-report.json
+            red-team-report.txt
+          retention-days: 30

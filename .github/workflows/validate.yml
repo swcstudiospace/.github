@@ -7,6 +7,10 @@
 #      repo must be pinned to a full commit SHA.
 #   2. provider-select sync check (Wave 3): the two provider-select
 #      copies must stay byte-identical until a later wave dedups them.
+#   3. Red Team L1 (catalogue 36, Code Actions Expansion Phase 5):
+#      node red-team.mjs in report mode - attack fixtures must stay
+#      recognised by the guard semantics above. Report-only in L1;
+#      the job's structural YAML check is the enforcing half here.
 #
 # Action refs below copy the exact SHA pins already used across this
 # repo (Wave 1 forensic pin audit), so this file passes its own guard.
@@ -48,3 +52,34 @@ jobs:
 
       - name: Workflow hardening guard tests
         run: python3 -m unittest discover -s tools/policy-checks/tests
+
+  red-team-l1:
+    name: Red Team L1 (report-only)
+    # Same-repo fork guard (estate law, as above).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # L1 (HITL H3, timing amended by U4): report mode never fails on a
+      # missed attack and this job must not become a required check until
+      # the flip criteria in docs/red-team.md are met (first green 8/8,
+      # green enforce dispatch, then the in-PR flip commit). Node is
+      # preinstalled on ubuntu-24.04 runners; the pack has zero deps.
+      - name: Red Team cases (L1 report)
+        run: |
+          set -euo pipefail
+          node --version
+          node red-team.mjs --mode report --out red-team-report.json | tee red-team-report.txt
+          {
+            echo "### Red Team L1 (report-only)"
+            echo ""
+            echo '```'
+            cat red-team-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Structural YAML check (red-team surfaces)
+        run: node red-team.mjs --check-yaml .github/workflows/red-team.yml .github/workflows/validate.yml workflow-templates/red-team.yml workflow-templates/detection-pipeline.yml

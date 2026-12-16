@@ -1,0 +1,25 @@
+# Red Team caller (org template): runs the org Red Team CI/CD pack
+# (inert adversarial fixtures that must be caught by the CI/CD guards)
+# in L1 report mode. It never blocks a merge in L1 and must not be a
+# required check until your repo meets the L2 flip criteria in
+# swcstudiospace/.github docs/red-team.md. Callers pin the org reusable
+# by full SHA (org policy) - set the placeholder below to the current
+# org-ci release SHA when adopting.
+name: Red Team
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  red-team:
+    uses: swcstudiospace/.github/.github/workflows/red-team.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0
+    with:
+      mode: "report" # L1. "enforce" rehearses L2 (fails the job on a missed attack).
