@@ -40,9 +40,21 @@ RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malfor
 
 
 def resolve_order(raw):
-    """Parse provider_order: an ordered, non-empty, duplicate-free subset of the known providers."""
-    names = [p.strip().lower() for p in (raw or DEFAULT_ORDER).split(",") if p.strip()]
-    if not names or len(set(names)) != len(names) or set(names) - set(DEFAULT_MODELS):
+    """Parse provider_order: an ordered, non-empty, duplicate-free subset of the known providers.
+
+    Unset (None) means the default order. An explicitly set empty or
+    malformed value -- empty string, empty comma segments (leading,
+    trailing or doubled commas), duplicates, unknown names -- is a
+    configuration error (ValueError -> exit 2), never silently
+    normalized to the default.
+    """
+    if raw is None:
+        raw = DEFAULT_ORDER
+    segments = raw.split(",")
+    if any(not p.strip() for p in segments):
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)} with no empty segments, got '{raw}'")
+    names = [p.strip().lower() for p in segments]
+    if len(set(names)) != len(names) or set(names) - set(DEFAULT_MODELS):
         raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)}, got '{raw}'")
     return names
 
@@ -142,7 +154,9 @@ def main():
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
     try:
-        order = resolve_order(cfg.get("provider_order"))
+        # os.environ.get distinguishes unset (None -> default order) from
+        # explicitly set-but-empty ("" -> configuration error, exit 2).
+        order = resolve_order(os.environ.get("PROVIDER_ORDER"))
     except ValueError as exc:
         print(f"::error::provider-select: {exc}", file=sys.stderr)
         return 2
@@ -193,6 +207,21 @@ def main():
                                 "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")
         return 0
+
+    # F-2: a non-muse-first order (qwen/openrouter first, or muse trimmed)
+    # would otherwise be an ungated equivalent of force_provider -- it
+    # selects the first provider with reason `available` and no probe of
+    # muse. Deviating from the default muse-first hierarchy therefore
+    # requires the same repo-admin gate as force_provider (which, above,
+    # has already passed when forced is set).
+    if order[0] != "muse":
+        ok, detail = check_admin(cfg)
+        if not ok:
+            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default muse-first hierarchy; "
+                  f"only a repository admin may reorder or trim muse out of first place (repo-admin gate failed: {detail}).", file=sys.stderr)
+            return 2
+        print(f"::notice::provider-select: non-default muse-first-deviating provider_order '{','.join(order)}' "
+              f"approved by repo admin ({detail}).")
 
     for idx, provider in enumerate(order):
         attempt = 0

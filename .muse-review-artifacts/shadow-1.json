@@ -1,16 +1,16 @@
 {
-  "briefHash": "226ab1c485a3fc265022a567cd2f75e308af0f5da9809c262d1145ff7c63214c",
+  "briefHash": "1cec1be186331d65d2a5bb6008d9281277c9cec3216664b24298fd1eb51540fc",
   "verdict": {
-    "briefHash": "226ab1c485a3fc265022a567cd2f75e308af0f5da9809c262d1145ff7c63214c",
+    "briefHash": "1cec1be186331d65d2a5bb6008d9281277c9cec3216664b24298fd1eb51540fc",
     "repo": "swcstudiospace/.github",
     "pr": 51,
-    "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+    "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
+      "openMajors": 5,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/.github",
         "pr": 51,
-        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'all three providers are usage-exhausted' (e.g. provider_order=muse), misstating ho",
-        "body": "select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'all three providers are usage-exhausted' (e.g. provider_order=muse), misstating how many providers were checked; the message should derive from the configured order.",
+        "title": "select_provider.py resolve_order(): `(raw or DEFAULT_ORDER)` makes an explicitly empty provider_order silently fall back to the full default hierarchy, and filtering `if p.strip()` drops empty comma s",
+        "body": "select_provider.py resolve_order(): `(raw or DEFAULT_ORDER)` makes an explicitly empty provider_order silently fall back to the full default hierarchy, and filtering `if p.strip()` drops empty comma segments (e.g. 'muse,,qwen' is accepted), contradicting action.yml/README promises of a non-empty value and exit 2 on invalid input; distinguish unset from empty/malformed and reject empty segments.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/.github",
         "pr": 51,
-        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEFAULT_ORDER)`, and empty comma segments such as 'muse,,qwen' are dropped, instead",
-        "body": "select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEFAULT_ORDER)`, and empty comma segments such as 'muse,,qwen' are dropped, instead of exiting 2 for invalid values as documented in action.yml and the README; distinguish unset from empty/malformed input.",
+        "title": "select_provider.py: provider_order has no admin check unlike force_provider, which calls check_admin(); setting provider_order to put qwen/openrouter first (or a single-provider list) selects that pro",
+        "body": "select_provider.py: provider_order has no admin check unlike force_provider, which calls check_admin(); setting provider_order to put qwen/openrouter first (or a single-provider list) selects that provider as 'available' with no/weak preflight per docs/tests, functionally forcing a weaker reviewer and bypassing the admin gate protecting the 5/5 review.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,16 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/.github",
         "pr": 51,
-        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "actions/provider-select/select_provider.py"
-        },
-        "title": "provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin check, bypassing the existing admin gate on force_provider and allowing the 5/5 revi",
-        "body": "provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin check, bypassing the existing admin gate on force_provider and allowing the 5/5 review gate to be downgraded to the weakest/no-preflight provider.\n\nChain: 1) An actor able to influence the caller workflow's provider_order input (e.g. a workflow_dispatch/reusable-workflow input, or a PR editing the caller) sets provider_order=openrouter (or qwen). 2) resolve_order() only checks the value is a duplicate-free subset of known providers; unlike force_provider there is no check_admin() call. 3) The loop starts at idx 0, and per the PR's own docs/tests Qwen has no preflight and OpenRouter is only tentatively available, so that provider is written as available/selected without muse ever being probed. 4) The review then runs on the free/weakest model, invoked via Omp whose installer the PR's pin-bump runbook flags as an unpinned curl|sh download, in the privileged review job. 5) An attacker PR whose payload prompt-injects or simply overpowers the weaker reviewer can obtain a genuine-looking 5/5 and auto-merge, an outcome the fixed muse-first hierarchy plus admin-only forcing previously prevented.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same file: force_provider still requires check_admin(), and test_order_reorders_hierarchy proves a reordered first provider (qwen) is selected as 'available' with no admin involvement; architecture docs independently state Qwen has no reliable preflight and OpenRouter is tentatively available without a probe.\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "actions/setup-core/action.yml: despite 'org pinned' naming, repository/ref validation is shape-only (owner/name regex and 40-hex) with no owner allowlist or pinned default, then the action checks out ",
+        "body": "actions/setup-core/action.yml: despite 'org pinned' naming, repository/ref validation is shape-only (owner/name regex and 40-hex) with no owner allowlist or pinned default, then the action checks out the caller-chosen tree and executes its Python entry points; syntactic validation does not establish trust in the executed code.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -80,16 +76,71 @@
         "id": "F-4",
         "repo": "swcstudiospace/.github",
         "pr": 51,
-        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "profile/diagrams/make_diagrams.mjs providerHierarchy()/reviewGate() and the generated SVGs still hard-code 'All three exhausted'/'all three tiers used up', contradicting provider_order trimming to one",
+        "body": "profile/diagrams/make_diagrams.mjs providerHierarchy()/reviewGate() and the generated SVGs still hard-code 'All three exhausted'/'all three tiers used up', contradicting provider_order trimming to one or two providers and select_provider.py's new 'all configured providers (...)' message.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-1.json is committed with a verdict for superseded head 530edf8f9c388498f45dcdbaae0ebf5989202885, not reviewed head 21a3347d2b20e82bae7aeeda121cd41c37e5b1e5, leaving a sta",
+        "body": ".muse-review-artifacts/shadow-1.json is committed with a verdict for superseded head 530edf8f9c388498f45dcdbaae0ebf5989202885, not reviewed head 21a3347d2b20e82bae7aeeda121cd41c37e5b1e5, leaving a stale review artifact in the tree.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "actions/provider-select/select_provider.py"
+        },
+        "title": "provider_order is an unauthenticated equivalent of force_provider: reordering a weak/no-preflight provider first selects it with no admin check, and selecting openrouter also routes the privileged rev",
+        "body": "provider_order is an unauthenticated equivalent of force_provider: reordering a weak/no-preflight provider first selects it with no admin check, and selecting openrouter also routes the privileged review job through the unpinned Omp installer documented in this PR.\n\nChain: 1) An actor who can influence a caller workflow (workflow_dispatch/reusable-workflow input or a PR editing the caller template) sets provider_order=openrouter or provider_order=qwen,muse. 2) resolve_order() in select_provider.py only validates a duplicate-free subset of known providers; unlike force_provider it never calls check_admin(). 3) The selection loop starts at index 0 and writes that provider as available/selected without probing muse; docs/architecture.md states Qwen has no reliable preflight and OpenRouter is tentatively available without a probe, and the new test test_order_reorders_hierarchy proves qwen-first is selected as available. 4) For openrouter, docs/pin-bump-runbook.md (Open risk 1) states the review path installs Omp via curl -fsSL https://omp.sh/install | sh with no pinned digest, also inline in muse-review workflows, giving remote installer code execution in the privileged review job. 5) The attacker PR payload prompt-injects or overpowers the weaker/free reviewer, obtains a genuine-looking 5/5, and auto-merges — an outcome the fixed muse-first hierarchy plus admin-only forcing previously prevented.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signals in same diff: force_provider still requires check_admin() while provider_order has no such gate; test_order_reorders_hierarchy selects qwen-first as available; architecture docs state Qwen/OpenRouter preflight limits; pin-bump runbook documents the unpinned curl|sh Omp installer.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "21a3347d2b20e82bae7aeeda121cd41c37e5b1e5",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "actions/setup-core/action.yml"
         },
-        "title": "setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its syntactic pin validation does not establish trust in the executed scripts.",
-        "body": "setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its syntactic pin validation does not establish trust in the executed scripts.\n\nChain: 1) A caller workflow (or a PR/dispatch able to alter its inputs) supplies repository=<attacker>/<repo> and ref=<40-hex SHA of attacker code>; both pass the owner/name regex and 40-hex checks, which validate shape only. 2) actions/checkout fetches that tree into the workspace. 3) The 'Prove Core entry points run' step unconditionally executes python3 $CORE_PATH/omp-plugin/scripts/memory_bridge.py and ralph_milestone.py (--help still runs top-level code) as the job user. 4) Malicious scripts can tamper with workspace files, the checked-out Core tree, or outputs consumed by later review/fix/commit steps in the same job, persisting beyond the step despite persist-credentials:false, and can attack the privileged GITHUB_TOKEN/credentials available to later steps in that job to forge reviews or land a backdoored change.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the action defines no default or allowlist for repository/ref (both required, caller-supplied) and a token fallback to github.token, while the final step executes two checked-out Python entry points unconditionally; shape-only regex/hex validation is the sole gate between input and code execution.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "setup-core validates only the shape of caller-supplied repository/ref, then unconditionally executes Python entry points from that checked-out tree in the caller job, so a caller-input attacker gets c",
+        "body": "setup-core validates only the shape of caller-supplied repository/ref, then unconditionally executes Python entry points from that checked-out tree in the caller job, so a caller-input attacker gets code execution as the job user with access to later privileged review steps.\n\nChain: 1) A caller workflow, workflow_dispatch input, or PR able to alter setup-core inputs supplies repository=<attacker>/<repo> and ref=<40-hex SHA of attacker code>; both pass the owner/name regex and 40-hex shape checks, which do not establish trust or an owner allowlist. 2) actions/checkout fetches the attacker tree into CORE_PATH (token falls back to github.token, persist-credentials:false). 3) The Prove Core entry points run step executes python3 $CORE_PATH/omp-plugin/scripts/runner.py, memory_bridge.py and ralph_milestone.py with --help, running their top-level code unconditionally as the job user. 4) Malicious scripts tamper with workspace files, the checked-out Core tree, or outputs/selection files consumed by later provider-select/review/fix/commit steps in the same job, and can use credentials available to later steps to forge a review verdict or land a backdoored change.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signals in same file: action.yml defines no default or allowlist for required repository/ref inputs and falls back to github.token, while the final step unconditionally executes three checked-out Python entry points; shape-only regex/hex validation is the sole gate between input and code execution.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -102,12 +153,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "8 parts across 45 files"
+        "detail": "9 parts across 46 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.75"
+        "detail": "score 3 confidence 0.74"
       },
       {
         "stage": "claude",
@@ -127,7 +178,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (38 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (39 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -236,14 +287,14 @@
         }
       ]
     },
-    "synthesisAt": 1797421557457,
-    "signature": "dc457bc5b50538de438de41effd57f8e506aed47231733884ba3e59c9d4c3ba3"
+    "synthesisAt": 1797421880303,
+    "signature": "408033d73fd2a11f8566454b4a4ac5b8c8685955ff480693de87c711820aac02"
   },
   "panelScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 5,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -254,12 +305,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 5,
-    "openNits": 2,
+    "openMajors": 1,
+    "openMinors": 4,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -278,30 +329,31 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (38 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (39 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "actions/provider-select/select_provider.py|security|provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin chec",
-      "actions/setup-core/action.yml|security|setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its sy",
-      "|correctness|select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEF",
-      "|correctness|select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'al"
+      "actions/provider-select/select_provider.py|security|provider_order is an unauthenticated equivalent of force_provider: reordering a weak/no-preflight provider first selects",
+      "actions/setup-core/action.yml|security|setup-core validates only the shape of caller-supplied repository/ref, then unconditionally executes Python entry points",
+      "|correctness|.muse-review-artifacts/shadow-1.json is committed with a verdict for superseded head 530edf8f9c388498f45dcdbaae0ebf59892",
+      "|correctness|actions/setup-core/action.yml: despite 'org pinned' naming, repository/ref validation is shape-only (owner/name regex an",
+      "|correctness|profile/diagrams/make_diagrams.mjs providerHierarchy()/reviewGate() and the generated SVGs still hard-code 'All three ex",
+      "|correctness|select_provider.py resolve_order(): `(raw or DEFAULT_ORDER)` makes an explicitly empty provider_order silently fall back",
+      "|correctness|select_provider.py: provider_order has no admin check unlike force_provider, which calls check_admin(); setting provider"
     ],
     "incumbentOnly": [
-      "actions/provider-select/select_provider.py|correctness|The all-providers-exhausted error still hard-codes 'all three providers' even when provider_order trims the hierarchy to",
-      "actions/provider-select/select_provider.py|security|provider_order is an ungated equivalent of the privileged force_provider override: reordering qwen/openrouter first sele",
-      "actions/setup-core/action.yml|security|Validation at lines 40-42 only rejects empty, absolute, and '..' paths. A path containing a newline or other control cha",
-      "actions/setup-core/action.yml|test-quality|runner.py is only existence-checked (lines 58-63); the prove step executes only memory_bridge.py and ralph_milestone.py ",
-      "docs/catalogue.md|pattern-consistency|The setup-core row says the action is 'staged in .gsd/ until the host moves it', but this PR adds it at actions/setup-co",
-      "docs/pin-bump-runbook.md|correctness|States the docs/three-bot-review.md '| bash' vs '| sh -s --' drift 'is fixed in the same change', but docs/three-bot-rev",
-      "profile/diagrams/make_diagrams.mjs|correctness|The providerHierarchy retry card lines read 'auth · subscription · outage' followed by 'outage · malformed → exit 2', du"
+      "actions/provider-select/select_provider.py|correctness|resolve_order silently normalizes invalid input instead of failing with exit 2 as documented: `(raw or DEFAULT_ORDER)` m",
+      "actions/provider-select/select_provider.py|security|Combined downgrade and provenance forgery: provider_order can force the weakest reviewer without the admin check require",
+      "actions/provider-select/select_provider.py|security|provider_order is an ungated equivalent of force_provider: reordering qwen/openrouter first (or trimming muse) selects t",
+      "actions/setup-core/action.yml|security|setup-core path overwrite chained into local provider-select execution: the path input permits any relative in-workspace",
+      "actions/setup-core/action.yml|security|setup-core validation only checks shape (owner/name regex and 40-hex SHA) with no owner/repository allowlist, so any cal"
     ]
   },
   "perLens": [
@@ -314,7 +366,7 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 5,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -342,7 +394,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/.github-51-530edf8f9c38",
+    "runId": "ci-swcstudiospace/.github-51-21a3347d2b20",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

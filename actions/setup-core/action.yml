@@ -7,7 +7,7 @@ description: >-
   branches and tags are refused.
 inputs:
   repository:
-    description: "Core repository as owner/name, holding omp-plugin/. Required; no default."
+    description: "Core repository as owner/name, holding omp-plugin/. Required; no default. Must be the org Core repository (allowlisted in the validation step); any other repository is refused before checkout."
     required: true
   ref:
     description: "Full 40-hex commit SHA of Core to check out. Required; branch and tag names are refused."
@@ -36,6 +36,8 @@ runs:
       run: |
         set -euo pipefail
         [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name, got '$CORE_REPO'." >&2; exit 1; }
+        EXPECTED_CORE_REPO="swcstudiospace/core"
+        [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO', got '$CORE_REPO'." >&2; exit 1; }
         [[ "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
         [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
         case "$CORE_PATH" in

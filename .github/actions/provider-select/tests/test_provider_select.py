@@ -198,9 +198,19 @@ class SelectionTests(unittest.TestCase):
 class ProviderOrderTests(unittest.TestCase):
     def test_order_reorders_hierarchy(self):
         # Qwen has no preflight: first in the order, it is selected as available.
-        p, d = run_select({"PROVIDER_ORDER": "qwen,muse"})
+        # F-2: a non-muse-first order deviates from the default hierarchy and
+        # requires the same repo-admin gate as force_provider.
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual((d["provider"], d["reason"]), ("qwen", "available"))
+
+    def test_non_muse_first_order_requires_admin(self):
+        # F-2: reordering qwen first -- or trimming muse entirely -- must not
+        # silently downgrade the reviewer without admin approval.
+        for order in ("qwen,muse", "openrouter,muse", "qwen"):
+            p, d = run_select({"PROVIDER_ORDER": order, "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
+            self.assertEqual(p.returncode, 2, (order, p.stderr))
+            self.assertIsNone(d)
 
     def test_single_provider_exhausted_fails_closed(self):
         p, d = run_select({"PROVIDER_ORDER": "muse", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
@@ -214,6 +224,19 @@ class ProviderOrderTests(unittest.TestCase):
         p, d = run_select({"PROVIDER_ORDER": "muse,gemini"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIsNone(d)
+
+    def test_empty_provider_order_is_a_configuration_error(self):
+        # F-1: explicitly empty must fail (exit 2), not fall back to the default.
+        p, d = run_select({"PROVIDER_ORDER": ""})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_empty_segment_is_a_configuration_error(self):
+        # F-1: empty comma segments (doubled/leading/trailing commas) are rejected.
+        for order in ("muse,,qwen", "muse,", ",muse", "muse, ,qwen"):
+            p, d = run_select({"PROVIDER_ORDER": order})
+            self.assertEqual(p.returncode, 2, (order, p.stderr))
+            self.assertIsNone(d)
 
     def test_duplicate_provider_is_a_configuration_error(self):
         p, d = run_select({"PROVIDER_ORDER": "muse,muse"})

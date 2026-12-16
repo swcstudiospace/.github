@@ -119,9 +119,14 @@ Outputs: `provider`, `model`, `reason`, `selection_file`, `override_used`.
 ## Provider order
 
 `provider_order` (default `muse,qwen,openrouter`) sets the hierarchy: an ordered,
-non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. An invalid
-value fails with exit 2 before any probe runs. A forced provider must appear in
-the configured order. Adding a fourth provider needs a probe, a classifier pattern
+non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. Unset uses
+the default; an explicitly empty value or empty comma segments
+(`muse,,qwen`, trailing commas) are invalid and fail with exit 2 before any
+probe runs, never silently normalized. An order that is not muse-first
+(qwen/openrouter first, or muse trimmed) deviates from the default hierarchy
+and requires a repo admin, like `force_provider` — otherwise reordering would
+be an ungated equivalent of forcing a weaker provider. A forced provider must
+appear in the configured order. Adding a fourth provider needs a probe, a classifier pattern
 set and a `DEFAULT_MODELS` entry in `select_provider.py`; the input alone does not
 add one.
 
