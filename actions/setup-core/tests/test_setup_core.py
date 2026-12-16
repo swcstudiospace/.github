@@ -72,7 +72,7 @@ class ValidateTests(unittest.TestCase):
         proc, published = self.validate(VALID_REF, repo="swcstudiospace/gsd-pstack\nref=attacker")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("attacker", published)
-        proc, published = self.validate(VALID_REF, repo="SWCSTUDIOSPACE/CORE")
+        proc, published = self.validate(VALID_REF, repo="SWCSTUDIOSPACE/GSD-PSTACK")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("repository=swcstudiospace/gsd-pstack\n", published)
 
