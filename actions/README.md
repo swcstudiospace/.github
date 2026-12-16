@@ -32,4 +32,4 @@ See [`docs/pin-bump-runbook.md`](../docs/pin-bump-runbook.md).
 
 ## Source of truth for provider-select
 
-`actions/provider-select` is the consumer-facing composite. `.github/actions/provider-select` is the in-repo copy that this repository's own workflows call. Keep the two trees identical: edit `actions/provider-select` and copy the change to `.github/actions/provider-select`. The policy check `tools/policy-checks/check_provider_select_sync.py` runs in the Policy checks job and fails on any drift. Removing the duplicate is a later wave. Interface changes are listed in `docs/provider-select-migration.md`.
+`actions/provider-select` is the single source of truth for provider-select: the consumer-facing composite, consumed by callers through the vendored `.org-ci` copy. The former in-repo mirror was removed by the Q9 provider-select dedupe; there is no second copy to keep in sync and no sync check. Interface changes are listed in `docs/provider-select-migration.md`.

@@ -1,1 +1,0 @@
-OpenRouter error: 402 Payment Required - insufficient credits.

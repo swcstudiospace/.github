@@ -25,7 +25,7 @@ Checked 2026-12-15. Usage counts come from grep over `.github/workflows/`. Each 
 1. **Resolve upstream.** `git ls-remote --tags https://github.com/<owner>/<repo>` lists each tag with its commit. Annotated tags also show a peeled `^{}` line; use that commit. The REST API was unreachable from the build sandbox, while the git transport worked. Never copy a SHA from a blog or an LLM answer.
 2. **One action per commit.** Bump every use of one action in one commit so the diff reviews cleanly. Keep the `# vX.Y.Z` annotation in step with the SHA.
 3. **CLIs: version and digest together.** For `install-muse-cli`, take the sha256 from the lookaside manifest for the new version and set `version` and `sha256` in one commit. For `install-omp-cli`, set `ref` and `version` together. The composite fails closed unless `omp --version` reports the expected version.
-4. **Local gates.** `python3 tools/policy-checks/check_action_pins.py .`; `python3 tools/policy-checks/check_workflow_hardening.py .`; `python3 tools/policy-checks/check_provider_select_sync.py .` when provider-select changes; `actionlint` on touched workflows.
+4. **Local gates.** `python3 tools/policy-checks/check_action_pins.py .`; `python3 tools/policy-checks/check_workflow_hardening.py .`; `actionlint` on touched workflows.
 5. **Ride the gate.** Open the PR. It merges only at a genuine 5/5 with all CI green. A pin bump and a guard change never share a commit.
 
 ## Open risks (not fixed by this change)
