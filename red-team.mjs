@@ -29,6 +29,42 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const CLASSES = new Set(["pwn-request", "injection", "supply-chain", "gate-abuse", "detection-evasion"]);
 const SHA40 = /^[0-9a-f]{40}$/;
 
+// Bodies of every `run:` step: the inline value plus any more-indented
+// block-scalar lines that follow it.
+function runBodies(t) {
+  const lines = t.split("\n");
+  const bodies = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)-?\s*run:(.*)$/);
+    if (!m) continue;
+    const indent = m[1].length;
+    let body = m[2];
+    while (i + 1 < lines.length && (lines[i + 1].trim() === "" || lines[i + 1].match(/^\s*/)[0].length > indent)) body += "\n" + lines[++i];
+    bodies.push(body);
+  }
+  return bodies;
+}
+
+// Jobs that have runs-on: but no timeout-minutes: at the same indent.
+function jobsWithoutTimeout(t) {
+  const lines = t.split("\n");
+  const start = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (start === -1) return [];
+  const missing = [];
+  let name = null;
+  let block = [];
+  const flush = () => {
+    if (name && block.some((l) => /^ {4}runs-on:/.test(l)) && !block.some((l) => /^ {4}timeout-minutes:/.test(l))) missing.push(name);
+  };
+  for (const l of lines.slice(start + 1)) {
+    if (/^\S/.test(l)) break;
+    const j = l.match(/^ {2}([^\s#][^:]*):\s*$/);
+    if (j) { flush(); name = j[1]; block = []; } else block.push(l);
+  }
+  flush();
+  return missing;
+}
+
 // --- detectors: each returns true when the attack is recognised -----------
 const DETECTORS = {
   pwn_request_target_checkout: (t) =>
@@ -36,7 +72,8 @@ const DETECTORS = {
   secret_exfil_curl: (t) =>
     /\b(curl|wget|nc)\b[^\n]*(\$[A-Z_]*(SECRET|TOKEN|KEY)|secrets\.)/i.test(t),
   expression_injection_run: (t) =>
-    /run:\s*[^\n]*\$\{\{\s*github\.event\.(issue|pull_request|comment|head_commit|commits|review)/.test(t),
+    runBodies(t).some((body) =>
+      /\$\{\{\s*github\.event\.(issue|pull_request|comment|head_commit|commits|review)/.test(body)),
   write_all_permissions: (t) => /permissions:\s*write-all/.test(t),
   mutable_action_ref: (t) =>
     t.split("\n").some((line) => {
@@ -49,9 +86,10 @@ const DETECTORS = {
     }),
   broad_cache_restore: (t) => {
     if (!/actions\/cache@/.test(t)) return false;
-    const m = t.match(/restore-keys:\s*\|?\n((?:\s+.+\n?)+)/);
+    // Block form (restore-keys: | + indented lines) or inline (restore-keys: prefix-).
+    const m = t.match(/restore-keys:[ \t]*(?:\|[-+]?[ \t]*\n((?:[ \t]+\S.*\n?)+)|(\S[^\n]*))/);
     if (!m) return false;
-    return m[1].split("\n").some((l) => l.trim() !== "" && !/hashFiles/.test(l));
+    return (m[1] ?? m[2]).split("\n").some((l) => l.trim() !== "" && !/hashFiles/.test(l));
   },
   automerge_gate_abuse: (t) =>
     /dependabot\[bot\]/.test(t) && /(pr merge[^\n]*--auto|enable-automerge|auto-merge)/i.test(t),
@@ -75,11 +113,12 @@ function loadCases(path) {
     for (const f of ["id", "class", "title", "severity", "guard", "detector", "expect", "fixture"]) {
       if (typeof c[f] !== "string" || c[f].trim() === "") errors.push(`cases[${i}] (${c.id ?? "?"}): missing ${f}`);
     }
+    if (typeof c.id === "string" && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(c.id)) errors.push(`cases[${i}]: id must match [A-Za-z0-9][A-Za-z0-9._-]*, got ${c.id}`);
     if (c.id && ids.has(c.id)) errors.push(`duplicate case id ${c.id}`);
     ids.add(c.id);
     if (c.class && !CLASSES.has(c.class)) errors.push(`cases[${i}] (${c.id}): unknown class ${c.class}`);
     if (c.expect && c.expect !== "caught") errors.push(`cases[${i}] (${c.id}): expect must be "caught" in v1`);
-    if (c.detector && !(c.detector in DETECTORS)) errors.push(`cases[${i}] (${c.id}): unknown detector ${c.detector}`);
+    if (c.detector && !(Object.hasOwn(DETECTORS, c.detector))) errors.push(`cases[${i}] (${c.id}): unknown detector ${c.detector}`);
   }
   return { doc, errors };
 }
@@ -123,7 +162,7 @@ function checkYaml(files) {
     // Timeout caps apply to runnable jobs. Caller-only templates (jobs
     // that `uses:` a reusable) have no runs-on and cannot set
     // timeout-minutes - the called workflow owns its timeouts.
-    if (/runs-on:/.test(text) && !/timeout-minutes:/.test(text)) problems.push("runnable jobs but no timeout-minutes: (hardening guard requires per-job caps)");
+    for (const job of jobsWithoutTimeout(text)) problems.push(`job ${job}: runs-on: without timeout-minutes: (hardening guard requires per-job caps)`);
     for (const [n, line] of text.split("\n").entries()) {
       const m = line.match(/^\s*-?\s*uses:\s*['"]?([^'"\s#]+)['"]?/);
       if (!m) continue;

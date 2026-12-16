@@ -68,9 +68,11 @@ jobs:
 
       - name: Job summary
         if: always()
+        env:
+          MODE: ${{ inputs.mode || 'report' }}
         run: |
           {
-            echo "### Red Team CI/CD (L1, mode: ${{ inputs.mode || 'report' }})"
+            echo "### Red Team CI/CD (L1, mode: ${MODE})"
             echo ""
             echo '```'
             cat red-team-report.txt 2>/dev/null || echo "no report produced"
