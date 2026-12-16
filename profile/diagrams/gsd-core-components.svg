@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">GSD-Core: the outer loop</title>
+<desc id="d">new-milestone opens a milestone once; each phase runs discuss, plan, execute, verify; irreversible steps wait for an override</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-indigo" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#6366F1"/></marker>
+<marker id="a-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F59E0B"/></marker>
+<marker id="a-slate" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#64748B"/></marker>
+<marker id="a-white" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#9CA3AF"/></marker>
+</defs>
+<rect width="1000" height="600" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">GSD-Core: the outer loop</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">new-milestone opens a milestone once; each phase runs discuss, plan, execute, verify; irreversible steps wait for an override</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="100" width="952" height="146" rx="16" fill="#EEF2FF" fill-opacity="0.35" stroke="#6366F1" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="122" font-size="11" font-weight="700" fill="#3730A3">PER PHASE · repeats for every phase in ROADMAP.md</text>
+<rect x="24" y="134" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="144" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="42" y="158" font-size="14.5" font-weight="700" fill="#3730A3">next phase</text>
+<text x="42" y="178" font-size="11.5" fill="#6B7280">from ROADMAP.md</text>
+<text x="42" y="194" font-size="11.5" fill="#6B7280">one phase at a time</text>
+<rect x="217.2" y="134" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="218.2" y="144" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="235.2" y="158" font-size="14.5" font-weight="700" fill="#3730A3">discuss</text>
+<text x="235.2" y="178" font-size="11.5" fill="#6B7280">adaptive questions</text>
+<text x="235.2" y="194" font-size="11.5" fill="#6B7280">before planning</text>
+<rect x="410.4" y="134" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="411.4" y="144" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="428.4" y="158" font-size="14.5" font-weight="700" fill="#3730A3">plan</text>
+<text x="428.4" y="178" font-size="11.5" fill="#6B7280">PLAN.md per phase</text>
+<text x="428.4" y="194" font-size="11.5" fill="#6B7280">plan-checker gate</text>
+<rect x="603.6" y="134" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="604.6" y="144" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="621.6" y="158" font-size="14.5" font-weight="700" fill="#3730A3">execute</text>
+<text x="621.6" y="178" font-size="11.5" fill="#6B7280">dependency-aware</text>
+<text x="621.6" y="194" font-size="11.5" fill="#6B7280">waves of plans</text>
+<rect x="796.8" y="134" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="797.8" y="144" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="814.8" y="158" font-size="14.5" font-weight="700" fill="#3730A3">verify</text>
+<text x="814.8" y="178" font-size="11.5" fill="#6B7280">conversational UAT</text>
+<text x="814.8" y="194" font-size="11.5" fill="#6B7280">UAT gate</text>
+<path d="M203.2,177 L217.2,177" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M396.4,177 L410.4,177" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M589.6,177 L603.6,177" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M782.8,177 L796.8,177" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<rect x="24" y="268" width="952" height="146" rx="16" fill="#EEF2FF" fill-opacity="0.35" stroke="#6366F1" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="290" font-size="11" font-weight="700" fill="#3730A3">CLOSE A MILESTONE · irreversible steps are gated</text>
+<rect x="796.8" y="302" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="797.8" y="312" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="814.8" y="326" font-size="14.5" font-weight="700" fill="#3730A3">ship</text>
+<text x="814.8" y="346" font-size="11.5" fill="#6B7280">PR and review</text>
+<text x="814.8" y="362" font-size="11.5" fill="#6B7280">after verify passes</text>
+<rect x="603.6" y="302" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="604.6" y="312" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="621.6" y="326" font-size="14.5" font-weight="700" fill="#3730A3">audit</text>
+<text x="621.6" y="346" font-size="11.5" fill="#6B7280">vs original intent</text>
+<text x="621.6" y="362" font-size="11.5" fill="#6B7280">gap-closure phases</text>
+<rect x="410.4" y="302" width="179.2" height="86" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" stroke-dasharray="6 4" filter="url(#sh)"/>
+<rect x="411.4" y="312" width="4" height="66" rx="2" fill="#F59E0B"/>
+<text x="428.4" y="326" font-size="14.5" font-weight="700" fill="#92400E">Human gate</text>
+<text x="428.4" y="346" font-size="11.5" fill="#6B7280">explicit override</text>
+<text x="428.4" y="362" font-size="11.5" fill="#6B7280">before complete</text>
+<rect x="217.2" y="302" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="218.2" y="312" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="235.2" y="326" font-size="14.5" font-weight="700" fill="#3730A3">complete</text>
+<text x="235.2" y="346" font-size="11.5" fill="#6B7280">archive the milestone</text>
+<text x="235.2" y="362" font-size="11.5" fill="#6B7280">after the override</text>
+<rect x="24" y="302" width="179.2" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="312" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="42" y="326" font-size="14.5" font-weight="700" fill="#3730A3">cleanup</text>
+<text x="42" y="346" font-size="11.5" fill="#6B7280">archive phase dirs</text>
+<text x="42" y="362" font-size="11.5" fill="#6B7280">of completed milestones</text>
+<path d="M886.4,220 L886.4,302" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M796.8,345 L782.8,345" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M603.6,345 L589.6,345" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M410.4,345 L396.4,345" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M217.2,345 L203.2,345" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<rect x="24" y="436" width="952" height="128" rx="16" fill="#F8FAFC" fill-opacity="0.35" stroke="#64748B" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="458" font-size="11" font-weight="700" fill="#1F2937">STATE · GATES · TOOLS</text>
+<rect x="24" y="470" width="308" height="86" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="480" width="4" height="66" rx="2" fill="#9CA3AF"/>
+<text x="42" y="494" font-size="14.5" font-weight="700" fill="#1F2937">State on disk</text>
+<text x="42" y="514" font-size="11.5" fill="#6B7280">STATE.md · ROADMAP.md</text>
+<text x="42" y="530" font-size="11.5" fill="#6B7280">phase dirs: CONTEXT · PLAN · SUMMARY</text>
+<rect x="346" y="470" width="308" height="86" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="347" y="480" width="4" height="66" rx="2" fill="#9CA3AF"/>
+<text x="364" y="494" font-size="14.5" font-weight="700" fill="#1F2937">Gates</text>
+<text x="364" y="514" font-size="11.5" fill="#6B7280">plan-checker before execute</text>
+<text x="364" y="530" font-size="11.5" fill="#6B7280">UAT before ship</text>
+<rect x="668" y="470" width="308" height="86" rx="10" fill="#FFFFFF" stroke="#D1D5DB" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="669" y="480" width="4" height="66" rx="2" fill="#9CA3AF"/>
+<text x="686" y="494" font-size="14.5" font-weight="700" fill="#1F2937">Tools and agents</text>
+<text x="686" y="514" font-size="11.5" fill="#6B7280">gsd-core/bin/gsd-tools.cjs (node)</text>
+<text x="686" y="530" font-size="11.5" fill="#6B7280">workflows/ · agents/ · skills</text>
+<line x1="24" y1="570" x2="976" y2="570" stroke="#E5E7EB"/>
+<text x="24" y="588" font-size="10.5" fill="#6B7280">Source: Core skill list and gsd-poteto workflow (2026-12-15); profile record (2026-12-08) for the gates.</text>
+<text x="976" y="588" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
+</svg>

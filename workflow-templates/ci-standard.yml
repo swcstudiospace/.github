@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Superseded pull_request runs are cancelled; other events run in their own group (owner decision H-B, 2026-12-16).
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     uses: swcstudiospace/.github/.github/workflows/ci-standard.yml@REPLACE-WITH-ORG-CI-RELEASE-SHA # org-ci v1.0.0

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Provider selection for the provider-select composite action.
 
-Hierarchy (strict, never parallel): muse -> qwen -> openrouter.
+Hierarchy (strict, never parallel): muse -> qwen -> openrouter by default; the provider_order input reorders or trims it.
 Only a `usage-exhausted` classification advances the hierarchy. Every
 other failure class is retried once (after `backoff_seconds`) and then
 fails loudly (exit 2) -- it never silently downgrades to a weaker
-provider. If all three providers are usage-exhausted, selection fails
+provider. If all configured providers are usage-exhausted, selection fails
 closed (exit 3): no provider is selected and no review may run.
 
 Probes
@@ -23,20 +23,53 @@ Writes the job-scoped selection file BEFORE any review step runs and,
 when GITHUB_OUTPUT / GITHUB_STEP_SUMMARY are set, the step outputs and a
 job-summary block. A forced override (force_provider) requires the
 caller's actor to be a repo admin (checked here via
-`gh api repos/<repo>/collaborators/<actor>/permission`, or a pre-checked
-actor_permission input) and is recorded in the log, the summary and the
-selection file.
+`gh api repos/<repo>/collaborators/<actor>/permission`; a caller-supplied
+actor_permission value is never trusted) and is recorded in the log, the
+summary and the selection file.
 """
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from classify import classify  # noqa: E402
 
-ORDER = ["muse", "qwen", "openrouter"]
+DEFAULT_ORDER = "muse,qwen,openrouter"
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
 RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
+
+
+def single_line(value):
+    """Flatten CR and LF to spaces for the job summary and plain stdout (not workflow-command escaping)."""
+    return re.sub(r"[\r\n]+", " ", str(value))
+
+
+def escape_workflow_value(value):
+    """Escape a value for safe interpolation into a ::error::/::notice:: line."""
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def resolve_order(raw):
+    """Parse provider_order: an ordered, non-empty, duplicate-free subset of the known providers.
+
+    Unset (None) means the default order. An explicitly set empty or
+    malformed value -- empty string, empty comma segments (leading,
+    trailing or doubled commas), duplicates, unknown names -- is a
+    configuration error (ValueError -> exit 2), never silently
+    normalized to the default. Segments are trimmed and lowercased
+    before comparison, so 'MUSE, QWEN' resolves to muse,qwen; a value
+    that normalizes to the default order is the default order for the
+    admin gate (the resulting order is identical either way).
+    """
+    if raw is None:
+        raw = DEFAULT_ORDER
+    segments = raw.split(",")
+    if any(not p.strip() for p in segments):
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)} with no empty segments, got '{escape_workflow_value(raw)}'")
+    names = [p.strip().lower() for p in segments]
+    if len(set(names)) != len(names) or set(names) - set(DEFAULT_MODELS):
+        raise ValueError(f"provider_order must be a non-empty, duplicate-free list from {sorted(DEFAULT_MODELS)}, got '{escape_workflow_value(raw)}'")
+    return names
 
 
 def env(name, default=""):
@@ -79,16 +112,38 @@ def _file_exit(cfg, provider, text):
 
 
 def check_admin(cfg):
-    perm = cfg.get("actor_permission", "")
-    if perm:
-        return perm == "admin", f"actor_permission input = {perm}"
+    # F-2: never trust a caller-supplied permission value (actor_permission /
+    # ACTOR_PERMISSION env): any step that can set it could claim admin.
+    # The gate is always the gh api collaborator-permission check.
     actor, repo = cfg.get("actor", ""), cfg.get("repository", "")
     if not actor or not repo:
         return False, "no actor/repository available for the admin check"
+    # A real GitHub login / owner-name pair only: anything else (e.g. an
+    # actor carrying a newline + forged workflow command, settable only
+    # by direct script use) can never be a collaborator, so fail closed
+    # here instead of building a collaborator URL gh would 404 anyway.
+    # Bot actors carry a literal "[bot]" suffix (e.g. dependabot[bot],
+    # muse-code-review[bot]) and are valid collaborator logins, so allow
+    # that suffix; gh is still queried for them and 404s cleanly if absent.
+    # GitHub login rules: alphanumerics with single hyphens, at most 39 characters.
+    # Detail strings here are RAW: callers escape only at ::error::/
+    # ::notice:: emission, so the JSON audit record is never corrupted.
+    if not re.fullmatch(r"(?=[A-Za-z0-9-]{1,39}(?:\[bot\])?\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?", actor) or ".." in actor:
+        return False, f"invalid actor login for the admin check: {actor}"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+        return False, f"invalid repository for the admin check: {repo}"
+    owner, repo_name = repo.split("/", 1)
+    # '.github' is a legitimate GitHub repository name (e.g.
+    # swcstudiospace/.github, this repo) and must pass; other
+    # leading-dot names and '.'/'..' segments still fail closed.
+    if owner.startswith(".") or (repo_name.startswith(".") and repo_name.lower() != ".github") or ".." in owner or ".." in repo_name:
+        return False, f"invalid repository for the admin check: {repo}"
     try:
         p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{actor}/permission",
                             "--jq", ".permission"], capture_output=True, text=True, timeout=30)
         perm = (p.stdout or "").strip()
+        if p.returncode != 0:
+            return False, f"gh api collaborator permission for {actor} on {repo} unavailable (exit {p.returncode})"
         return perm == "admin", f"gh api collaborator permission for {actor} on {repo} = {perm or 'unavailable'}"
     except Exception as exc:
         return False, f"admin check failed: {exc}"
@@ -96,7 +151,7 @@ def check_admin(cfg):
 
 def main():
     cfg = {k: env(k.upper()) for k in [
-        "force_provider", "actor", "repository", "actor_permission", "backoff_seconds",
+        "force_provider", "actor", "repository", "backoff_seconds",
         "selection_file", "muse_model", "qwen_model", "openrouter_model",
         "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
         "muse_http_status", "qwen_http_status", "openrouter_http_status",
@@ -130,17 +185,47 @@ def main():
                 out["payload_channel"] = payload["channel"]
             return out
         return entry
-    # GitHub context fallbacks for actor/repository.
+    # Composite-wired ACTOR (${{ github.actor }}) wins: GITHUB_ACTOR is a
+    # mutable env var a workflow/job env or earlier step can set, so it
+    # must never override the wired value. It is only a fallback for
+    # direct script use where ACTOR is unset/empty.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
+    # Deprecated caller inputs (actor / actor_permission): accepted at
+    # the composite boundary for compatibility but never trusted --
+    # warn loudly instead of silently ignoring them (migration: drop
+    # the inputs; the gate always checks github.actor via gh).
+    if env("ACTOR_PERMISSION"):
+        print("::warning::provider-select: actor_permission input is deprecated and ignored; "
+              "the repo-admin gate always checks github.actor via gh api. Remove the input.", file=sys.stderr)
+    if env("DEPRECATED_ACTOR"):
+        print("::warning::provider-select: actor input is deprecated and ignored; "
+              "the repo-admin gate always checks github.actor via gh api. Remove the input.", file=sys.stderr)
+    # Single source for provider_order: cfg carries the raw env value
+    # (None when unset) so unset (-> default order) stays distinguishable
+    # from explicitly set-but-empty ("" -> configuration error, exit 2);
+    # the value resolved below is the cfg value, never a second env read.
+    cfg["provider_order"] = os.environ.get("PROVIDER_ORDER")
+    try:
+        order = resolve_order(cfg["provider_order"])
+    except ValueError as exc:
+        print(f"::error::provider-select: {exc}", file=sys.stderr)
+        return 2
     backoff = float(cfg.get("backoff_seconds") or 5)
-    models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in ORDER}
+    models = {p: cfg.get(f"{p}_model") or DEFAULT_MODELS[p] for p in DEFAULT_MODELS}
     selection_file = cfg.get("selection_file") or "provider-selection.json"
     evidence, override = [], {"used": False}
+    order_gate_detail = None  # set below when a non-default order passes the admin gate
 
     def write_selection(provider, reason):
-        data = {"provider": provider, "model": models.get(provider, ""),
+        model = models.get(provider, "")
+        data = {"provider": provider, "model": model,
                 "reason": reason, "evidence": evidence, "override": override,
+                "provider_order": list(order),
+                **({"provider_order_gate": {"order": list(order), "approved": True,
+                                             "actor": cfg["actor"],
+                                             "detail": order_gate_detail}}
+                   if order_gate_detail is not None else {}),
                 **({"payload": payload} if payload else {}),
                 "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
                 "repository": cfg["repository"], "actor": cfg["actor"],
@@ -148,40 +233,72 @@ def main():
         Path(selection_file).write_text(json.dumps(data, indent=2) + "\n")
         out = env("GITHUB_OUTPUT")
         if out:
+            # $GITHUB_OUTPUT has its own heredoc protocol; values are
+            # written raw (never workflow-command-escaped) so downstream
+            # steps receive the real model/path, newlines included.
+            delim = "gho-" + uuid.uuid4().hex
             with open(out, "a") as fh:
-                fh.write(f"provider={provider}\nmodel={models.get(provider,'')}\n"
-                         f"reason={reason}\nselection_file={selection_file}\n"
-                         f"override_used={str(override['used']).lower()}\n")
+                for key, value in (("provider", provider), ("model", model),
+                                   ("reason", reason), ("selection_file", selection_file),
+                                   ("provider_order", ",".join(order)),
+                                   ("override_used", str(override['used']).lower())):
+                    fh.write(f"{key}<<{delim}\n{value}\n{delim}\n")
         summary = env("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as fh:
-                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({models.get(provider,'')})\n"
-                         f"- Reason: `{reason}`\n- Override used: {override['used']}"
-                         + (f" (force_provider={override.get('forced_provider')}, actor={cfg['actor']})" if override["used"] else "")
+                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({single_line(model)})\n"
+                         f"- Reason: `{reason}`\n- Provider order: `{','.join(order)}`"
+                         + (f" (non-default order approved by repo admin: {single_line(order_gate_detail)})" if order_gate_detail is not None else "")
+                         + f"\n- Override used: {override['used']}"
+                         + (f" (force_provider={single_line(override.get('forced_provider'))}, actor={single_line(cfg['actor'])})" if override["used"] else "")
                          + "\n- Evidence: " + json.dumps(evidence) + "\n")
-        print(f"provider-select: selected {provider} ({models.get(provider,'')}); reason={reason}; "
-              f"selection written to {selection_file}")
+        print(f"provider-select: selected {provider} ({single_line(model)}); reason={reason}; "
+              f"selection written to {single_line(selection_file)}")
         return data
+
+    # Any deviation from the default order -- a reorder (including a
+    # muse-first reorder such as muse,openrouter,qwen) or a trim
+    # (including muse-first trims such as muse,openrouter or muse alone)
+    # -- would otherwise be an ungated equivalent of force_provider: it
+    # can skip a stronger tier on exhaustion and select a weaker one
+    # with no admin approval. Deviating from the default hierarchy
+    # therefore requires the same repo-admin gate as force_provider.
+    # This gate runs BEFORE forced handling, so a forced run with a
+    # non-default order is evaluated and logged here (not skipped by
+    # the forced fast path), and its result is reused below.
+    order_gate_detail = None
+    if order != DEFAULT_ORDER.split(","):
+        ok, detail = check_admin(cfg)
+        if not ok:
+            print(f"::error::provider-select: provider_order '{escape_workflow_value(','.join(order))}' deviates from the default hierarchy '{escape_workflow_value(DEFAULT_ORDER)}'; "
+                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {escape_workflow_value(detail)}).", file=sys.stderr)
+            return 2
+        order_gate_detail = detail
+        print(f"::notice::provider-select: non-default provider_order '{escape_workflow_value(','.join(order))}' "
+              f"approved by repo admin ({escape_workflow_value(detail)}).")
 
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
-        if forced not in ORDER:
-            print(f"::error::force_provider must be one of {ORDER}, got '{forced}'.", file=sys.stderr)
+        if forced not in order:
+            print(f"::error::force_provider must be one of {escape_workflow_value(', '.join(order))}, got '{escape_workflow_value(forced)}'.", file=sys.stderr)
             return 2
-        ok, detail = check_admin(cfg)
-        if not ok:
-            print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
-                  "Only a repository admin may force a provider.", file=sys.stderr)
-            return 2
+        if order_gate_detail is not None:
+            detail = order_gate_detail
+        else:
+            ok, detail = check_admin(cfg)
+            if not ok:
+                print(f"::error::force_provider refused: repo-admin gate failed ({escape_workflow_value(detail)}). "
+                      "Only a repository admin may force a provider.", file=sys.stderr)
+                return 2
         override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
-        print(f"::notice::provider-select OVERRIDE: force_provider={forced} used by actor "
-              f"{cfg['actor']} (repo-admin gate passed: {detail}). This run is an override run.")
+        print(f"::notice::provider-select OVERRIDE: force_provider={escape_workflow_value(forced)} used by actor "
+              f"{escape_workflow_value(cfg['actor'])} (repo-admin gate passed: {escape_workflow_value(detail)}). This run is an override run.")
         evidence.append(enrich({"provider": forced, "classification": "forced-override",
                                 "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")
         return 0
 
-    for idx, provider in enumerate(ORDER):
+    for idx, provider in enumerate(order):
         attempt = 0
         while True:
             attempt += 1
@@ -192,12 +309,12 @@ def main():
                 write_selection(provider, "available" if idx == 0 else "previous-provider-usage-exhausted")
                 return 0
             if cls == "usage-exhausted":
-                if idx == len(ORDER) - 1:
+                if idx == len(order) - 1:
                     write_selection("", "all-providers-usage-exhausted")
-                    print("::error::provider-select: all three providers are usage-exhausted; "
+                    print(f"::error::provider-select: all configured providers ({escape_workflow_value(', '.join(order))}) are usage-exhausted; "
                           "failing closed -- no review will run and nothing merges.", file=sys.stderr)
                     return 3
-                print(f"provider-select: {provider} usage-exhausted; advancing to {ORDER[idx + 1]}.")
+                print(f"provider-select: {provider} usage-exhausted; advancing to {order[idx + 1]}.")
                 break
             if cls in RETRYABLE and attempt == 1:
                 print(f"provider-select: {provider} classified {cls}; retrying once after {backoff}s backoff "
@@ -205,7 +322,7 @@ def main():
                 if backoff > 0:
                     time.sleep(backoff)
                 continue
-            print(f"::error::provider-select: {provider} failed with {cls} after one retry; failing loudly. "
+            print(f"::error::provider-select: {escape_workflow_value(provider)} failed with {escape_workflow_value(cls)} after one retry; failing loudly. "
                   "This failure class does NOT fall back to a weaker provider.", file=sys.stderr)
             write_selection("", f"failed-{cls}")
             return 2

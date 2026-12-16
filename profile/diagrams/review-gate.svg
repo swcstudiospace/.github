@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="420" viewBox="0 0 1000 420" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Review gate: from PR to main</title>
+<desc id="d">Every change lands as a PR; it merges only at a genuine 5/5 with all CI green on its own head</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-slate" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#64748B"/></marker>
+<marker id="a-sky" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#0EA5E9"/></marker>
+<marker id="a-indigo" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#6366F1"/></marker>
+<marker id="a-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F59E0B"/></marker>
+<marker id="a-green" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#10B981"/></marker>
+<marker id="a-rose" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F43F5E"/></marker>
+</defs>
+<rect width="1000" height="420" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">Review gate: from PR to main</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">Every change lands as a PR; it merges only at a genuine 5/5 with all CI green on its own head</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="124" width="140.3" height="86" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="134" width="4" height="66" rx="2" fill="#64748B"/>
+<text x="42" y="148" font-size="14.5" font-weight="700" fill="#1F2937">PR opened</text>
+<text x="42" y="168" font-size="11.5" fill="#6B7280">caller template</text>
+<text x="42" y="184" font-size="11.5" fill="#6B7280">per repo</text>
+<rect x="186.3" y="124" width="140.3" height="86" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="187.3" y="134" width="4" height="66" rx="2" fill="#0EA5E9"/>
+<text x="204.3" y="148" font-size="14.5" font-weight="700" fill="#075985">Policy gates</text>
+<text x="204.3" y="168" font-size="11.5" fill="#6B7280">pins · hardening</text>
+<text x="204.3" y="184" font-size="11.5" fill="#6B7280">provider sync</text>
+<rect x="348.7" y="124" width="140.3" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="349.7" y="134" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="366.7" y="148" font-size="14.5" font-weight="700" fill="#3730A3">Providers</text>
+<text x="366.7" y="168" font-size="11.5" fill="#6B7280">tier order</text>
+<text x="366.7" y="184" font-size="11.5" fill="#6B7280">exhaustion only</text>
+<rect x="511" y="124" width="140.3" height="86" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="512" y="134" width="4" height="66" rx="2" fill="#6366F1"/>
+<text x="529" y="148" font-size="14.5" font-weight="700" fill="#3730A3">Review + fix</text>
+<text x="529" y="168" font-size="11.5" fill="#6B7280">driver scores</text>
+<text x="529" y="184" font-size="11.5" fill="#6B7280">fix loop on head</text>
+<rect x="673.3" y="124" width="140.3" height="86" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="674.3" y="134" width="4" height="66" rx="2" fill="#F59E0B"/>
+<text x="691.3" y="148" font-size="14.5" font-weight="700" fill="#92400E">Verdict + CI</text>
+<text x="691.3" y="168" font-size="11.5" fill="#6B7280">genuine 5/5</text>
+<text x="691.3" y="184" font-size="11.5" fill="#6B7280">all CI green</text>
+<rect x="835.7" y="124" width="140.3" height="86" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="836.7" y="134" width="4" height="66" rx="2" fill="#10B981"/>
+<text x="853.7" y="148" font-size="14.5" font-weight="700" fill="#065F46">Merge</text>
+<text x="853.7" y="168" font-size="11.5" fill="#6B7280">auto-merge armed</text>
+<text x="853.7" y="184" font-size="11.5" fill="#6B7280">only at 5/5 + CI</text>
+<path d="M164.3,167 L186.3,167" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M326.7,167 L348.7,167" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M489,167 L511,167" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M651.3,167 L673.3,167" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M813.7,167 L835.7,167" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<text x="24" y="268" font-size="12" font-weight="700" fill="#1F2937">Exceptions: a human or a fail-closed stop, never a quiet route-around</text>
+<rect x="24" y="286" width="227.5" height="96" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="296" width="4" height="76" rx="2" fill="#F59E0B"/>
+<text x="42" y="310" font-size="14.5" font-weight="700" fill="#92400E">Red gate → fix loop</text>
+<text x="42" y="330" font-size="11.5" fill="#6B7280">a failing check stops the loop</text>
+<text x="42" y="346" font-size="11.5" fill="#6B7280">checks are never weakened</text>
+<rect x="265.5" y="286" width="227.5" height="96" rx="10" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="266.5" y="296" width="4" height="76" rx="2" fill="#F43F5E"/>
+<text x="283.5" y="310" font-size="14.5" font-weight="700" fill="#9F1239">Providers exhausted</text>
+<text x="283.5" y="330" font-size="11.5" fill="#6B7280">all configured tiers used up</text>
+<text x="283.5" y="346" font-size="11.5" fill="#6B7280">exit 3 · nothing merges</text>
+<rect x="507" y="286" width="227.5" height="96" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="508" y="296" width="4" height="76" rx="2" fill="#6366F1"/>
+<text x="525" y="310" font-size="14.5" font-weight="700" fill="#3730A3">Detections repo</text>
+<text x="525" y="330" font-size="11.5" fill="#6B7280">human-merge-only exception</text>
+<text x="525" y="346" font-size="11.5" fill="#6B7280">never auto-merged</text>
+<rect x="748.5" y="286" width="227.5" height="96" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="749.5" y="296" width="4" height="76" rx="2" fill="#64748B"/>
+<text x="766.5" y="310" font-size="14.5" font-weight="700" fill="#1F2937">Human gates</text>
+<text x="766.5" y="330" font-size="11.5" fill="#6B7280">deploys · deletes · licences</text>
+<text x="766.5" y="346" font-size="11.5" fill="#6B7280">agents prepare, humans decide</text>
+<line x1="24" y1="390" x2="976" y2="390" stroke="#E5E7EB"/>
+<text x="24" y="408" font-size="10.5" fill="#6B7280">Source: org .github README and catalogue (platform laws). Gate detail: docs/architecture.md.</text>
+<text x="976" y="408" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
+</svg>

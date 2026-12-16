@@ -1,0 +1,55 @@
+path,kind,triggers,workflow_call,concurrency,top_permissions,jobs_missing_timeout,uses_total,pinned,local,placeholder,unpinned
+.github/workflows/adr-drafter.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/advisory-impact-analysis.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/ci-first-responder.yml,workflow,workflow_call,True,False,True,0,4,2,2,0,0
+.github/workflows/ci-standard.yml,workflow,workflow_call,True,False,True,0,6,4,2,0,0
+.github/workflows/container-iac-scan-triage.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/cost-usage-anomaly.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/coverage-delta-review.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/detection-author.yml,workflow,workflow_call,True,False,True,0,4,2,2,0,0
+.github/workflows/detection-deploy.yml,workflow,workflow_call,True,False,True,0,2,2,0,0,0
+.github/workflows/detection-pipeline.yml,workflow,workflow_call,True,False,True,0,4,4,0,0,0
+.github/workflows/detection-tune.yml,workflow,workflow_call,True,False,True,0,3,1,2,0,0
+.github/workflows/engineering-digest.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/flaky-test-quarantine.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/intel-intake.yml,workflow,workflow_call,True,False,True,0,4,2,2,0,0
+.github/workflows/licence-compliance.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/muse-bug-fix.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/muse-dependabot-fix.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/muse-docs-changelog.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/muse-feature-request.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/muse-review-reusable.yml,workflow,workflow_call,True,True,True,0,6,3,3,0,0
+.github/workflows/muse-review.yml,workflow,pull_request workflow_dispatch,False,True,True,0,6,6,0,0,0
+.github/workflows/muse-triage.yml,workflow,workflow_call,True,False,True,0,4,2,2,0,0
+.github/workflows/performance-regression-watch.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/policy-as-code-check.yml,workflow,workflow_call,True,False,True,0,6,4,2,0,0
+.github/workflows/postmortem-drafter.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/provenance-verify.yml,workflow,workflow_call,True,False,True,0,1,1,0,0,0
+.github/workflows/provider-select-tests.yml,workflow,pull_request push,False,True,True,0,1,1,0,0,0
+.github/workflows/red-team.yml,workflow,pull_request schedule workflow_call workflow_dispatch,True,True,True,0,2,2,0,0,0
+.github/workflows/release-gatekeeper.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/release-notes-composer.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/runner-queue-health.yml,workflow,workflow_call,True,False,True,0,1,1,0,0,0
+.github/workflows/sast-finding-triage.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/secret-leak-response.yml,workflow,workflow_call,True,False,True,0,6,4,2,0,0
+.github/workflows/security-standard.yml,workflow,workflow_call,True,False,True,0,11,9,2,0,0
+.github/workflows/settings-drift.yml,workflow,workflow_call,True,False,True,0,2,2,0,0,0
+.github/workflows/supply-chain-pin-audit.yml,workflow,workflow_call,True,False,True,0,3,3,0,0,0
+.github/workflows/test-gap-hunter.yml,workflow,workflow_call,True,False,True,0,5,3,2,0,0
+.github/workflows/validate.yml,workflow,pull_request push,False,True,True,0,3,3,0,0,0
+.github/workflows/version-law-enforcement.yml,workflow,workflow_call,True,False,True,0,2,2,0,0,0
+workflow-templates/ci-standard.yml,workflow-template,pull_request push,False,True,True,0,2,0,0,2,0
+workflow-templates/detection-pipeline.yml,workflow-template,pull_request,False,True,True,0,1,0,0,1,0
+workflow-templates/muse-review.yml,workflow-template,pull_request workflow_dispatch,False,True,True,0,6,6,0,0,0
+workflow-templates/muse-triage.yml,workflow-template,issues pull_request,False,True,True,0,2,0,0,2,0
+workflow-templates/red-team.yml,workflow-template,pull_request schedule workflow_dispatch,False,True,True,0,1,0,0,1,0
+actions/install-muse-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/install-omp-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/install-qwen-cli/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/muse-auth/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/provider-select/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/qwen-auth/action.yml,composite,,False,False,False,0,0,0,0,0,0
+actions/setup-bun-pinned/action.yml,composite,,False,False,False,0,1,1,0,0,0
+actions/setup-core/action.yml,composite,,False,False,False,0,1,1,0,0,0
+actions/setup-node-pinned/action.yml,composite,,False,False,False,0,1,1,0,0,0
+.github/actions/provider-select/action.yml,composite-mirror,,False,False,False,0,0,0,0,0,0

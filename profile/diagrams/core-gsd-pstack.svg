@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Core (gsd-pstack): how the two plugins compose</title>
+<desc id="d">GSD-Core owns the outer loop; pstack runs inside each plan; /gsd-poteto and runner.py join them</desc>
+<defs>
+<linearGradient id="hd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ECFDF5"/><stop offset="1" stop-color="#F0FDFA"/></linearGradient>
+<linearGradient id="ac" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981"/><stop offset="1" stop-color="#0EA5E9"/></linearGradient>
+<filter id="sh" x="-4%" y="-6%" width="108%" height="118%"><feDropShadow dx="0" dy="1" stdDeviation="1.6" flood-color="#0F172A" flood-opacity="0.10"/></filter>
+<marker id="a-indigo" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#6366F1"/></marker>
+<marker id="a-green" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#10B981"/></marker>
+<marker id="a-sky" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#0EA5E9"/></marker>
+<marker id="a-slate" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#64748B"/></marker>
+<marker id="a-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="3.5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L8,3.5 L0,7 Z" fill="#F59E0B"/></marker>
+</defs>
+<rect width="1000" height="640" fill="#FFFFFF"/>
+<rect width="1000" height="78" fill="url(#hd)"/>
+<rect y="78" width="1000" height="3" fill="url(#ac)"/>
+<text x="24" y="42" font-size="20" font-weight="700" fill="#1F2937">Core (gsd-pstack): how the two plugins compose</text>
+<text x="24" y="64" font-size="12" fill="#6B7280">GSD-Core owns the outer loop; pstack runs inside each plan; /gsd-poteto and runner.py join them</text>
+<rect x="858" y="22" width="118" height="24" rx="12" fill="#FFFFFF" stroke="#6EE7B7"/>
+<text x="917" y="38" font-size="11" font-weight="700" fill="#065F46" text-anchor="middle">USSR TOOLKIT</text>
+<rect x="24" y="100" width="300" height="300" rx="16" fill="#EEF2FF" fill-opacity="0.35" stroke="#6366F1" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="42" y="122" font-size="11" font-weight="700" fill="#3730A3">GSD-CORE · OUTER LOOP</text>
+<rect x="40" y="134" width="268" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="144" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="58" y="158" font-size="14.5" font-weight="700" fill="#3730A3">Milestones &amp; phases</text>
+<text x="58" y="178" font-size="11.5" fill="#6B7280">ROADMAP · STATE · phase dirs</text>
+<text x="58" y="194" font-size="11.5" fill="#6B7280">discuss → plan → execute</text>
+<rect x="40" y="218" width="268" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="228" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="58" y="242" font-size="14.5" font-weight="700" fill="#3730A3">Gates</text>
+<text x="58" y="262" font-size="11.5" fill="#6B7280">plan-checker · UAT · verify</text>
+<text x="58" y="278" font-size="11.5" fill="#6B7280">discuss is the question layer</text>
+<rect x="40" y="302" width="268" height="76" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="41" y="312" width="4" height="56" rx="2" fill="#6366F1"/>
+<text x="58" y="326" font-size="14.5" font-weight="700" fill="#3730A3">Lifecycle record</text>
+<text x="58" y="346" font-size="11.5" fill="#6B7280">.planning/ on disk</text>
+<text x="58" y="362" font-size="11.5" fill="#6B7280">GSD-Core owns this state</text>
+<rect x="676" y="100" width="300" height="300" rx="16" fill="#ECFDF5" fill-opacity="0.35" stroke="#10B981" stroke-width="1.2" stroke-dasharray="8 5"/>
+<text x="694" y="122" font-size="11" font-weight="700" fill="#065F46">PSTACK · EXECUTION</text>
+<rect x="692" y="134" width="268" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="693" y="144" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="710" y="158" font-size="14.5" font-weight="700" fill="#065F46">poteto-mode</text>
+<text x="710" y="178" font-size="11.5" fill="#6B7280">executes inside each plan</text>
+<text x="710" y="194" font-size="11.5" fill="#6B7280">smallest change · prove it</text>
+<rect x="692" y="218" width="268" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="693" y="228" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="710" y="242" font-size="14.5" font-weight="700" fill="#065F46">Workpool waves</text>
+<text x="710" y="262" font-size="11.5" fill="#6B7280">wave units, one yield each</text>
+<text x="710" y="278" font-size="11.5" fill="#6B7280">Swarm workpool protocol</text>
+<rect x="692" y="302" width="268" height="76" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="693" y="312" width="4" height="56" rx="2" fill="#10B981"/>
+<text x="710" y="326" font-size="14.5" font-weight="700" fill="#065F46">Ralph loops</text>
+<text x="710" y="346" font-size="11.5" fill="#6B7280">exec · milestone · debug</text>
+<text x="710" y="362" font-size="11.5" fill="#6B7280">milestone: cap or stall → HITL</text>
+<rect x="350" y="124" width="300" height="84" rx="10" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="351" y="134" width="4" height="64" rx="2" fill="#0EA5E9"/>
+<text x="368" y="148" font-size="14.5" font-weight="700" fill="#075985">/gsd-poteto</text>
+<text x="368" y="168" font-size="11.5" fill="#6B7280">one command for both plugins</text>
+<text x="368" y="184" font-size="11.5" fill="#6B7280">free text or &lt;subcommand&gt;</text>
+<rect x="350" y="250" width="300" height="84" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="351" y="260" width="4" height="64" rx="2" fill="#6366F1"/>
+<text x="368" y="274" font-size="14.5" font-weight="700" fill="#3730A3">runner.py · dispatch</text>
+<text x="368" y="294" font-size="11.5" fill="#6B7280">exact first token wins</text>
+<text x="368" y="310" font-size="11.5" fill="#6B7280">else scored · HITL on near-tie</text>
+<rect x="350" y="376" width="300" height="84" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="351" y="386" width="4" height="64" rx="2" fill="#64748B"/>
+<text x="368" y="400" font-size="14.5" font-weight="700" fill="#1F2937">tools.json · registry</text>
+<text x="368" y="420" font-size="11.5" fill="#6B7280">71 tools, validated</text>
+<text x="368" y="436" font-size="11.5" fill="#6B7280">run state → .gsd/&lt;tool&gt;/runs</text>
+<path d="M350,166 L324,166" fill="none" stroke="#0EA5E9" stroke-width="1.8" marker-end="url(#a-sky)" marker-start="url(#a-sky)"/>
+<path d="M650,166 L676,166" fill="none" stroke="#0EA5E9" stroke-width="1.8" marker-end="url(#a-sky)" marker-start="url(#a-sky)"/>
+<path d="M500,208 L500,250" fill="none" stroke="#0EA5E9" stroke-width="1.8" marker-end="url(#a-sky)"/>
+<text x="512" y="233" font-size="11" fill="#075985" stroke="#FFFFFF" stroke-width="4" stroke-linejoin="round" paint-order="stroke">subcommand or free text</text>
+<path d="M500,334 L500,376" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<text x="512" y="361" font-size="11" fill="#3730A3" stroke="#FFFFFF" stroke-width="4" stroke-linejoin="round" paint-order="stroke">dispatch</text>
+<rect x="24" y="500" width="300" height="84" rx="10" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="25" y="510" width="4" height="64" rx="2" fill="#6366F1"/>
+<text x="42" y="524" font-size="14.5" font-weight="700" fill="#3730A3">.planning/ · GSD record</text>
+<text x="42" y="544" font-size="11.5" fill="#6B7280">STATE · ROADMAP · phase plans</text>
+<text x="42" y="560" font-size="11.5" fill="#6B7280">GSD lifecycle truth</text>
+<rect x="350" y="500" width="300" height="84" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="351" y="510" width="4" height="64" rx="2" fill="#64748B"/>
+<text x="368" y="524" font-size="14.5" font-weight="700" fill="#1F2937">.gsd/&lt;tool&gt;/runs · Core</text>
+<text x="368" y="544" font-size="11.5" fill="#6B7280">recorded before work begins</text>
+<text x="368" y="560" font-size="11.5" fill="#6B7280">selections.jsonl per dispatch</text>
+<rect x="676" y="500" width="300" height="84" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4" filter="url(#sh)"/>
+<rect x="677" y="510" width="4" height="64" rx="2" fill="#F59E0B"/>
+<text x="694" y="524" font-size="14.5" font-weight="700" fill="#92400E">Done = evidenced pass</text>
+<text x="694" y="544" font-size="11.5" fill="#6B7280">verifying → done on a pass</text>
+<text x="694" y="560" font-size="11.5" fill="#6B7280">verdict from the verify leg</text>
+<path d="M174,400 L174,500" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#a-indigo)"/>
+<path d="M500,460 L500,500" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M650,542 L676,542" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#a-slate)"/>
+<path d="M826,400 L826,500" fill="none" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#a-amber)"/>
+<line x1="24" y1="610" x2="976" y2="610" stroke="#E5E7EB"/>
+<text x="24" y="628" font-size="10.5" fill="#6B7280">Registry and suite counts: Core skill text as of 2026-12-15. Dispatch order is the runner contract.</text>
+<text x="976" y="628" font-size="10.5" fill="#9CA3AF" text-anchor="end">make_diagrams.mjs</text>
+</svg>

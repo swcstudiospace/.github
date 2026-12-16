@@ -1,0 +1,84 @@
+# HITL log: questions, defaults, and what is pending
+
+BLOCKING items pause only the work they affect. Defaults applied are reversible. Every item below is recorded as pending until a human answers.
+
+| ID | Kind | Question | Default applied | Status |
+| --- | --- | --- | --- | --- |
+| Q1 | BLOCKING | Which repositories and milestones are in scope? | this repository only; milestones from .planning/ROADMAP.md, reconciled with Linear | CONFIRMED 2026-12-16 (owner) |
+| Q2 | BLOCKING | May Action upgrades include breaking interface changes? | no, except the security fix in Q5 | CONFIRMED 2026-12-16 (owner) |
+| Q3 | non-blocking | How are Cursor plugins (pstack) and out-of-repo components documented? | document what is in this repo; summarise and link the rest | applied |
+| Q4 | non-blocking | How is 5/5 recorded and who merges? | evidence-linked checklist in the PR body; merge through ship at 5/5 with CI green | applied; PR #50 merged by owner exception, see Q6 |
+| Q5 | BLOCKING, per change | provider-select: `actor` and `actor_permission` are now ignored and the gate checks github.actor via gh api (fail closed) | keep the security fix; migration note in docs/provider-select-migration.md; no tag cut | APPROVED 2026-12-16 (owner, HITL Q5) |
+| Q6 | record | PR #50 merged with gh pr merge outside ultrathink-ship, under the owner's HITL answer "Merge on receipts (owner exception, as #42/#48)". Reviewer 3/5, driver 0/5 at merge. No branch protection existed to bypass. | disclosed on PR #50 before merge | recorded |
+| Q7 | escalation | PR #51: the Muse fix loop pushed 17 "address review findings (round 1)" commits (10 after my merge 17ed859), touched a generated artifact in 14 of them, and produced no verdict. Each push cancelled the previous run. | cancelled run 49806909125; removed the artifact; no further pushes | HOLD 2026-12-16 (owner): no merge; a person reviews the bot commits first |
+| O1 | open gate | Three-bot activation: budget ceiling, opt-outs, terms (docs/three-bot-activation.md section 0). Blocks the REVIEWER_REF bump. | none | PENDING owner |
+| O2 | open gate | Required check `Red Team`. Main has no branch protection to attach it to. | none | PENDING owner: create protection first, then add the check |
+| O5 | open gate | Open PR collision check | done in Expansion run; PR #46 overlap noted | closed |
+
+## Decisions added after the judge review (2026-12-16)
+
+| ID | Kind | Question | Recommended default | Status |
+| --- | --- | --- | --- | --- |
+| Q8 | BLOCKING for CI behaviour | Add concurrency groups to the 37 workflows that have none? It changes CI: cancel-in-progress would cancel runs that now finish. | add to pull_request workflows only, cancel-in-progress true; leave detection, release and deploy workflows as they are | APPLIED 2026-12-16 to the three PR workflows; muse-review excluded (review gate) |
+| Q9 | policy | Dedupe the provider-select copies (point the in-repo callers at actions/provider-select, drop the sync check)? | defer to the later dedupe wave; the sync check keeps the copies identical until then | PENDING owner |
+| Q10 | policy | Run zizmor and gitleaks in CI with pinned binaries? Neither is installed here, so the gate is NOT RUN. | add both in a follow-up PR with pinned versions and a required-check-free job first | PENDING owner |
+
+## Owner answers, 2026-12-16 (HITL form)
+
+- PR #51 disposition: hold. No merge until a person reviews the bot commits and the Muse driver defect is fixed. The PR has no verdict.
+- provider-select actor change (Q5): approve. The fail-closed gate stays. A new major tag is cut with the release that carries it.
+- Scope and breaking changes (Q1, Q2): confirm. This repository only; no breaking changes except Q5.
+- Workflow concurrency (Q8): PR-triggered workflows only, cancel-in-progress only for pull_request events. Applied to provider-select-tests, red-team and validate. The review gate (muse-review.yml) is excluded because cancelling its runs would change the gate.
+- Still open: Q9 (dedupe), Q10 (zizmor and gitleaks), O1 (three-bot budget and opt-outs), O2 (required check: main has no protection to attach it to).
+
+## Open decisions, 2026-12-16 (poteto pass 5)
+
+Recommendations, not applied. Status PENDING owner for every row.
+
+| ID | Question | Options | Recommended |
+| --- | --- | --- | --- |
+| H-A | Bot loop on PR #51 (merge blocker). At the pinned reviewer commit 290ceaff the fix push runs inside the loop (`src/ship/muse-ci.ts:887`), the verdict posts after the loop (`:929`), and the concurrency group cancels the pushing run. | (1) gate: `cancel-in-progress: false` on `muse-review.yml`, its template and its reusable copy; (2) driver change in claude-ultrathink, which cannot reach PR #51 until `REVIEWER_REF` is bumped (O1 blocks that); (3) keep the hold | (1). The loop then runs to convergence, so the owner reviews the final commits |
+| H-B | Concurrency on the four PR-triggered caller templates (`ci-standard`, `detection-pipeline`, `muse-triage`, `red-team`) | (1) add, with `cancel-in-progress` only on `pull_request`; (2) leave consumers unchanged | (1) |
+| H-C | Scope of P4 and P5: diagrams and tests beyond the toolkit spec | (1) toolkit scope as written: seven named components, no composite or workflow diagrams, no tests for the seven untouched composites; (2) expand to nine composites and 39 workflows, plus tests | (1). Option 2 is a separate milestone |
+| H-D | Q10: zizmor and gitleaks in CI | (1) follow-up PR, both report-only and not required; (2) gitleaks blocking now, zizmor report-only; (3) defer | (1) |
+| H-E | install-omp-cli pinning (toolkit open risk 1): the installer script is fetched unpinned from omp.sh | (1) keep as a documented open risk; (2) vendor the installer with a digest; (3) download the pinned release asset with a digest | (1) for this PR |
+
+Not decided here, owner or admin actions: O1 (three-bot budget and opt-outs, blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (the judge is unavailable; the ship gate is advisory), and the hold on PR #51.
+
+## Owner answers, 2026-12-16 (poteto pass 5 form)
+
+| ID | Answer | What happens on this branch |
+| --- | --- | --- |
+| H-A | gate | Applied: `cancel-in-progress: false` on `.github/workflows/muse-review.yml`, `workflow-templates/muse-review.yml` and `.github/workflows/muse-review-reusable.yml`. A run that pushes a fix now posts its verdict. The loop runs to convergence; the owner reviews the final commits. |
+| H-B | add | Applied: concurrency on `workflow-templates/ci-standard.yml`, `detection-pipeline.yml`, `muse-triage.yml` and `red-team.yml`. `cancel-in-progress` only for `pull_request`. |
+| H-C | toolkit scope | Recorded: no composite or workflow diagrams; no tests for the seven untouched composites. P4 and P5 close at this scope. |
+| H-D | follow-up PR, report-only | Prepared on a local branch from `origin/main`, not pushed. It opens after PR #51 merges, so it does not run under the current gate, which cancels pushing runs. |
+| H-E | keep | Recorded as a documented open risk. No change. |
+
+Still open (owner or admin): O1 (three-bot budget and opt-outs; blocks the `REVIEWER_REF` bump), O2 (branch protection on `main`), Q9 (dedupe), the exhausted OpenRouter credit (judge unavailable), and the person review of bot commits required before PR #51 can merge.
+
+## Review findings on PR #51 after H-A (2026-12-16)
+
+The first review under the H-A gate posted a verdict (3/5, round 1). The fix loop was not entered: the App token cannot push workflow-file changes, and this PR touches them. So the bot will not push fixes here; each push is a re-review.
+
+| ID | Finding | Status |
+| --- | --- | --- |
+| F-1 | Summary and stdout percent-encoded values | fixed: flattened to one line; tests updated |
+| F-2 | force_provider error printed a Python list repr | fixed |
+| F-3 | actor rule allowed consecutive hyphens | fixed; rule matches GitHub logins |
+| F-4 | red-team (workflow_call) concurrency group keyed on caller name and ref | fixed: run_id for non-PR events |
+| F-5 | stale review runs are no longer cancelled (the H-A consequence) | OPEN: owner decision H-F |
+
+H-F, decision needed. The H-A gate queues runs in one group. A run that is already in progress finishes; a newer run waits and posts last, and GitHub replaces any queued run with a newer one. So the newest head's verdict is the last to post. The merge gate reads the check run on the current head, so a stale verdict cannot satisfy it. The cost is one stale review that runs to completion. Options:
+
+1. Accept F-5 as a documented residual of H-A. The reviewer score stays below 5/5 until the finding closes, so a merge needs an explicit owner exception, as for PR #50.
+2. Revert H-A and wait for a driver change that posts before pushing, which needs the REVIEWER_REF bump (O1 blocks it).
+3. Keep H-A and do not merge PR #51.
+
+## Verdict on ec84d89 (2026-12-16)
+
+Self-assessed 4/5; driver score 3/5 with 8 minor and 1 nit open. The fix loop was not entered, because the PR touches workflow files.
+
+- F-1 to F-4: fixed in ec84d89. The ledger still carries them with the old line references and reports "0 addressed". Closing them needs a re-check of the new code, which this PR's fix loop cannot do. The verdict already marks an escalation to a Session Lane (Wonder).
+- F-5 to F-8: the H-A trade-off (a stale in-progress run finishes). Decision H-F.
+- F-9 (muse-triage: issues events shared one group with cancel-in-progress false): fixed, and the same class everywhere. GitHub replaces a pending run in a shared group with a newer one, so a shared group can drop a triage or a post-merge validation run. Every non-PR group now uses run_id. Changed: validate.yml, provider-select-tests.yml, the four templates and red-team.yml.

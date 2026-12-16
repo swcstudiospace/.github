@@ -25,13 +25,17 @@ inputs:
     required: false
     default: ""
   actor:
-    description: "Actor to check against the repo-admin gate for force_provider. Defaults to the workflow's triggering actor (github.actor)."
+    description: "Deprecated and ignored. The repo-admin gate always checks the workflow's triggering actor (github.actor); a caller-supplied value is never used."
     required: false
     default: ""
   actor_permission:
-    description: "Optional pre-checked collaborator permission for the actor (admin | maintain | write | read). When empty, the action checks it itself with `gh api repos/<repo>/collaborators/<actor>/permission` (requires GH_TOKEN in the caller step env)."
+    description: "Deprecated and ignored, kept so existing callers do not break silently at the composite boundary. The repo-admin gate always checks the workflow's triggering actor (github.actor) via gh api and never trusts a caller-supplied permission; supplying this input prints a deprecation warning. Migration: remove the input and ensure the job token can read collaborator permissions."
     required: false
     default: ""
+  provider_order:
+    description: "Ordered, comma-separated provider hierarchy: a non-empty, duplicate-free subset of muse, qwen, openrouter. Default muse,qwen,openrouter. Empty values and empty comma segments fail with exit 2 before any probe; unset uses the default. Any order other than the default muse,qwen,openrouter (any reorder or trim, including muse-first trims/reorders such as muse,openrouter or muse,openrouter,qwen, and any non-muse-first order) requires a repo admin, like force_provider. A forced provider must be in this list."
+    required: false
+    default: "muse,qwen,openrouter"
   backoff_seconds:
     description: "Backoff in seconds before the single retry of a non-exhaustion failure."
     required: false
@@ -86,6 +90,9 @@ outputs:
   reason:
     description: "Selection reason: available | previous-provider-usage-exhausted | forced-override | all-providers-usage-exhausted | failed-<class>."
     value: ${{ steps.select.outputs.reason }}
+  provider_order:
+    description: "Resolved provider hierarchy as a comma-separated list (e.g. muse,qwen,openrouter)."
+    value: ${{ steps.select.outputs.provider_order }}
   selection_file:
     description: "Path of the selection file written by this action."
     value: ${{ steps.select.outputs.selection_file }}
@@ -100,9 +107,11 @@ runs:
       shell: bash
       env:
         FORCE_PROVIDER: ${{ inputs.force_provider }}
-        ACTOR: ${{ inputs.actor || github.actor }}
-        REPOSITORY: ${{ github.repository }}
+        ACTOR: ${{ github.actor }}
+        DEPRECATED_ACTOR: ${{ inputs.actor }}
         ACTOR_PERMISSION: ${{ inputs.actor_permission }}
+        REPOSITORY: ${{ github.repository }}
+        PROVIDER_ORDER: ${{ inputs.provider_order }}
         BACKOFF_SECONDS: ${{ inputs.backoff_seconds }}
         SELECTION_FILE: ${{ inputs.selection_file }}
         MUSE_MODEL: ${{ inputs.muse_model }}

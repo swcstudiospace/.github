@@ -61,7 +61,9 @@ permissions:
 # A newer push to a pull request cancels its superseded run.
 concurrency:
   group: muse-review-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
+  # A run that pushes a fix must finish and post its verdict; cancelling it
+  # stops the verdict (owner decision H-A, 2026-12-16).
+  cancel-in-progress: false
 
 jobs:
   muse-review:

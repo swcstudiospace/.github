@@ -41,3 +41,64 @@ Phase plans: `.gsd/expansion-phase-0N-PLAN.md` (normalised to
 - Detection rule packs themselves (q1/H5 — `detections` repo phases).
 - Settings-baseline adoption (owner decision §14.5 still open; drift
   action stays report-only). FUNDING.yml (no verified funding handles).
+
+## Run 4 update (2026-12-16)
+
+This update supersedes the Progress table above.
+
+| Phase | Status |
+| --- | --- |
+| 1 to 6 (Expansion) | merged to main at b9df53d (PR #50); U4 flip done; required-check step blocked (main has no protection) |
+| 7 to 10 (Toolkit) | on PR #51, open; review loop escalated (HITL-LOG Q7) |
+| Current milestone (gsd-poteto request) | Wave 0 artifacts written; no GSD phases created yet; discuss, plan and execute not yet run per phase |
+
+## Milestone: gsd-poteto request (2026-12-16)
+
+Phases for the remaining work. Status is the state on PR #51 head afc63c4, not a plan for future work.
+
+### Phase 1: Discovery and ground truth
+**Goal:** repo facts, gate baseline and the blocking questions, recorded before any change.
+**Status:** partial. Baseline in .planning/baseline/gates.md; required checks read (no protection on main).
+
+### Phase 2: Inventory of actions, workflows, detections and plugins
+**Goal:** counts from commands, re-runnable.
+**Status:** partial. Counts in .planning/INVENTORY.md; no per-file CSV yet.
+
+### Phase 3: Tracker mapping
+**Goal:** one ledger from milestones to GSD phases, Linear, Notion and PRs.
+**Status:** partial. .planning/TRACKER-MAP.md written; sub-issue closures and toolkit rows queued in SYNC-QUEUE.md.
+
+### Phase 4: Actions upgrade
+**Goal:** upgrade the org actions without breaking callers.
+**Status:** partial. provider_order and setup-core on PR #51; actor inputs changed (approved, Q5). Concurrency added to the three PR-triggered workflows (owner decision Q8); the review gate is excluded. Per-action tests for the other composites are not done.
+
+### Phase 5: Diagrams and docs
+**Goal:** Agent/Bot, Layer, Models, User diagrams; per-component text and diagram.
+**Status:** mostly built on PR #51: 12 SVGs reviewed, captions and text descriptions added. Composites and workflows have no diagrams (docs/coverage-checklist.md).
+
+### Phase 6: Critique and HITL batch
+**Goal:** every blocking question answered by a person.
+**Status:** partial. Batch recorded in .planning/HITL-LOG.md; answered 2026-12-16 (Q1, Q2, Q5, Q7, Q8).
+
+### Phase 7: Verification gates
+**Goal:** the gate list, each result recorded as PASS, FAIL or NOT RUN.
+**Status:** partial. zizmor and gitleaks NOT RUN (not installed); all others recorded.
+
+### Phase 8: Integration, milestone audit, complete and cleanup
+**Goal:** STATE and ROADMAP reflect true progress; audit, complete and cleanup done.
+**Status:** not started. Blocked by Phases 4 to 7 open items and by HITL answers.
+
+## Run 5 update (2026-12-16, poteto pass 5)
+
+This update supersedes the Run 4 table for the phases listed.
+
+| Phase | Status |
+| --- | --- |
+| 1. Discovery and ground truth | done: baseline recorded; required checks read with admin evidence (`baseline/required-checks.md`) |
+| 2. Inventory | done: per-file CSV `baseline/inventory.csv` (54 rows) from `baseline/inventory_csv.py`; INVENTORY counts corrected |
+| 3. Tracker mapping | done: n1 closures and toolkit supersession recorded; host-only sync items in SYNC-QUEUE |
+| 4. Actions upgrade | done at the decided scope: provider-select, setup-core, concurrency on the PR workflows and on the four PR-triggered templates (H-B). Per-action tests for the seven untouched composites are out of scope (H-C) |
+| 5. Diagrams and docs | done at the toolkit scope (H-C): 12 SVGs, 9 pages, catalogue rows, runbook risks and front door verified (V1 to V4). Composite and workflow diagrams are out of scope (H-C) |
+| 6. Critique and HITL batch | done: owner answers H-A to H-E recorded in `HITL-LOG.md`; H-A and H-B applied on this branch |
+| 7. Verification gates | done for evidence: zizmor and gitleaks run (`baseline/scans.md`). Q10 decided (H-D): report-only follow-up PR, prepared locally, opened after PR #51 merges |
+| 8. Integration, milestone audit, complete, cleanup | not started: blocked by the hold on PR #51, the owner items O1, O2 and Q9, and the exhausted OpenRouter credit. The complete step is irreversible |

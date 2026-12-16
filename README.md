@@ -2,7 +2,7 @@
 
 This repository is the organisation's CI/CD home: it **distributes** the org's
 workflow templates, reusable workflows and composite actions, hosts the
-**Muse Code Actions** platform, and carries the organisation profile
+**Code Actions** platform (bot-agnostic: Muse is the default bot), and carries the organisation profile
 ([`profile/README.md`](profile/README.md) — the USSR Toolkit's long-form home).
 It does not execute project pipelines itself — each repository runs its own
 workflows.
@@ -10,11 +10,13 @@ workflows.
 Licensed under **AGPL-3.0** (see [`LICENSE`](LICENSE)) — the same license as the
 org's core stack (ultrathink, substrate, swarm, realm, OmpOS).
 
-## Muse Code Actions
+## Code Actions
 
-Muse Code Actions is the org's automation platform: GitHub Actions workflows
-and reusable building blocks that put a Muse model inside the pipeline under
-strict deterministic control.
+Code Actions is the org's automation platform: GitHub Actions workflows and
+reusable building blocks that put a model inside the pipeline under strict
+deterministic control. Muse is the default bot. The models behind it form an
+ordered tier list (`provider-select`), and any agent or bot that runs Core can use
+the same gates.
 
 **The laws every action inherits:**
 
@@ -23,12 +25,21 @@ strict deterministic control.
 - **Mutations land as PRs.** Nothing writes to a protected branch directly.
 - **Merge discipline:** a PR merges only at a **genuine 5/5 review score with
   all CI green** — or at an explicit human gate where the catalogue says so.
-- **The actor is the Muse Bot** (`muse-code-review[bot]`, GitHub App
+- **The actor is a named bot identity** (default: the Muse Bot, `muse-code-review[bot]`, GitHub App
   "Muse Code Review"), never a personal token.
 - **Adoption follows activity:** a repo gains a caller when work starts there,
   not by blanket rollout.
 
-### The two lanes
+### Architecture and components
+
+[docs/architecture.md](docs/architecture.md) lays out the layers in design order
+(Agent/Bot → Layer → Models → User). [docs/core-gsd-pstack.md](docs/core-gsd-pstack.md)
+covers Core (GSD-Core + pstack), run through `/gsd-poteto` and the python
+subcommands. Each component has its own page: [Ultrathink](docs/component-ultrathink.md),
+[Substrate](docs/component-substrate.md), [Swarm](docs/component-swarm.md),
+[Realm](docs/component-realm.md). Core's parts have pages too: [GSD-Core](docs/component-gsd-core.md), [pstack](docs/component-pstack.md), [python layer](docs/component-python-layer.md).
+
+## The two lanes
 
 | Lane | Engine | Shape |
 | --- | --- | --- |
@@ -146,6 +157,8 @@ the ship PR after first green proof (U4); criteria in
 | `.github/workflows/` | Reusable workflows + org standards |
 | `actions/` | Composite actions |
 | `profile/` | The org profile (USSR Toolkit documentation) |
+| `profile/diagrams/` | Diagram generator (`make_diagrams.mjs`) and the SVGs it writes |
+| `docs/` | Architecture, Core and component documentation, catalogue, runbooks |
 | `red-team.mjs`, `red-team.cases.json` | Red Team harness and its inert fixtures |
 | `.planning/` | GSD-Core state: roadmap, phases, decisions |
 | `.github/ISSUE_TEMPLATE/`, `pull_request_template.md` | Org-default community health files |

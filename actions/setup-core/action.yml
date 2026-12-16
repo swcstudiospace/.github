@@ -1,0 +1,93 @@
+name: Setup Core (gsd-pstack, org pinned)
+description: >-
+  Check out Core (GSD-Core + pstack, shipped together as gsd-pstack) at a pinned
+  full commit SHA and prove its python entry points run, so a workflow or bot can
+  drive /gsd-poteto and the python subcommands (runner.py, memory_bridge.py,
+  ralph_milestone.py). Fails closed: there is no default repository or ref, and
+  branches and tags are refused.
+inputs:
+  repository:
+    description: "Core repository as owner/name, holding omp-plugin/. Required; no default. Must be the org Core repository (allowlisted in the validation step); any other repository is refused before checkout."
+    required: true
+  ref:
+    description: "Full 40-hex commit SHA of Core to check out. Required; branch and tag names are refused."
+    required: true
+  token:
+    description: "Token that can read the Core repository when it is private (fine-grained PAT or App token, contents:read). Empty uses the workflow token, which cannot read other repositories."
+    required: false
+    default: ""
+  path:
+    description: "Dedicated Core checkout path relative to the workspace. Must be exactly '.org-core' (the default) and must not already exist; '.', absolute paths, '..', control characters, and any existing directory (e.g. 'actions/provider-select' or '.git') are refused so checkout cannot clean or overwrite workspace code."
+    required: false
+    default: ".org-core"
+outputs:
+  path:
+    description: "Path of the checked-out Core tree."
+    value: ${{ steps.check.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      id: validate
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CORE_REPO: ${{ inputs.repository }}
+        CORE_REF: ${{ inputs.ref }}
+        CORE_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        [[ "$CORE_REPO" =~ [[:cntrl:]] ]] && { echo "::error::setup-core repository must not contain control characters (including newlines)." >&2; exit 1; }
+        [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name." >&2; exit 1; }
+        EXPECTED_CORE_REPO="swcstudiospace/gsd-pstack"
+        [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO'." >&2; exit 1; }
+        [[ "$CORE_REF" =~ [[:cntrl:]] ]] && { echo "::error::setup-core ref must not contain control characters (including newlines)." >&2; exit 1; }
+        [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA." >&2; exit 1; }
+        [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
+        [[ "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core path must be the dedicated '.org-core' directory inside the workspace." >&2; exit 1; }
+        if [ -e "$CORE_PATH" ] || [ -L "$CORE_PATH" ]; then echo "::error::setup-core path '$CORE_PATH' already exists; refusing to check out over existing workspace contents." >&2; exit 1; fi
+        # Publish only the validated values; downstream steps consume
+        # these outputs, never the raw inputs, so reordering or reusing
+        # a later step cannot bypass this validation (empty if skipped).
+        { echo "repository=${CORE_REPO,,}"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
+    - name: Guard validated outputs
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CORE_REPO: ${{ steps.validate.outputs.repository }}
+        CORE_REF: ${{ steps.validate.outputs.ref }}
+        CORE_PATH: ${{ steps.validate.outputs.path }}
+      run: |
+        set -euo pipefail
+        # Fail closed if validate was skipped/lost its outputs: checkout
+        # with an empty path would clean the workspace root.
+        [[ -n "$CORE_REPO" && -n "$CORE_REF" && "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core: validated outputs are empty or unexpected; refusing to check out into the workspace root." >&2; exit 1; }
+        [[ "$CORE_REPO" =~ [[:cntrl:]] || "$CORE_REF" =~ [[:cntrl:]] || "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core: validated outputs contain control characters; refusing to check out." >&2; exit 1; }
+        [[ "${CORE_REPO,,}" == "swcstudiospace/gsd-pstack" ]] || { echo "::error::setup-core: validated repository is not the org Core repository; refusing to check out." >&2; exit 1; }
+        [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core: validated ref is not a full 40-hex commit SHA; refusing to check out." >&2; exit 1; }
+    - name: Check out Core
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ steps.validate.outputs.repository }}
+        ref: ${{ steps.validate.outputs.ref }}
+        token: ${{ inputs.token || github.token }}
+        path: ${{ steps.validate.outputs.path }}
+        persist-credentials: false
+    - name: Prove Core entry points run
+      id: check
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CORE_PATH: ${{ steps.validate.outputs.path }}
+      run: |
+        set -euo pipefail
+        for f in omp-plugin/registry/tools.json omp-plugin/scripts/runner.py omp-plugin/scripts/memory_bridge.py omp-plugin/scripts/ralph_milestone.py; do
+          if [ ! -f "$CORE_PATH/$f" ]; then
+            echo "::error::setup-core: $f is missing at the pinned ref." >&2
+            exit 1
+          fi
+        done
+        python3 "$CORE_PATH/omp-plugin/scripts/runner.py" --help > /dev/null
+        python3 "$CORE_PATH/omp-plugin/scripts/memory_bridge.py" --help > /dev/null
+        python3 "$CORE_PATH/omp-plugin/scripts/ralph_milestone.py" --help > /dev/null
+        echo "path=$CORE_PATH" >> "$GITHUB_OUTPUT"

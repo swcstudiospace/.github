@@ -1,1 +1,3 @@
 __pycache__/
+# Generated shadow-review output; never commit.
+.muse-review-artifacts/

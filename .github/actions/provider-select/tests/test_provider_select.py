@@ -4,7 +4,7 @@
 Run: python3 -m unittest discover -s actions/provider-select/tests -v
      (or python3 actions/provider-select/tests/test_provider_select.py)
 """
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -117,8 +117,52 @@ class ClassifierTests(unittest.TestCase):
 def run_select(env_extra):
     with tempfile.TemporaryDirectory() as td:
         sel = str(Path(td) / "sel.json")
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        # F-2: production code ignores ACTOR_PERMISSION and always calls
+        # `gh api .../permission`; this fake gh is that API's stand-in.
+        # FAKE_GH_PERMISSION (or legacy ACTOR_PERMISSION in older cases,
+        # translated here into the fake's answer only) sets its reply.
+        # FAKE_GH_EXIT=1 simulates gh unavailable/non-zero exit.
+        # Default reply discriminates by actor in the URL: boss=admin, else write.
+        # Strict fake gh (F-1/F-6): 404s any actor that is not a real
+        # GitHub login, so a forged "boss\n::error::forged" actor can
+        # never read as admin; ACTOR_PERMISSION is NOT translated into
+        # the reply -- only FAKE_GH_PERMISSION (or boss=admin) decides.
+        gh.write_text(f"#!{sys.executable}\n"
+                      "import os, re, sys\n"
+                      "if os.environ.get('FAKE_GH_EXIT'): sys.exit(int(os.environ['FAKE_GH_EXIT']))\n"
+                      "m = re.search(r'/collaborators/([^/]+)/permission', ' '.join(sys.argv))\n"
+                      "actor = m.group(1) if m else ''\n"
+                      "if not re.fullmatch(r'(?=[A-Za-z0-9-]{1,39}(?:\\[bot\\])?\\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\\[bot\\])?', actor): sys.exit(1)\n"
+                      "print(os.environ.get('FAKE_GH_PERMISSION') or ('admin' if actor == 'boss' else 'write'))\n")
+        gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
-               "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "", **env_extra}
+               "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": "",
+               "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+               "REPOSITORY": "swcstudiospace/.github", **env_extra}
+        # Pop provider-select variables inherited from the ambient env by
+        # default, so a stray FORCE_PROVIDER/PROVIDER_ORDER/ACTOR/MUSE_MODEL
+        # etc. in the invoking environment cannot leak into a case and make
+        # it pass/fail for the wrong reason (or mask unset-vs-empty).
+        # Variables set above (BACKOFF_SECONDS/SELECTION_FILE/GITHUB_OUTPUT/
+        # GITHUB_STEP_SUMMARY/PATH/REPOSITORY) are intentional defaults.
+        for _k in ("FORCE_PROVIDER", "PROVIDER_ORDER", "ACTOR", "MUSE_MODEL",
+                   "QWEN_MODEL", "OPENROUTER_MODEL", "MUSE_USAGE_OUTPUT_FILE",
+                   "QWEN_PROBE_OUTPUT_FILE", "OPENROUTER_PROBE_OUTPUT_FILE",
+                   "MUSE_HTTP_STATUS", "QWEN_HTTP_STATUS", "OPENROUTER_HTTP_STATUS",
+                   "MUSE_PROBE_EXIT_CODE", "QWEN_PROBE_EXIT_CODE",
+                   "OPENROUTER_PROBE_EXIT_CODE", "MUSE_USAGE_COMMAND",
+                   "PAYLOAD_SIZE_BYTES", "PAYLOAD_CHANNEL", "ACTOR_PERMISSION",
+                   "DEPRECATED_ACTOR", "GITHUB_ACTOR", "GITHUB_REPOSITORY",
+                   "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                   "FAKE_GH_PERMISSION", "FAKE_GH_EXIT"):
+            if _k not in env_extra:
+                env.pop(_k, None)
+        for k, v in env_extra.items():  # None means explicitly unset
+            if v is None:
+                env.pop(k, None)
         p = subprocess.run([sys.executable, str(ACTION / "select_provider.py")],
                            capture_output=True, text=True, env=env)
         data = json.loads(Path(sel).read_text()) if Path(sel).exists() else None
@@ -193,6 +237,429 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(d["override"]["used"])
         self.assertEqual(d["override"]["forced_provider"], "qwen")
+
+
+class ProviderOrderTests(unittest.TestCase):
+    def test_order_reorders_hierarchy(self):
+        # Qwen has no preflight: first in the order, it is selected as available.
+        # F-2: a non-muse-first order deviates from the default hierarchy and
+        # requires the same repo-admin gate as force_provider.
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("qwen", "available"))
+
+    def test_nondefault_order_recorded_in_selection_and_summary(self):
+        # F-2: an admin-approved non-default order must be auditable in
+        # the selection file and job summary, not only in ::notice:: stdout
+        # (override stays unused when force_provider is unset).
+        fd, summary_path = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        try:
+            p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin",
+                               "ACTOR": "boss", "GITHUB_STEP_SUMMARY": summary_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(d["provider_order"], ["qwen", "muse"])
+            self.assertTrue(d["provider_order_gate"]["approved"])
+            self.assertEqual(d["provider_order_gate"]["order"], ["qwen", "muse"])
+            self.assertFalse(d["override"]["used"])
+            summary = Path(summary_path).read_text()
+            self.assertIn("Provider order: `qwen,muse`", summary)
+            self.assertIn("non-default order approved by repo admin", summary)
+        finally:
+            Path(summary_path).unlink(missing_ok=True)
+
+    def test_default_order_recorded_without_gate(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertNotIn("provider_order_gate", d)
+
+    def test_non_muse_first_order_requires_admin(self):
+        # F-2: any non-default order -- reordering qwen first, trimming
+        # muse entirely, or a muse-first skip/reorder/trim such as
+        # muse,openrouter / muse,openrouter,qwen / muse -- must not
+        # silently downgrade the reviewer without admin approval.
+        for order in ("qwen,muse", "openrouter,muse", "qwen",
+                      "muse,openrouter", "muse,openrouter,qwen", "muse", "muse,qwen"):
+            p, d = run_select({"PROVIDER_ORDER": order, "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
+            self.assertEqual(p.returncode, 2, (order, p.stderr))
+            self.assertIsNone(d)
+
+    def test_single_provider_exhausted_fails_closed(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual(d["reason"], "all-providers-usage-exhausted")
+        # F-1: message names the configured hierarchy, not a hard-coded three.
+        self.assertIn("all configured providers (muse)", p.stderr)
+        self.assertNotIn("all three providers", p.stderr)
+
+    def test_unknown_provider_is_a_configuration_error(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,gemini"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_empty_provider_order_is_a_configuration_error(self):
+        # F-1: explicitly empty must fail (exit 2), not fall back to the default.
+        p, d = run_select({"PROVIDER_ORDER": ""})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_empty_segment_is_a_configuration_error(self):
+        # F-1: empty comma segments (doubled/leading/trailing commas) are rejected.
+        for order in ("muse,,qwen", "muse,", ",muse", "muse, ,qwen"):
+            p, d = run_select({"PROVIDER_ORDER": order})
+            self.assertEqual(p.returncode, 2, (order, p.stderr))
+            self.assertIsNone(d)
+
+    def test_duplicate_provider_is_a_configuration_error(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,muse"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+    def test_forced_nondefault_order_gate_is_evaluated_and_logged(self):
+        # F-2: forced + non-default order must hit the order-deviation
+        # gate (before the forced fast path), not bypass it silently.
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "FORCE_PROVIDER": "qwen",
+                           "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("provider_order 'qwen,muse' deviates", p.stderr)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "FORCE_PROVIDER": "qwen",
+                           "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("non-default provider_order 'qwen,muse' approved by repo admin", p.stdout)
+        self.assertTrue(d["override"]["used"])
+
+    def test_forced_provider_must_be_in_order(self):
+        p, d = run_select({"PROVIDER_ORDER": "muse,qwen", "FORCE_PROVIDER": "openrouter",
+                           "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+
+
+class AdminGateTrustTests(unittest.TestCase):
+    def test_caller_supplied_actor_permission_is_never_trusted(self):
+        # F-2: ACTOR_PERMISSION=admin alone must not pass when gh says write,
+        # for either force_provider or a non-default provider_order.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_PERMISSION": "write", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_PERMISSION": "write", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        # And gh=admin passes even when the caller claims write.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "write",
+                           "FAKE_GH_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+        # gh unavailable (non-zero exit) fails closed despite claimed admin.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR_PERMISSION": "admin",
+                           "FAKE_GH_EXIT": "1", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+
+    def test_composite_actor_wins_over_github_actor_env(self):
+        # F-1: ACTOR (composite ${{ github.actor }}) wins over the mutable
+        # GITHUB_ACTOR env var; job-level GITHUB_ACTOR=<admin> must not
+        # pass a non-admin ACTOR, nor block an admin ACTOR (boss=admin).
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "someone",
+                           "GITHUB_ACTOR": "boss"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(d)
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                           "GITHUB_ACTOR": "someone"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+        # Direct script use: empty ACTOR falls back to GITHUB_ACTOR.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "",
+                           "GITHUB_ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+
+    def test_admin_gate_detail_is_escaped_at_creation(self):
+        # F-1: a forged actor ("boss\n::error::forged") is not a real
+        # GitHub login: production check_admin rejects it before gh and
+        # the fake gh 404s it, so the gate fails closed (exit 2, no
+        # selection file) instead of encoding a bypass.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss\n::error::forged",
+                           "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        self.assertNotIn("\n::error::forged", p.stdout + p.stderr)
+        self.assertEqual(len([ln for ln in (p.stdout + p.stderr).splitlines() if ln.startswith("::error::")]), 1, p.stdout + p.stderr)
+
+    def test_dot_only_or_leading_dot_repository_segments_fail_closed(self):
+        # F-3: '.'/'..' (or any leading-dot / '..'-bearing) owner or repo
+        # segment must be rejected as invalid before the gh api path is
+        # built, even when gh would otherwise answer admin for boss.
+        # Exception: '.github' is a legitimate repo name (see below).
+        for repo in ("../..", "a/..", "./repo", ".owner/repo", "owner/.",
+                     "owner/..", "owner/.repo", "ow..ner/repo", "owner/re..po"):
+            p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                               "FAKE_GH_PERMISSION": "admin", "REPOSITORY": repo})
+            self.assertEqual(p.returncode, 2, (repo, p.stderr))
+            self.assertIsNone(d)
+            self.assertIn("invalid repository", p.stderr)
+
+    def test_dot_github_repository_name_passes_admin_gate(self):
+        # F-1: swcstudiospace/.github is a legitimate repository, so a
+        # leading-dot repo name must not fail the admin gate closed.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                           "FAKE_GH_PERMISSION": "admin",
+                           "REPOSITORY": "swcstudiospace/.github"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+
+    def test_selection_file_actor_is_stored_raw(self):
+        # F-1: workflow-command escaping is for ::error:: lines only;
+        # the JSON audit fields store the raw actor (no %25 corruption).
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                           "ACTOR": "bo%ss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["actor"], "bo%ss")
+
+    def test_bot_actor_suffix_passes_admin_gate(self):
+        # F-1: bot logins (dependabot[bot]/muse-code-review[bot]) are valid
+        # actors; gh is still queried and decides admin vs not.
+        for actor in ("dependabot[bot]", "muse-code-review[bot]"):
+            p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": actor,
+                               "FAKE_GH_PERMISSION": "admin"})
+            self.assertEqual(p.returncode, 0, (actor, p.stderr))
+            self.assertTrue(d["override"]["used"])
+            self.assertEqual(d["actor"], actor)
+            self.assertIn(actor, d["override"]["gate"])
+
+    def test_gate_detail_is_raw_not_workflow_escaped(self):
+        # F-2: check_admin returns the raw detail (%/newline intact) so the
+        # JSON audit fields store it verbatim; escaping is emission-only.
+        import select_provider
+        orig_run = select_provider.subprocess.run
+
+        class _R:
+            returncode = 0
+            stdout = "admin%\nforged\n"
+
+        try:
+            select_provider.subprocess.run = lambda *a, **k: _R()
+            ok, detail = select_provider.check_admin(
+                {"actor": "boss", "repository": "swcstudiospace/.github"})
+        finally:
+            select_provider.subprocess.run = orig_run
+        self.assertFalse(ok)
+        self.assertIn("%", detail)
+        self.assertIn("\nforged", detail)
+        self.assertNotIn("%25", detail)
+        self.assertNotIn("%0A", detail)
+
+    def test_ambient_provider_env_does_not_leak_into_run_select(self):
+        # F-3: stray ambient provider-select vars must not leak into a case.
+        keys = ("PROVIDER_ORDER", "FORCE_PROVIDER", "ACTOR", "MUSE_MODEL",
+                "ACTOR_PERMISSION", "FAKE_GH_PERMISSION")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ.update({"PROVIDER_ORDER": "qwen", "FORCE_PROVIDER": "qwen",
+                               "ACTOR": "boss", "MUSE_MODEL": "evil%model",
+                               "ACTOR_PERMISSION": "admin", "FAKE_GH_PERMISSION": "admin"})
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "muse")
+        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertEqual(d["model"], "muse-ember-1.1")
+        self.assertFalse(d["override"]["used"])
+
+    def test_github_output_values_are_raw_heredoc(self):
+        # F-2: $GITHUB_OUTPUT uses heredoc format with raw values, so a
+        # model containing %/newline round-trips literally instead of
+        # arriving downstream as %25/%0A-escaped text.
+        fd, out_path = tempfile.mkstemp(suffix=".out")
+        os.close(fd)
+        try:
+            model = "evil\nline2%25x"
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "MUSE_MODEL": model, "GITHUB_OUTPUT": out_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(d["model"], model)
+            lines = Path(out_path).read_text().splitlines()
+            outputs, i = {}, 0
+            while i < len(lines):
+                if "<<" in lines[i]:
+                    key, delim = lines[i].split("<<", 1)
+                    buf = []
+                    i += 1
+                    while i < len(lines) and lines[i] != delim:
+                        buf.append(lines[i]); i += 1
+                    outputs[key] = "\n".join(buf)
+                i += 1
+            self.assertEqual(outputs["model"], model)
+            self.assertEqual(outputs["provider"], "muse")
+        finally:
+            Path(out_path).unlink(missing_ok=True)
+
+    def test_forced_and_actor_newlines_cannot_forge_workflow_command(self):
+        # F-3: raw forced/actor values must not break out of ::error:: lines.
+        p, d = run_select({"FORCE_PROVIDER": "qwen\n::error::forged", "ACTOR": "boss",
+                           "GITHUB_ACTOR": "boss", "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "eve\n::error::forged",
+                           "GITHUB_ACTOR": "eve\n::error::forged", "FAKE_GH_PERMISSION": "write"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        self.assertEqual(len([ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]), 1, p.stderr)
+
+    def test_model_and_selection_file_newlines_cannot_forge_summary_or_stdout(self):
+        # F-1: model/selection_file values are flattened to one line in the job
+        # summary Provider line and the 'selected ...' stdout line (no %-escaping there).
+        fd, summary_path = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        try:
+            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "MUSE_MODEL": "evil\n::error::forged",
+                               "GITHUB_STEP_SUMMARY": summary_path})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            summary = Path(summary_path).read_text()
+            self.assertNotIn("\n::error::forged", p.stdout)
+            self.assertNotIn("\n::error::forged", summary)
+            self.assertNotIn("%0A", p.stdout)
+            self.assertNotIn("%0A", summary)
+            self.assertIn("evil ::error::forged", p.stdout)
+            self.assertIn("evil ::error::forged", summary)
+        finally:
+            Path(summary_path).unlink(missing_ok=True)
+        sel = str(Path(tempfile.gettempdir()) / "ps-sel-\n::error::forged.json")
+        try:
+            p, _ = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+                               "SELECTION_FILE": sel})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("\n::error::forged", p.stdout)
+            self.assertIn("ps-sel- ::error::forged.json", p.stdout)
+        finally:
+            Path(sel).unlink(missing_ok=True)
+
+    def test_provider_order_newline_cannot_forge_workflow_command(self):
+        # F-4: raw provider_order must not break out of the ::error:: line.
+        p, d = run_select({"PROVIDER_ORDER": "muse\n::error::forged"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        self.assertNotIn("\n::error::forged", p.stderr)
+        self.assertIn("%0A", p.stderr)
+        error_lines = [ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]
+        self.assertEqual(len(error_lines), 1, p.stderr)
+
+    def test_force_provider_error_lists_providers_plainly(self):
+        # F-2: the allowed-provider list reads as a plain comma list, not a Python repr.
+        p, _ = run_select({"FORCE_PROVIDER": "nope"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("force_provider must be one of muse, qwen, openrouter", p.stderr)
+        self.assertNotIn("['", p.stderr)
+
+    def test_actor_with_consecutive_hyphens_is_not_a_login(self):
+        # F-3: GitHub logins have no consecutive hyphen; the admin gate refuses it before gh is asked.
+        p, _ = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "a--b",
+                           "GITHUB_ACTOR": "a--b", "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("invalid actor login", p.stderr)
+
+
+class SetupCoreGuardTests(unittest.TestCase):
+    def test_checkout_guarded_against_empty_validated_outputs(self):
+        # F-2: checkout with empty validate outputs would clean the
+        # workspace root; a guard step must fail before checkout.
+        candidates = [ACTION.parent / "setup-core" / "action.yml",
+                      ACTION.parent.parent.parent / "actions" / "setup-core" / "action.yml"]
+        path = next((p for p in candidates if p.exists()), None)
+        self.assertIsNotNone(path, candidates)
+        yml = path.read_text()
+        guard, checkout = yml.index("- name: Guard validated outputs"), yml.index("- name: Check out Core")
+        self.assertLess(guard, checkout)
+        block = yml[guard:checkout]
+        self.assertIn('-n "$CORE_REPO"', block)
+        self.assertIn('-n "$CORE_REF"', block)
+        self.assertIn('"$CORE_PATH" == ".org-core"', block)
+
+    def test_run_steps_pin_workspace_working_directory(self):
+        # F-3: Validate/Guard/Prove use workspace-relative paths, so a
+        # caller defaults.run.working-directory must not redirect them.
+        candidates = [ACTION.parent / "setup-core" / "action.yml",
+                      ACTION.parent.parent.parent / "actions" / "setup-core" / "action.yml"]
+        path = next((p for p in candidates if p.exists()), None)
+        self.assertIsNotNone(path, candidates)
+        yml = path.read_text()
+        for name in ("Validate inputs", "Guard validated outputs", "Prove Core entry points run"):
+            start = yml.index(f"- name: {name}")
+            rest = yml[start + 1:]
+            nxt = rest.find("\n    - name: ")
+            block = rest if nxt == -1 else rest[:nxt]
+            self.assertIn("working-directory: ${{ github.workspace }}", block, name)
+
+
+class CompositeWiringTests(unittest.TestCase):
+    """F-5: pin the composite boundary, where GH applies input defaults."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.yml = (ACTION / "action.yml").read_text()
+
+    def _input_default(self, name):
+        m = re.search(rf"(?ms)^\s+{re.escape(name)}:.*?^\s+default:\s*\"([^\"]*)\"", self.yml)
+        self.assertIsNotNone(m, name)
+        return m.group(1)
+
+    def _order_env_expr(self):
+        m = re.search(r"(?m)^\s+PROVIDER_ORDER:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_omitted_provider_order_uses_composite_default(self):
+        # Caller omits the input -> GH applies the action default, so the
+        # env arrives as the default string (never unset) in the composite.
+        default = self._input_default("provider_order")
+        self.assertEqual(default, "muse,qwen,openrouter")
+        p, d = run_select({"PROVIDER_ORDER": default,
+                           "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((d["provider"], d["reason"]), ("muse", "available"))
+
+    def test_explicit_empty_through_composite_fails_closed(self):
+        self.assertEqual(self._order_env_expr(), "${{ inputs.provider_order }}")
+        p, d = run_select({"PROVIDER_ORDER": ""})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": None,
+                           "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "muse")
+
+    def test_composite_wires_actor_permission_as_deprecated_only(self):
+        # F-3: actor_permission exists only as a deprecated, ignored
+        # input wired to ACTOR_PERMISSION (script warns, never trusts).
+        self.assertIn("actor_permission:", self.yml)
+        m = re.search(r"(?m)^\s+ACTOR_PERMISSION:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ inputs.actor_permission }}")
+
+    def test_composite_declares_provider_order_output(self):
+        # F-1: select_provider writes provider_order to $GITHUB_OUTPUT, so
+        # the composite must map it or callers silently read empty.
+        m = re.search(r"(?ms)^outputs:.*?^\s+provider_order:.*?^\s+value:\s*(\$\{\{ steps\.select\.outputs\.provider_order \}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ steps.select.outputs.provider_order }}")
+
+    def test_composite_wires_actor_to_github_actor_only(self):
+        m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ github.actor }}")
+        # inputs.actor is wired only to DEPRECATED_ACTOR (warned/ignored).
+        self.assertEqual(self.yml.count("${{ inputs.actor }}"), 1)
+        self.assertIn("DEPRECATED_ACTOR: ${{ inputs.actor }}", self.yml)
 
 
 if __name__ == "__main__":

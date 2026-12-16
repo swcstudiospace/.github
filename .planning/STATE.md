@@ -69,3 +69,25 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - Enforce dispatch green on the PR head: run 49784302403.
 - Flip commit: `validate.yml` job `Red Team` runs `--mode enforce`; template default `enforce`.
 - **Enforcing job, not yet required:** the admin adds `Red Team` to branch protection after merge (O2).
+
+## Run 4 status (2026-12-16)
+
+- PR #50 (Expansion) merged to main at b9df53d under the owner's HITL answer "Merge on receipts (owner exception, as #42/#48)". Reviewer 3/5, driver 0/5 at merge. Main has no branch protection, so the process gate was bypassed, not a protection rule (required-checks.md).
+- U4 flip evidence: report 8/8 run 49782816049; enforce dispatch run 49784302403. The Validate run on main (b9df53d) passed.
+- PR #51 (toolkit: diagrams, Core docs, component pages, actions) is open against main. The Muse review loop was cancelled; see HITL-LOG Q7.
+- Wave 0 artifacts written: baseline/gates.md, baseline/required-checks.md, INVENTORY.md, TRACKER-MAP.md, SYNC-QUEUE.md, HITL-LOG.md.
+- Not done: per-component coverage for composites and workflows (docs/coverage-checklist.md names the gaps); Actions upgrade beyond provider-select and setup-core; code-quality pass; GSD phases for the current milestone (none exist in .planning); milestone audit, complete, cleanup.
+
+## Run 4, after the owner's answers (2026-12-16)
+
+- PR #51 is on hold: no merge until a person reviews the bot commits and the Muse driver defect is fixed.
+- The provider-select actor change is approved (Q5). Scope and breaking-change defaults are confirmed (Q1, Q2). Concurrency is applied to the three PR-triggered workflows (Q8).
+- Still open: Q9 (dedupe), Q10 (zizmor and gitleaks), O1 (three-bot budget and opt-outs), O2 (required check; main has no protection).
+
+## Run 5 (2026-12-16, poteto pass 5)
+
+- Scans run: zizmor 1.33.1 (83 active, all on code already on `main`) and gitleaks 8.30.1 (clean). See `baseline/scans.md`.
+- Toolkit spec checked (V1 to V4). One stale catalogue row fixed (provider-select).
+- Owner answers H-A to H-E recorded in `HITL-LOG.md`. Applied on this branch: H-A (review gate `cancel-in-progress: false`) and H-B (concurrency on four PR-triggered templates). H-C and H-E: no change. H-D: follow-up report-only PR prepared locally; it opens after PR #51 merges.
+- Ship status: the GSD phase-count gap no longer appears. Current gap: the OpenRouter credit is exhausted, so the judge is unavailable (advisory).
+- PR #51 stays on hold: no merge until a person reviews the bot commits. The branch is pushed so that H-A takes effect, since a pull_request run uses the workflow file from the PR head.
