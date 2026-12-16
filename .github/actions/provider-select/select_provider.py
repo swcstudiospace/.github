@@ -39,6 +39,11 @@ DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
 RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
 
 
+def single_line(value):
+    """Flatten CR and LF to spaces for the job summary and plain stdout (not workflow-command escaping)."""
+    return re.sub(r"[\r\n]+", " ", str(value))
+
+
 def escape_workflow_value(value):
     """Escape a value for safe interpolation into a ::error::/::notice:: line."""
     return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -120,9 +125,10 @@ def check_admin(cfg):
     # Bot actors carry a literal "[bot]" suffix (e.g. dependabot[bot],
     # muse-code-review[bot]) and are valid collaborator logins, so allow
     # that suffix; gh is still queried for them and 404s cleanly if absent.
+    # GitHub login rules: alphanumerics with single hyphens, at most 39 characters.
     # Detail strings here are RAW: callers escape only at ::error::/
     # ::notice:: emission, so the JSON audit record is never corrupted.
-    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?", actor) or ".." in actor:
+    if not re.fullmatch(r"(?=[A-Za-z0-9-]{1,39}(?:\[bot\])?\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?", actor) or ".." in actor:
         return False, f"invalid actor login for the admin check: {actor}"
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
         return False, f"invalid repository for the admin check: {repo}"
@@ -240,14 +246,14 @@ def main():
         summary = env("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as fh:
-                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({escape_workflow_value(model)})\n"
+                fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({single_line(model)})\n"
                          f"- Reason: `{reason}`\n- Provider order: `{','.join(order)}`"
-                         + (f" (non-default order approved by repo admin: {escape_workflow_value(order_gate_detail)})" if order_gate_detail is not None else "")
+                         + (f" (non-default order approved by repo admin: {single_line(order_gate_detail)})" if order_gate_detail is not None else "")
                          + f"\n- Override used: {override['used']}"
-                         + (f" (force_provider={escape_workflow_value(override.get('forced_provider'))}, actor={escape_workflow_value(cfg['actor'])})" if override["used"] else "")
+                         + (f" (force_provider={single_line(override.get('forced_provider'))}, actor={single_line(cfg['actor'])})" if override["used"] else "")
                          + "\n- Evidence: " + json.dumps(evidence) + "\n")
-        print(f"provider-select: selected {provider} ({escape_workflow_value(model)}); reason={reason}; "
-              f"selection written to {escape_workflow_value(selection_file)}")
+        print(f"provider-select: selected {provider} ({single_line(model)}); reason={reason}; "
+              f"selection written to {single_line(selection_file)}")
         return data
 
     # Any deviation from the default order -- a reorder (including a
@@ -274,7 +280,7 @@ def main():
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
         if forced not in order:
-            print(f"::error::force_provider must be one of {escape_workflow_value(order)}, got '{escape_workflow_value(forced)}'.", file=sys.stderr)
+            print(f"::error::force_provider must be one of {escape_workflow_value(', '.join(order))}, got '{escape_workflow_value(forced)}'.", file=sys.stderr)
             return 2
         if order_gate_detail is not None:
             detail = order_gate_detail

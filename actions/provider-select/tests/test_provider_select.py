@@ -135,7 +135,7 @@ def run_select(env_extra):
                       "if os.environ.get('FAKE_GH_EXIT'): sys.exit(int(os.environ['FAKE_GH_EXIT']))\n"
                       "m = re.search(r'/collaborators/([^/]+)/permission', ' '.join(sys.argv))\n"
                       "actor = m.group(1) if m else ''\n"
-                      "if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?', actor): sys.exit(1)\n"
+                      "if not re.fullmatch(r'(?=[A-Za-z0-9-]{1,39}(?:\\[bot\\])?\\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\\[bot\\])?', actor): sys.exit(1)\n"
                       "print(os.environ.get('FAKE_GH_PERMISSION') or ('admin' if actor == 'boss' else 'write'))\n")
         gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
@@ -516,8 +516,8 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertEqual(len([ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]), 1, p.stderr)
 
     def test_model_and_selection_file_newlines_cannot_forge_summary_or_stdout(self):
-        # F-1: model/selection_file values must be escaped in the job
-        # summary Provider line and the 'selected ...' stdout line.
+        # F-1: model/selection_file values are flattened to one line in the job
+        # summary Provider line and the 'selected ...' stdout line (no %-escaping there).
         fd, summary_path = tempfile.mkstemp(suffix=".md")
         os.close(fd)
         try:
@@ -528,8 +528,10 @@ class AdminGateTrustTests(unittest.TestCase):
             summary = Path(summary_path).read_text()
             self.assertNotIn("\n::error::forged", p.stdout)
             self.assertNotIn("\n::error::forged", summary)
-            self.assertIn("%0A", p.stdout)
-            self.assertIn("%0A", summary)
+            self.assertNotIn("%0A", p.stdout)
+            self.assertNotIn("%0A", summary)
+            self.assertIn("evil ::error::forged", p.stdout)
+            self.assertIn("evil ::error::forged", summary)
         finally:
             Path(summary_path).unlink(missing_ok=True)
         sel = str(Path(tempfile.gettempdir()) / "ps-sel-\n::error::forged.json")
@@ -538,7 +540,7 @@ class AdminGateTrustTests(unittest.TestCase):
                                "SELECTION_FILE": sel})
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertNotIn("\n::error::forged", p.stdout)
-            self.assertIn("%0A", p.stdout)
+            self.assertIn("ps-sel- ::error::forged.json", p.stdout)
         finally:
             Path(sel).unlink(missing_ok=True)
 
@@ -551,6 +553,20 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertIn("%0A", p.stderr)
         error_lines = [ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]
         self.assertEqual(len(error_lines), 1, p.stderr)
+
+    def test_force_provider_error_lists_providers_plainly(self):
+        # F-2: the allowed-provider list reads as a plain comma list, not a Python repr.
+        p, _ = run_select({"FORCE_PROVIDER": "nope"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("force_provider must be one of muse, qwen, openrouter", p.stderr)
+        self.assertNotIn("['", p.stderr)
+
+    def test_actor_with_consecutive_hyphens_is_not_a_login(self):
+        # F-3: GitHub logins have no consecutive hyphen; the admin gate refuses it before gh is asked.
+        p, _ = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "a--b",
+                           "GITHUB_ACTOR": "a--b", "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("invalid actor login", p.stderr)
 
 
 class SetupCoreGuardTests(unittest.TestCase):
