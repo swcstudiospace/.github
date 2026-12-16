@@ -28,6 +28,7 @@ runs:
   using: composite
   steps:
     - name: Validate inputs
+      id: validate
       shell: bash
       env:
         CORE_REPO: ${{ inputs.repository }}
@@ -42,19 +43,23 @@ runs:
         [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
         [[ "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core path must be the dedicated '.org-core' directory inside the workspace, got '$CORE_PATH'." >&2; exit 1; }
         if [ -e "$CORE_PATH" ] || [ -L "$CORE_PATH" ]; then echo "::error::setup-core path '$CORE_PATH' already exists; refusing to check out over existing workspace contents." >&2; exit 1; fi
+        # Publish only the validated values; downstream steps consume
+        # these outputs, never the raw inputs, so reordering or reusing
+        # a later step cannot bypass this validation (empty if skipped).
+        { echo "repository=$CORE_REPO"; echo "ref=$CORE_REF"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
     - name: Check out Core
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        repository: ${{ inputs.repository }}
-        ref: ${{ inputs.ref }}
+        repository: ${{ steps.validate.outputs.repository }}
+        ref: ${{ steps.validate.outputs.ref }}
         token: ${{ inputs.token || github.token }}
-        path: ${{ inputs.path }}
+        path: ${{ steps.validate.outputs.path }}
         persist-credentials: false
     - name: Prove Core entry points run
       id: check
       shell: bash
       env:
-        CORE_PATH: ${{ inputs.path }}
+        CORE_PATH: ${{ steps.validate.outputs.path }}
       run: |
         set -euo pipefail
         for f in omp-plugin/registry/tools.json omp-plugin/scripts/runner.py omp-plugin/scripts/memory_bridge.py omp-plugin/scripts/ralph_milestone.py; do

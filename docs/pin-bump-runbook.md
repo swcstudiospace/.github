@@ -1,8 +1,8 @@
 # Pin bump runbook
 
-Every third-party `uses:` in `.github/`, `actions/` and `workflow-templates/` is pinned to a full commit SHA (grep, 2026-12-15). The enforcing check is `tools/policy-checks/check_action_pins.py`; this change did not run it. Caller templates in `workflow-templates/` name the org's reusable workflows with the placeholder `@REPLACE-WITH-ORG-CI-RELEASE-SHA`. Adopters substitute the org CI release SHA.
+Every third-party `uses:` in `.github/`, `actions/` and `workflow-templates/` is pinned to a full commit SHA (grep, 2026-12-15). The enforcing check is `tools/policy-checks/check_action_pins.py`; run it on any change that adds or bumps a pin (Procedure step 4) — do not merge on an annotated-pin table alone. Caller templates in `workflow-templates/` name the org's reusable workflows with the placeholder `@REPLACE-WITH-ORG-CI-RELEASE-SHA`. Adopters substitute the org CI release SHA.
 
-This change bumped no pin.
+This change added one new pin — `actions/checkout` in `actions/setup-core` (full SHA, `# v7.0.1` annotation, row below) — and bumped no existing pin. Known annotation gaps remain on existing pins (`setup-python` ×3, `setup-dotnet`, `upload-artifact`); annotate them on their next bump.
 
 ## Current pins
 

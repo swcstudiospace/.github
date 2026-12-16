@@ -121,7 +121,7 @@ def main():
         "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
         "muse_http_status", "qwen_http_status", "openrouter_http_status",
         "muse_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
-        "muse_usage_command", "payload_size_bytes", "payload_channel", "provider_order"]}
+        "muse_usage_command", "payload_size_bytes", "payload_channel"]}
     # E2BIG observability: when the caller knows the review payload's size
     # and delivery channel (file/stdin/argv), every attempt's evidence and
     # the selection file record them, so a size incident is visible in the
@@ -153,10 +153,13 @@ def main():
     # GitHub context fallbacks for actor/repository.
     cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
+    # Single source for provider_order: cfg carries the raw env value
+    # (None when unset) so unset (-> default order) stays distinguishable
+    # from explicitly set-but-empty ("" -> configuration error, exit 2);
+    # the value resolved below is the cfg value, never a second env read.
+    cfg["provider_order"] = os.environ.get("PROVIDER_ORDER")
     try:
-        # os.environ.get distinguishes unset (None -> default order) from
-        # explicitly set-but-empty ("" -> configuration error, exit 2).
-        order = resolve_order(os.environ.get("PROVIDER_ORDER"))
+        order = resolve_order(cfg["provider_order"])
     except ValueError as exc:
         print(f"::error::provider-select: {exc}", file=sys.stderr)
         return 2
@@ -190,16 +193,40 @@ def main():
               f"selection written to {selection_file}")
         return data
 
+    # Any deviation from the default order -- a reorder (including a
+    # muse-first reorder such as muse,openrouter,qwen) or a trim
+    # (including muse-first trims such as muse,openrouter or muse alone)
+    # -- would otherwise be an ungated equivalent of force_provider: it
+    # can skip a stronger tier on exhaustion and select a weaker one
+    # with no admin approval. Deviating from the default hierarchy
+    # therefore requires the same repo-admin gate as force_provider.
+    # This gate runs BEFORE forced handling, so a forced run with a
+    # non-default order is evaluated and logged here (not skipped by
+    # the forced fast path), and its result is reused below.
+    order_gate_detail = None
+    if order != DEFAULT_ORDER.split(","):
+        ok, detail = check_admin(cfg)
+        if not ok:
+            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default hierarchy '{DEFAULT_ORDER}'; "
+                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {detail}).", file=sys.stderr)
+            return 2
+        order_gate_detail = detail
+        print(f"::notice::provider-select: non-default provider_order '{','.join(order)}' "
+              f"approved by repo admin ({detail}).")
+
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
         if forced not in order:
             print(f"::error::force_provider must be one of {order}, got '{forced}'.", file=sys.stderr)
             return 2
-        ok, detail = check_admin(cfg)
-        if not ok:
-            print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
-                  "Only a repository admin may force a provider.", file=sys.stderr)
-            return 2
+        if order_gate_detail is not None:
+            detail = order_gate_detail
+        else:
+            ok, detail = check_admin(cfg)
+            if not ok:
+                print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
+                      "Only a repository admin may force a provider.", file=sys.stderr)
+                return 2
         override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
         print(f"::notice::provider-select OVERRIDE: force_provider={forced} used by actor "
               f"{cfg['actor']} (repo-admin gate passed: {detail}). This run is an override run.")
@@ -207,23 +234,6 @@ def main():
                                 "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")
         return 0
-
-    # Any deviation from the default order -- a reorder (including a
-    # muse-first reorder such as muse,openrouter,qwen) or a trim
-    # (including muse-first trims such as muse,openrouter or muse alone)
-    # -- would otherwise be an ungated equivalent of force_provider: it
-    # can skip a stronger tier on exhaustion and select a weaker one
-    # with no admin approval. Deviating from the default hierarchy
-    # therefore requires the same repo-admin gate as force_provider
-    # (which, above, has already passed when forced is set).
-    if order != DEFAULT_ORDER.split(","):
-        ok, detail = check_admin(cfg)
-        if not ok:
-            print(f"::error::provider-select: provider_order '{','.join(order)}' deviates from the default hierarchy '{DEFAULT_ORDER}'; "
-                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {detail}).", file=sys.stderr)
-            return 2
-        print(f"::notice::provider-select: non-default provider_order '{','.join(order)}' "
-              f"approved by repo admin ({detail}).")
 
     for idx, provider in enumerate(order):
         attempt = 0

@@ -246,6 +246,20 @@ class ProviderOrderTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIsNone(d)
 
+    def test_forced_nondefault_order_gate_is_evaluated_and_logged(self):
+        # F-2: forced + non-default order must hit the order-deviation
+        # gate (before the forced fast path), not bypass it silently.
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "FORCE_PROVIDER": "qwen",
+                           "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("provider_order 'qwen,muse' deviates", p.stderr)
+        self.assertIsNone(d)
+        p, d = run_select({"PROVIDER_ORDER": "qwen,muse", "FORCE_PROVIDER": "qwen",
+                           "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("non-default provider_order 'qwen,muse' approved by repo admin", p.stdout)
+        self.assertTrue(d["override"]["used"])
+
     def test_forced_provider_must_be_in_order(self):
         p, d = run_select({"PROVIDER_ORDER": "muse,qwen", "FORCE_PROVIDER": "openrouter",
                            "ACTOR_PERMISSION": "admin", "ACTOR": "boss"})
