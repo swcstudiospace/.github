@@ -1,3 +1,23 @@
+# Current status — synced 2026-12-17 (takeover write-back)
+
+> This section supersedes the stale packet below where they conflict. The packet below is retained as the historical ship record for the expansion phase.
+
+## Landed record
+
+- **Q9 provider-select dedupe — MERGED**: PR #53 merged as `dd136c8` at genuine driver-computed 5/5 + green CI. The in-repo `.github/actions/provider-select/` mirror and `tools/policy-checks/check_provider_select_sync.py` were removed; source of truth is the single provider-select implementation.
+- **PR #52 — MERGED under owner exception**: merged as `237d629` (report-only zizmor/gitleaks on same-repo PRs, H-D), driver 4/5 — **no 5/5 claimed**; the owner exception was Ove's explicit ruling, recorded on the PR.
+- **Current main**: `237d629` (PR #52 merge, on top of `dd136c8` PR #53).
+- **Wave 6 Sandchest (SPE-47685) — INSTALLED + SSL LIVE 2026-12-17**: Sandchest installed on the VPS at `/opt/sandchest` (pinned commit `2489af0`), containers web+postgres healthy on `127.0.0.1:3000`. Cloudflare DNS for `sandchest.swcstudio.space` resolves (proxied, 172.67.209.85 / 104.21.58.224). Let's Encrypt cert issued 2026-12-17 (expires 2027-03-16, issuer Let's Encrypt YE2), pending SSL vhost installed, `nginx -t` exit 0, reload done. Public verification: `https://sandchest.swcstudio.space/api/health` → 200 `{"ok":true}`; `https://sandchest.swcstudio.space/setup` → 200, service in setup mode awaiting GitHub App creation.
+- **Wave 6 remaining owner action (only one)**: Ove's GitHub App setup click — retrieve the one-time link on the VPS with `cd /opt/sandchest/docker && docker compose logs web | grep setup`. Wave 6 / SPE-47685 stays **In Progress** until that click.
+
+## Open items
+
+- **Detections merges are Ove's (human-merge-only)**: detections PR #5 (Wave 5 packs, fully green) and seed PRs #1/#2 remain open awaiting his merge clicks.
+- **Dependabot PRs #45–#47**: reruns failed closed — no review credentials available to any hierarchy leg in the rerun context; the credential-path fix is owned by P-SPE-21, not this programme. No new scores, nothing merged.
+- **Wave 7 closeout** remains after Wave 6 completes.
+- PR #52/#53 state: both merged (see above); no open Code Actions PRs from those waves.
+
+---
 # Handoff packet — Code Actions Expansion (execute host-side)
 
 > Status 2026-12-15: read `.planning/SHIP-STATUS.md` first. It supersedes the Step 0 O5 instruction (replaced by the ls-remote check there) and adds the staging exclusions. Shared-file toolkit hunks were reverted from the working tree.
