@@ -6,7 +6,7 @@ extracted and run under bash: a ref carrying an embedded or trailing
 newline must be rejected before it can be written to $GITHUB_OUTPUT
 (bash regex `$` matches before a newline, so the 40-hex check alone
 lets a forged `repository=` line through), and the Guard must
-re-check the swcstudiospace/core allowlist.
+re-check the swcstudiospace/gsd-pstack allowlist.
 
 Run: python3 -m unittest discover -s actions/setup-core/tests -v
 """
@@ -51,7 +51,7 @@ GUARD = extract_run_block("Guard validated outputs")
 
 
 class ValidateTests(unittest.TestCase):
-    def validate(self, ref, repo="swcstudiospace/core"):
+    def validate(self, ref, repo="swcstudiospace/gsd-pstack"):
         return run_block(VALIDATE, {
             "CORE_REPO": repo,
             "CORE_REF": ref,
@@ -69,19 +69,19 @@ class ValidateTests(unittest.TestCase):
         self.assertNotIn("ref=", published)
 
     def test_repository_newline_rejected_and_case_normalized(self):
-        proc, published = self.validate(VALID_REF, repo="swcstudiospace/core\nref=attacker")
+        proc, published = self.validate(VALID_REF, repo="swcstudiospace/gsd-pstack\nref=attacker")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("attacker", published)
         proc, published = self.validate(VALID_REF, repo="SWCSTUDIOSPACE/CORE")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("repository=swcstudiospace/core\n", published)
+        self.assertIn("repository=swcstudiospace/gsd-pstack\n", published)
 
     def test_clean_ref_published_lowercased(self):
         proc, published = self.validate(VALID_REF)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(
             published,
-            "repository=swcstudiospace/core\n"
+            "repository=swcstudiospace/gsd-pstack\n"
             f"ref={'a' * 40}\n"
             "path=.org-core\n",
         )
@@ -100,11 +100,11 @@ class GuardTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_ref_with_newline_rejected(self):
-        proc = self.guard("swcstudiospace/core", "a" * 40 + "\nrepository=attacker/evil")
+        proc = self.guard("swcstudiospace/gsd-pstack", "a" * 40 + "\nrepository=attacker/evil")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_valid_outputs_accepted(self):
-        proc = self.guard("swcstudiospace/core", "a" * 40)
+        proc = self.guard("swcstudiospace/gsd-pstack", "a" * 40)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
