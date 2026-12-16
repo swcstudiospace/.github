@@ -115,10 +115,10 @@ def check_admin(cfg):
                             "--jq", ".permission"], capture_output=True, text=True, timeout=30)
         perm = (p.stdout or "").strip()
         if p.returncode != 0:
-            return False, f"gh api collaborator permission for {actor} on {repo} unavailable (exit {p.returncode})"
-        return perm == "admin", f"gh api collaborator permission for {actor} on {repo} = {perm or 'unavailable'}"
+            return False, f"gh api collaborator permission for {escape_workflow_value(actor)} on {escape_workflow_value(repo)} unavailable (exit {p.returncode})"
+        return perm == "admin", f"gh api collaborator permission for {escape_workflow_value(actor)} on {escape_workflow_value(repo)} = {escape_workflow_value(perm or 'unavailable')}"
     except Exception as exc:
-        return False, f"admin check failed: {exc}"
+        return False, f"admin check failed: {escape_workflow_value(exc)}"
 
 
 def main():
@@ -157,10 +157,11 @@ def main():
                 out["payload_channel"] = payload["channel"]
             return out
         return entry
-    # Trusted GitHub context wins for actor: GITHUB_ACTOR is set by the
-    # runner to the triggering actor, so a caller-supplied ACTOR value
-    # naming another (e.g. admin) user can never pass the admin gate.
-    cfg["actor"] = env("GITHUB_ACTOR") or cfg["actor"]
+    # Composite-wired ACTOR (${{ github.actor }}) wins: GITHUB_ACTOR is a
+    # mutable env var a workflow/job env or earlier step can set, so it
+    # must never override the wired value. It is only a fallback for
+    # direct script use where ACTOR is unset/empty.
+    cfg["actor"] = cfg["actor"] or env("GITHUB_ACTOR")
     cfg["repository"] = cfg["repository"] or env("GITHUB_REPOSITORY")
     # Single source for provider_order: cfg carries the raw env value
     # (None when unset) so unset (-> default order) stays distinguishable
@@ -182,7 +183,7 @@ def main():
                 "reason": reason, "evidence": evidence, "override": override,
                 **({"payload": payload} if payload else {}),
                 "run_id": env("GITHUB_RUN_ID"), "run_attempt": env("GITHUB_RUN_ATTEMPT"),
-                "repository": cfg["repository"], "actor": cfg["actor"],
+                "repository": cfg["repository"], "actor": escape_workflow_value(cfg["actor"]),
                 "schema": "provider-selection/v1"}
         Path(selection_file).write_text(json.dumps(data, indent=2) + "\n")
         out = env("GITHUB_OUTPUT")
@@ -196,7 +197,7 @@ def main():
             with open(summary, "a") as fh:
                 fh.write(f"## Provider selection\n\n- Provider: **{provider}** ({models.get(provider,'')})\n"
                          f"- Reason: `{reason}`\n- Override used: {override['used']}"
-                         + (f" (force_provider={override.get('forced_provider')}, actor={cfg['actor']})" if override["used"] else "")
+                         + (f" (force_provider={escape_workflow_value(override.get('forced_provider'))}, actor={escape_workflow_value(cfg['actor'])})" if override["used"] else "")
                          + "\n- Evidence: " + json.dumps(evidence) + "\n")
         print(f"provider-select: selected {provider} ({models.get(provider,'')}); reason={reason}; "
               f"selection written to {selection_file}")
@@ -217,11 +218,11 @@ def main():
         ok, detail = check_admin(cfg)
         if not ok:
             print(f"::error::provider-select: provider_order '{escape_workflow_value(','.join(order))}' deviates from the default hierarchy '{escape_workflow_value(DEFAULT_ORDER)}'; "
-                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {escape_workflow_value(detail)}).", file=sys.stderr)
+                  f"only a repository admin may reorder or trim the default hierarchy (repo-admin gate failed: {detail}).", file=sys.stderr)
             return 2
         order_gate_detail = detail
         print(f"::notice::provider-select: non-default provider_order '{escape_workflow_value(','.join(order))}' "
-              f"approved by repo admin ({escape_workflow_value(detail)}).")
+              f"approved by repo admin ({detail}).")
 
     forced = (cfg.get("force_provider") or "").strip().lower()
     if forced:
@@ -233,12 +234,12 @@ def main():
         else:
             ok, detail = check_admin(cfg)
             if not ok:
-                print(f"::error::force_provider refused: repo-admin gate failed ({escape_workflow_value(detail)}). "
+                print(f"::error::force_provider refused: repo-admin gate failed ({detail}). "
                       "Only a repository admin may force a provider.", file=sys.stderr)
                 return 2
-        override = {"used": True, "forced_provider": forced, "actor": cfg["actor"], "gate": detail}
+        override = {"used": True, "forced_provider": forced, "actor": escape_workflow_value(cfg["actor"]), "gate": detail}
         print(f"::notice::provider-select OVERRIDE: force_provider={escape_workflow_value(forced)} used by actor "
-              f"{escape_workflow_value(cfg['actor'])} (repo-admin gate passed: {escape_workflow_value(detail)}). This run is an override run.")
+              f"{escape_workflow_value(cfg['actor'])} (repo-admin gate passed: {detail}). This run is an override run.")
         evidence.append(enrich({"provider": forced, "classification": "forced-override",
                                 "matched_pattern": "force_provider input", "evidence_excerpt": detail}))
         write_selection(forced, "forced-override")

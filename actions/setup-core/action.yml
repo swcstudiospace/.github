@@ -47,6 +47,18 @@ runs:
         # these outputs, never the raw inputs, so reordering or reusing
         # a later step cannot bypass this validation (empty if skipped).
         { echo "repository=$CORE_REPO"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
+    - name: Guard validated outputs
+      shell: bash
+      env:
+        CORE_REPO: ${{ steps.validate.outputs.repository }}
+        CORE_REF: ${{ steps.validate.outputs.ref }}
+        CORE_PATH: ${{ steps.validate.outputs.path }}
+      run: |
+        set -euo pipefail
+        # Fail closed if validate was skipped/lost its outputs: checkout
+        # with an empty path would clean the workspace root.
+        [[ -n "$CORE_REPO" && -n "$CORE_REF" && "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core: validated outputs are empty or unexpected; refusing to check out into the workspace root." >&2; exit 1; }
+        [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core: validated ref is not a full 40-hex commit SHA; refusing to check out." >&2; exit 1; }
     - name: Check out Core
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

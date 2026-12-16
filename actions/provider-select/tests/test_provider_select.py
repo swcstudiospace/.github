@@ -310,17 +310,34 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIsNone(d)
 
-    def test_github_actor_wins_over_caller_supplied_actor(self):
-        # F-2: naming an admin in ACTOR must not pass when the trusted
-        # GITHUB_ACTOR is not an admin (fake gh: boss=admin, else write).
-        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
-                           "GITHUB_ACTOR": "someone"})
+    def test_composite_actor_wins_over_github_actor_env(self):
+        # F-1: ACTOR (composite ${{ github.actor }}) wins over the mutable
+        # GITHUB_ACTOR env var; job-level GITHUB_ACTOR=<admin> must not
+        # pass a non-admin ACTOR, nor block an admin ACTOR (boss=admin).
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "someone",
+                           "GITHUB_ACTOR": "boss"})
         self.assertEqual(p.returncode, 2)
         self.assertIsNone(d)
-        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "someone",
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss",
+                           "GITHUB_ACTOR": "someone"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(d["override"]["used"])
+        # Direct script use: empty ACTOR falls back to GITHUB_ACTOR.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "",
                            "GITHUB_ACTOR": "boss"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(d["override"]["used"])
+
+    def test_admin_gate_detail_is_escaped_at_creation(self):
+        # F-4: detail stored in override/evidence must be single-line
+        # escaped at creation, not only at ::notice:: print sites.
+        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "boss\n::error::forged",
+                           "FAKE_GH_PERMISSION": "admin"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("\n", d["override"]["gate"])
+        self.assertIn("%0A", d["override"]["gate"])
+        self.assertNotIn("\n", d["evidence"][0]["evidence_excerpt"])
+        self.assertNotIn("\n::error::forged", p.stdout)
 
     def test_forced_and_actor_newlines_cannot_forge_workflow_command(self):
         # F-3: raw forced/actor values must not break out of ::error:: lines.
@@ -343,6 +360,23 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertIn("%0A", p.stderr)
         error_lines = [ln for ln in p.stderr.splitlines() if ln.startswith("::error::")]
         self.assertEqual(len(error_lines), 1, p.stderr)
+
+
+class SetupCoreGuardTests(unittest.TestCase):
+    def test_checkout_guarded_against_empty_validated_outputs(self):
+        # F-2: checkout with empty validate outputs would clean the
+        # workspace root; a guard step must fail before checkout.
+        candidates = [ACTION.parent / "setup-core" / "action.yml",
+                      ACTION.parent.parent.parent / "actions" / "setup-core" / "action.yml"]
+        path = next((p for p in candidates if p.exists()), None)
+        self.assertIsNotNone(path, candidates)
+        yml = path.read_text()
+        guard, checkout = yml.index("Guard validated outputs"), yml.index("Check out Core")
+        self.assertLess(guard, checkout)
+        block = yml[guard:checkout]
+        self.assertIn('-n "$CORE_REPO"', block)
+        self.assertIn('-n "$CORE_REF"', block)
+        self.assertIn('"$CORE_PATH" == ".org-core"', block)
 
 
 class CompositeWiringTests(unittest.TestCase):
