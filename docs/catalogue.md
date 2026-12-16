@@ -111,7 +111,7 @@ same logic; org workflows that check out `./.org-ci` use these, as they use
 | — | Install Omp CLI | `actions/install-omp-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; installer has no version pin — optional expected-version check fails closed on mismatch) |
 | — | Qwen auth (soft-fail) | `actions/qwen-auth/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; empty secret is a no-op note so Muse-only runs never break, malformed bundles fail closed) |
 | — | Provider select (exhaustion-only, `provider_order`) | `actions/provider-select/action.yml` | composite step (review template) | C probes · D selects | built | unit-proven by `provider-select-tests.yml`; `provider_order` tests static until that workflow runs on the PR |
-| — | Setup Core (gsd-pstack) | `actions/setup-core/action.yml` (staged in `.gsd/` until the host moves it) | composite step (org workflows) | D only | built, pending host move | static-proven; first run is in the ship packet |
+| — | Setup Core (gsd-pstack) | `actions/setup-core/action.yml` | composite step (org workflows) | D only | built | static-proven; first run is in the ship packet |
 
 ---
 

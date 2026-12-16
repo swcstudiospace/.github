@@ -17,7 +17,7 @@ inputs:
     required: false
     default: ""
   path:
-    description: "Checkout path relative to the workspace. Must not be absolute or contain '..'."
+    description: "Checkout path relative to the workspace. Must not be absolute, contain '..', or contain control characters."
     required: false
     default: ".org-core"
 outputs:
@@ -37,6 +37,7 @@ runs:
         set -euo pipefail
         [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name, got '$CORE_REPO'." >&2; exit 1; }
         [[ "$CORE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA, got '$CORE_REF'." >&2; exit 1; }
+        [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
         case "$CORE_PATH" in
           ""|/*|*..*) echo "::error::setup-core path must be a relative path inside the workspace, got '$CORE_PATH'." >&2; exit 1 ;;
         esac
@@ -61,6 +62,7 @@ runs:
             exit 1
           fi
         done
+        python3 "$CORE_PATH/omp-plugin/scripts/runner.py" --help > /dev/null
         python3 "$CORE_PATH/omp-plugin/scripts/memory_bridge.py" --help > /dev/null
         python3 "$CORE_PATH/omp-plugin/scripts/ralph_milestone.py" --help > /dev/null
         echo "path=$CORE_PATH" >> "$GITHUB_OUTPUT"

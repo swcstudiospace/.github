@@ -5,7 +5,7 @@ Hierarchy (strict, never parallel): muse -> qwen -> openrouter by default; the p
 Only a `usage-exhausted` classification advances the hierarchy. Every
 other failure class is retried once (after `backoff_seconds`) and then
 fails loudly (exit 2) -- it never silently downgrades to a weaker
-provider. If all three providers are usage-exhausted, selection fails
+provider. If all configured providers are usage-exhausted, selection fails
 closed (exit 3): no provider is selected and no review may run.
 
 Probes
@@ -207,7 +207,7 @@ def main():
             if cls == "usage-exhausted":
                 if idx == len(order) - 1:
                     write_selection("", "all-providers-usage-exhausted")
-                    print("::error::provider-select: all three providers are usage-exhausted; "
+                    print(f"::error::provider-select: all configured providers ({', '.join(order)}) are usage-exhausted; "
                           "failing closed -- no review will run and nothing merges.", file=sys.stderr)
                     return 3
                 print(f"provider-select: {provider} usage-exhausted; advancing to {order[idx + 1]}.")

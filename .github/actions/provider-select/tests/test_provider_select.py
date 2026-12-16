@@ -206,6 +206,9 @@ class ProviderOrderTests(unittest.TestCase):
         p, d = run_select({"PROVIDER_ORDER": "muse", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertEqual(d["reason"], "all-providers-usage-exhausted")
+        # F-1: message names the configured hierarchy, not a hard-coded three.
+        self.assertIn("all configured providers (muse)", p.stderr)
+        self.assertNotIn("all three providers", p.stderr)
 
     def test_unknown_provider_is_a_configuration_error(self):
         p, d = run_select({"PROVIDER_ORDER": "muse,gemini"})

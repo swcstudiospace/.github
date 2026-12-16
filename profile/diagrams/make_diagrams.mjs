@@ -118,7 +118,7 @@ function providerHierarchy() {
   d.link([[470, 168], [500, 168]], { tone: 'sky', label: 'exhausted', lx: 458, ly: 112 });
   d.link([[720, 168], [750, 168]], { tone: 'sky', label: 'exhausted', lx: 708, ly: 112 });
   d.card(M, 268, 190, 84, { title: 'Selection file', lines: ['provider-selection.json', 'written before review'], tone: 'green' });
-  d.card(250, 268, 220, 84, { title: 'Retry once, then stop', lines: ['auth \u00b7 subscription \u00b7 outage', 'outage \u00b7 malformed \u2192 exit 2'], tone: 'amber' });
+  d.card(250, 268, 220, 84, { title: 'Retry once, then stop', lines: ['auth \u00b7 subscription \u00b7 outage', 'malformed \u2192 exit 2'], tone: 'amber' });
   d.card(500, 268, 220, 84, { title: 'Unknown output', lines: ['\u2192 malformed-output', 'never usage-exhausted'], tone: 'slate' });
   d.card(750, 268, 226, 84, { title: 'All three exhausted', lines: ['exit 3 \u00b7 no review runs', 'nothing merges'], tone: 'rose' });
   d.link([[119, 216], [119, 268]], { tone: 'green', label: 'ok at any tier', lx: 130, ly: 246 });

@@ -1,0 +1,349 @@
+{
+  "briefHash": "226ab1c485a3fc265022a567cd2f75e308af0f5da9809c262d1145ff7c63214c",
+  "verdict": {
+    "briefHash": "226ab1c485a3fc265022a567cd2f75e308af0f5da9809c262d1145ff7c63214c",
+    "repo": "swcstudiospace/.github",
+    "pr": 51,
+    "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+    "round": 1,
+    "score": {
+      "score": 2,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'all three providers are usage-exhausted' (e.g. provider_order=muse), misstating ho",
+        "body": "select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'all three providers are usage-exhausted' (e.g. provider_order=muse), misstating how many providers were checked; the message should derive from the configured order.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEFAULT_ORDER)`, and empty comma segments such as 'muse,,qwen' are dropped, instead",
+        "body": "select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEFAULT_ORDER)`, and empty comma segments such as 'muse,,qwen' are dropped, instead of exiting 2 for invalid values as documented in action.yml and the README; distinguish unset from empty/malformed input.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "actions/provider-select/select_provider.py"
+        },
+        "title": "provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin check, bypassing the existing admin gate on force_provider and allowing the 5/5 revi",
+        "body": "provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin check, bypassing the existing admin gate on force_provider and allowing the 5/5 review gate to be downgraded to the weakest/no-preflight provider.\n\nChain: 1) An actor able to influence the caller workflow's provider_order input (e.g. a workflow_dispatch/reusable-workflow input, or a PR editing the caller) sets provider_order=openrouter (or qwen). 2) resolve_order() only checks the value is a duplicate-free subset of known providers; unlike force_provider there is no check_admin() call. 3) The loop starts at idx 0, and per the PR's own docs/tests Qwen has no preflight and OpenRouter is only tentatively available, so that provider is written as available/selected without muse ever being probed. 4) The review then runs on the free/weakest model, invoked via Omp whose installer the PR's pin-bump runbook flags as an unpinned curl|sh download, in the privileged review job. 5) An attacker PR whose payload prompt-injects or simply overpowers the weaker reviewer can obtain a genuine-looking 5/5 and auto-merge, an outcome the fixed muse-first hierarchy plus admin-only forcing previously prevented.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same file: force_provider still requires check_admin(), and test_order_reorders_hierarchy proves a reordered first provider (qwen) is selected as 'available' with no admin involvement; architecture docs independently state Qwen has no reliable preflight and OpenRouter is tentatively available without a probe.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/.github",
+        "pr": 51,
+        "headSha": "530edf8f9c388498f45dcdbaae0ebf5989202885",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "actions/setup-core/action.yml"
+        },
+        "title": "setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its syntactic pin validation does not establish trust in the executed scripts.",
+        "body": "setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its syntactic pin validation does not establish trust in the executed scripts.\n\nChain: 1) A caller workflow (or a PR/dispatch able to alter its inputs) supplies repository=<attacker>/<repo> and ref=<40-hex SHA of attacker code>; both pass the owner/name regex and 40-hex checks, which validate shape only. 2) actions/checkout fetches that tree into the workspace. 3) The 'Prove Core entry points run' step unconditionally executes python3 $CORE_PATH/omp-plugin/scripts/memory_bridge.py and ralph_milestone.py (--help still runs top-level code) as the job user. 4) Malicious scripts can tamper with workspace files, the checked-out Core tree, or outputs consumed by later review/fix/commit steps in the same job, persisting beyond the step despite persist-credentials:false, and can attack the privileged GITHUB_TOKEN/credentials available to later steps in that job to forge reviews or land a backdoored change.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the action defines no default or allowlist for repository/ref (both required, caller-supplied) and a token fallback to github.token, while the final step executes two checked-out Python entry points unconditionally; shape-only regex/hex validation is the sole gate between input and code execution.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "8 parts across 45 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.75"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 0 match(es) on added lines (38 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/.github/.github (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797421557457,
+    "signature": "dc457bc5b50538de438de41effd57f8e506aed47231733884ba3e59c9d4c3ba3"
+  },
+  "panelScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 5,
+    "openNits": 2,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (38 file(s) scanned, engine pinned-download)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "actions/provider-select/select_provider.py|security|provider_order is functionally an unauthenticated force_provider: placing a provider first selects it with no admin chec",
+      "actions/setup-core/action.yml|security|setup-core executes code from a fully caller-chosen repository at a caller-chosen SHA with no owner allowlist, so its sy",
+      "|correctness|select_provider.py resolve_order: an explicit empty provider_order silently falls back to DEFAULT_ORDER via `(raw or DEF",
+      "|correctness|select_provider.py: when provider_order trims the hierarchy, exhaustion of the last configured provider still prints 'al"
+    ],
+    "incumbentOnly": [
+      "actions/provider-select/select_provider.py|correctness|The all-providers-exhausted error still hard-codes 'all three providers' even when provider_order trims the hierarchy to",
+      "actions/provider-select/select_provider.py|security|provider_order is an ungated equivalent of the privileged force_provider override: reordering qwen/openrouter first sele",
+      "actions/setup-core/action.yml|security|Validation at lines 40-42 only rejects empty, absolute, and '..' paths. A path containing a newline or other control cha",
+      "actions/setup-core/action.yml|test-quality|runner.py is only existence-checked (lines 58-63); the prove step executes only memory_bridge.py and ralph_milestone.py ",
+      "docs/catalogue.md|pattern-consistency|The setup-core row says the action is 'staged in .gsd/ until the host moves it', but this PR adds it at actions/setup-co",
+      "docs/pin-bump-runbook.md|correctness|States the docs/three-bot-review.md '| bash' vs '| sh -s --' drift 'is fixed in the same change', but docs/three-bot-rev",
+      "profile/diagrams/make_diagrams.mjs|correctness|The providerHierarchy retry card lines read 'auth · subscription · outage' followed by 'outage · malformed → exit 2', du"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/.github-51-530edf8f9c38",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
