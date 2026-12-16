@@ -62,3 +62,10 @@ O3 settings baseline adoption §14.5 (report-only stands) ·
 O4 detections visibility · O5 PR #49 collision check. Post-ship
 trains: driver+REF bumps, detections D1/D2, org rollout wave (§5b.5).
 Milestone audit/complete/cleanup only after ship + trains recorded.
+
+## U4 flip evidence (2026-12-16, PR #50)
+
+- Report 8/8 on a real runner: run 49782816049 (`pull_request`).
+- Enforce dispatch green on the PR head: run 49784302403.
+- Flip commit: `validate.yml` job `Red Team` runs `--mode enforce`; template default `enforce`.
+- **Enforcing job, not yet required:** the admin adds `Red Team` to branch protection after merge (O2).

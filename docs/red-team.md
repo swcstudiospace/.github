@@ -75,10 +75,10 @@ run, by design (U3).
 
 ## L1 → L2 flip criteria (U4: inside the ship PR, in this order)
 
-- [ ] First CI runs on the ship PR: report mode shows **8/8 CAUGHT**
+- [x] First CI runs on the ship PR: report mode shows **8/8 CAUGHT**
   on a real runner (replaces sandbox harness evidence).
-- [ ] `--mode enforce` dispatch green against the PR head.
-- [ ] Flip commit in the same PR: `validate.yml` job and
+- [x] `--mode enforce` dispatch green against the PR head (run 49784302403).
+- [x] Flip commit in the same PR: `validate.yml` job and
   `workflow-templates/red-team.yml` default switch to `enforce`;
   job renamed without `(report-only)` so the required-check name is
   final. PR rides the 5/5 gate again after the flip.
@@ -86,7 +86,7 @@ run, by design (U3).
   protection (exact list in the handoff packet, §5b) — until that
   admin step lands, enforce mode fails PRs visibly but is not yet a
   *required* check; say so plainly in STATE.
-- [ ] Owner sign-off (U4, recorded 2026-12-14) + flip evidence links
+- [x] Owner sign-off (U4, recorded 2026-12-14) + flip evidence links
   recorded in `.planning/STATE.md`.
 
 Any red enforce run from a real MISSED stops the flip: fix the

@@ -51,7 +51,7 @@ escalate to the session lane; adoption follows activity. "Split" =
 | 16 | Container & IaC Scan Triage | `.github/workflows/container-iac-scan-triage.yml` | Trivy/Checkov results | C assesses · D re-scan is the verdict | built (Wave 3b) | dispatch-proven (scratch Trivy fixture) |
 | 17 | Advisory Impact Analysis | `.github/workflows/advisory-impact-analysis.yml` | new advisory / audit failure | C analyses · D verifies | built (Wave 3b) | dispatch-proven (scratch: GHSA-m6qr-m48x-3xhh reachability analysis) |
 | 18 | Supply-Chain Pin Audit | `.github/workflows/supply-chain-pin-audit.yml` | monthly + workflow-file PRs | D only | built (Wave 3a) | dispatch-proven (scratch: clean scan + standing issue filed) |
-| 36 | Red Team CI/CD | `red-team.mjs` + `red-team.cases.json`, `.github/workflows/red-team.yml` | PRs touching CI/CD + weekly + dispatch | D only | built (expansion) | static-proven + detector-proven in sandbox (8/8); L1 report-only until U4 flip evidence in the ship PR |
+| 36 | Red Team CI/CD | `red-team.mjs` + `red-team.cases.json`, `.github/workflows/red-team.yml` | PRs touching CI/CD + weekly + dispatch | D only | built (expansion) | dispatch-proven (8/8 report and enforce on the PR head); enforcing since the U4 flip, required-check change pending admin (O2) |
 
 ## Compliance & policy
 

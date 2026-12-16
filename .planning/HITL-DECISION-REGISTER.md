@@ -27,3 +27,12 @@ Safe-assumption expiry: U1/U4 authorisations cover **this ship +
 activation train**; any new provider, active red-team technique, or
 gate weakening re-opens HITL. No gate may be weakened to reach green
 or 5/5 (standing law) — U4 changes timing, never standards.
+
+## Run 4 (2026-12-16) — ultrathink graph ut-09cb510bc3-290c2ec2 clarifications
+
+Settled from repo evidence and prior owner answers (no new question asked):
+
+- **q1 Scope:** this repo only (`swcstudiospace/.github`); milestones = Expansion (phases 1-6) and Toolkit (phases 7-10). Reaffirms U2.
+- **q2 Breaking changes:** none. The `provider_order` input defaults to the previous order (`muse,qwen,openrouter`); `setup-core` is new. Any future breaking change needs its own approval.
+- **q3 Plugin docs (default):** document what lives in this repo; link out the rest.
+- **q4 Merge (default):** evidence-linked PR checklist; self-merge through the Code Actions gate at genuine 5/5 + green CI (the owner's standing directive).
