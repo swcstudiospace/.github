@@ -92,3 +92,11 @@ run, by design (U3).
 Any red enforce run from a real MISSED stops the flip: fix the
 guard, never the case. (The former “≥7 days L1” criterion is
 superseded by U4; the evidence bars above are not.)
+
+## Fork PRs
+
+The `Red Team` job in `validate.yml` is skipped on fork PRs by the estate fork
+guard, and GitHub counts a skipped required check as passing. A fail-closed twin
+job (`red-team-fork-block`, same check name, no checkout, no secrets) fails on
+fork PRs so the required check cannot be satisfied by a fork. The hardening guard
+accepts that fork-only form (`tools/policy-checks/check_workflow_hardening.py`).

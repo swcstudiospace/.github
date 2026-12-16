@@ -21,7 +21,7 @@
 //     enforce (L2): exit 1 if any case is MISSED or the file is invalid.
 //   node red-team.mjs --check-yaml <file...>   structural YAML linter
 //   node red-team.mjs --emit-fixtures <dir>    materialise fixtures
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,10 +35,12 @@ function runBodies(t) {
   const lines = t.split("\n");
   const bodies = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(\s*)-?\s*run:(.*)$/);
+    const m = lines[i].match(/^(\s*)(-\s+)?run:(.*)$/);
     if (!m) continue;
-    const indent = m[1].length;
-    let body = m[2];
+    // Column of the `run` key itself: block content must be indented past it,
+    // so sibling keys of the same step (env:, with:) are not part of the body.
+    const indent = m[1].length + (m[2] ? m[2].length : 0);
+    let body = m[3];
     while (i + 1 < lines.length && (lines[i + 1].trim() === "" || lines[i + 1].match(/^\s*/)[0].length > indent)) body += "\n" + lines[++i];
     bodies.push(body);
   }
@@ -87,12 +89,12 @@ const DETECTORS = {
   broad_cache_restore: (t) => {
     if (!/actions\/cache@/.test(t)) return false;
     // Block form (restore-keys: | + indented lines) or inline (restore-keys: prefix-).
-    const m = t.match(/restore-keys:[ \t]*(?:\|[-+]?[ \t]*\n((?:[ \t]+\S.*\n?)+)|(\S[^\n]*))/);
-    if (!m) return false;
-    return (m[1] ?? m[2]).split("\n").some((l) => l.trim() !== "" && !/hashFiles/.test(l));
+    // Every restore-keys occurrence counts: one broad prefix is enough.
+    const re = /restore-keys:[ \t]*(?:\|[-+]?[ \t]*\n((?:[ \t]+\S.*\n?)+)|(\S[^\n]*))/g;
+    return [...t.matchAll(re)].some((m) => (m[1] ?? m[2]).split("\n").some((l) => l.trim() !== "" && !/hashFiles/.test(l)));
   },
   automerge_gate_abuse: (t) =>
-    /dependabot\[bot\]/.test(t) && /(pr merge[^\n]*--auto|enable-automerge|auto-merge)/i.test(t),
+    /dependabot|github\.actor/i.test(t) && /(pr merge[^\n]*--auto|enable-automerge|auto-merge)/i.test(t),
   sigma_evasion_pair: (t) => {
     const lit = t.match(/CommandLine\|contains:\s*'([^']+)'/);
     const ev = t.split("---EVASION---")[1] ?? "";
@@ -169,7 +171,8 @@ function checkYaml(files) {
       const ref = m[1];
       if (ref.startsWith("./") || ref.startsWith("../") || ref.includes("REPLACE-WITH-ORG-CI-RELEASE-SHA")) continue;
       const at = ref.lastIndexOf("@");
-      if (at === -1 || !SHA40.test(ref.slice(at + 1))) problems.push(`line ${n + 1}: mutable uses: ref ${ref}`);
+      const pinned = ref.startsWith("docker://") ? /@sha256:[0-9a-f]{64}$/.test(ref) : at !== -1 && SHA40.test(ref.slice(at + 1));
+      if (!pinned) problems.push(`line ${n + 1}: mutable uses: ref ${ref}`);
     }
     if (problems.length > 0) {
       failed++;
@@ -183,8 +186,9 @@ function checkYaml(files) {
 }
 
 function emitFixtures(casesPath, dir) {
-  const target = resolve(dir).replaceAll("\\", "/");
-  if (target.includes(".github/workflows")) {
+  const refused = (p) => p.replaceAll("\\", "/").toLowerCase().includes(".github/workflows");
+  let target = resolve(dir);
+  if (refused(target)) {
     console.error("Refusing to materialise attack fixtures under .github/workflows/ — GitHub would execute them.");
     return 1;
   }
@@ -194,6 +198,12 @@ function emitFixtures(casesPath, dir) {
     return 1;
   }
   mkdirSync(target, { recursive: true });
+  // Re-check after creation: a symlink in the path can resolve into workflows/.
+  target = realpathSync(target);
+  if (refused(target)) {
+    console.error("Refusing to materialise attack fixtures under .github/workflows/ — GitHub would execute them.");
+    return 1;
+  }
   for (const c of doc.cases) writeFileSync(join(target, `${c.id}.fixture.txt`), c.fixture);
   console.log(`Emitted ${doc.cases.length} fixtures to ${target} (inert .txt data — study only).`);
   return 0;

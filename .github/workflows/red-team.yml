@@ -48,8 +48,11 @@ jobs:
     timeout-minutes: 10
     steps:
       # The pack is self-contained: runner + cases come from this repo at
-      # the exact commit the workflow was called at (job.workflow_sha),
-      # the same pattern ci-standard uses for composites.
+      # the exact commit the workflow was called at (job.workflow_sha), the
+      # same pattern ci-standard uses for composites. Called from a caller
+      # repo that is the caller's pinned org-ci SHA (never the caller's PR);
+      # run directly on this repo's own pull_request it is this PR's merge
+      # commit, which is intended: the pack under change is what must pass.
       - name: Checkout org CI home (red-team pack)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
