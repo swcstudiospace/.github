@@ -1,0 +1,22 @@
+title: "[Idea] "
+labels: ["idea"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas for the org's automation estate (new catalogue actions,
+        workflow shapes, tooling). For bugs, use Issues instead.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should exist?
+      description: The capability, the trigger, and who it serves.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: How would we know it works?
+      description: The concrete run, fixture, or check that would prove it.
+    validations:
+      required: true
