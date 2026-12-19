@@ -78,16 +78,19 @@ then fails loudly. Nothing downgrades silently.
 | Tier (default order) | Default model | Exhaustion signal | Limit |
 | --- | --- | --- | --- |
 | 1 · Muse | `muse-ember-1.1` | `muse usage` preflight | Pattern-based; unknown wording is never exhaustion |
-| 2 · Qwen | `qwen4-max` | First real invocation is classified | No reliable preflight by design |
-| 3 · OpenRouter (via Omp) | `meta/muse-ember-1.1:free` | HTTP 402 / 429 and quota wording | Tentatively available without a probe |
+| 2 · Claude (Anthropic API) | `claude-haiku-5-5` | HTTP 429 and quota wording; first real invocation is classified | No reliable preflight; tentative without a probe |
+| 3 · DeepSeek (DeepSeek API) | `deepseek-v4-flash-vision-exp` | HTTP 402 / 429 and quota wording; first real invocation is classified | No reliable preflight; tentative without a probe |
+| 4 · Qwen | `qwen4-max` | First real invocation is classified | No reliable preflight by design |
+| 5 · OpenRouter (via Omp) | `meta/muse-ember-1.1:free` | HTTP 402 / 429 and quota wording | Tentatively available without a probe |
 
-The order is the `provider_order` input (default `muse,qwen,openrouter`). It can
-reorder or trim the tiers, but any non-default order — non-muse-first, or a
-muse-first trim/reorder such as `muse,openrouter` — requires a repo admin,
-like `force_provider`. Adding a fourth provider needs a probe, a classifier
-pattern set and a model entry in `select_provider.py`; the input alone does not
-add one. Detail: [provider-hierarchy.svg](../profile/diagrams/provider-hierarchy.svg)
-and `actions/provider-select/README.md`.
+The order is the `provider_order` input (default
+`muse,claude,deepseek,qwen,openrouter`). It can reorder or trim the tiers, but
+any non-default order — non-muse-first, or a muse-first trim/reorder such as
+`muse,openrouter` — requires a repo admin, like `force_provider`. Adding a
+provider needs a probe, a classifier pattern set and a `DEFAULT_MODELS` entry in
+`select_provider.py`; the input alone does not add one. Detail:
+[provider-hierarchy.svg](../profile/diagrams/provider-hierarchy.svg) and
+`actions/provider-select/README.md`.
 
 ## 4 · User — the operator and the human gates
 

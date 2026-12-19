@@ -15,8 +15,8 @@ org's core stack (ultrathink, substrate, swarm, realm, OmpOS).
 Code Actions is the org's automation platform: GitHub Actions workflows and
 reusable building blocks that put a model inside the pipeline under strict
 deterministic control. Muse is the default bot. The models behind it form an
-ordered tier list (`provider-select`), and any agent or bot that runs Core can use
-the same gates.
+ordered tier list (`provider-select`: Muse > Claude > DeepSeek > Qwen > OpenRouter),
+and any agent or bot that runs Core can use the same gates.
 
 **The laws every action inherits:**
 

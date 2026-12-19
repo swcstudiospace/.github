@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provider selection for the provider-select composite action.
 
-Hierarchy (strict, never parallel): muse -> qwen -> openrouter by default; the provider_order input reorders or trims it.
+Hierarchy (strict, never parallel): muse -> claude -> deepseek -> qwen -> openrouter by default; the provider_order input reorders or trims it.
 Only a `usage-exhausted` classification advances the hierarchy. Every
 other failure class is retried once (after `backoff_seconds`) and then
 fails loudly (exit 2) -- it never silently downgrades to a weaker
@@ -11,6 +11,12 @@ closed (exit 3): no provider is selected and no review may run.
 Probes
   muse       `muse usage` preflight output (command run here, or an
              injected output file via muse_usage_output_file).
+  claude     API-key provider (ANTHROPIC_API_KEY): no reliable preflight
+             exists. Unless a probe output file or HTTP status is injected,
+             claude is selected tentatively and its first real invocation
+             must be classified by the caller with classify.py.
+  deepseek   API-key provider (DEEPSEEK_API_KEY): same as claude; HTTP
+             402/429 and quota wording classify as usage-exhausted.
   qwen       NO reliable preflight signal exists (short-lived token, a
              probe could race host rotation -- see qwen-auth). Unless a
              probe output file is injected, qwen is selected tentatively
@@ -33,8 +39,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from classify import classify  # noqa: E402
 
-DEFAULT_ORDER = "muse,qwen,openrouter"
-DEFAULT_MODELS = {"muse": "muse-ember-1.1", "qwen": "qwen4-max",
+DEFAULT_ORDER = "muse,claude,deepseek,qwen,openrouter"
+DEFAULT_MODELS = {"muse": "muse-ember-1.1", "claude": "claude-haiku-5-5",
+                  "deepseek": "deepseek-v4-flash-vision-exp", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
 RETRYABLE = {"auth-invalid", "subscription-inactive", "provider-outage", "malformed-output"}
 
@@ -78,9 +85,11 @@ def env(name, default=""):
 
 def probe(provider, cfg):
     """Return a classify() result for one probe attempt."""
-    file_key = {"muse": "muse_usage_output_file", "qwen": "qwen_probe_output_file",
+    file_key = {"muse": "muse_usage_output_file", "claude": "claude_probe_output_file",
+                "deepseek": "deepseek_probe_output_file", "qwen": "qwen_probe_output_file",
                 "openrouter": "openrouter_probe_output_file"}[provider]
-    http_key = {"muse": "muse_http_status", "qwen": "qwen_http_status",
+    http_key = {"muse": "muse_http_status", "claude": "claude_http_status",
+                "deepseek": "deepseek_http_status", "qwen": "qwen_http_status",
                 "openrouter": "openrouter_http_status"}[provider]
     http = cfg.get(http_key) or None
     http = int(http) if http else None
@@ -99,8 +108,11 @@ def probe(provider, cfg):
         return {"provider": "qwen", "classification": "ok", "action": "select",
                 "matched_pattern": "no-preflight-by-design",
                 "evidence_excerpt": "qwen has no reliable preflight; classification deferred to first real invocation (see README)"}
-    # openrouter: no probe supplied -> tentatively available.
-    return {"provider": "openrouter", "classification": "ok", "action": "select",
+    if http is not None:
+        return classify(provider, "", http_status=http)
+    # claude/deepseek/openrouter: API-key providers with no preflight signal
+    # -- selected tentatively; the first real invocation is classified.
+    return {"provider": provider, "classification": "ok", "action": "select",
             "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
 
 
@@ -152,10 +164,12 @@ def check_admin(cfg):
 def main():
     cfg = {k: env(k.upper()) for k in [
         "force_provider", "actor", "repository", "backoff_seconds",
-        "selection_file", "muse_model", "qwen_model", "openrouter_model",
-        "muse_usage_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
-        "muse_http_status", "qwen_http_status", "openrouter_http_status",
-        "muse_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
+        "selection_file", "muse_model", "claude_model", "deepseek_model", "qwen_model",
+        "openrouter_model", "muse_usage_output_file", "claude_probe_output_file",
+        "deepseek_probe_output_file", "qwen_probe_output_file", "openrouter_probe_output_file",
+        "muse_http_status", "claude_http_status", "deepseek_http_status", "qwen_http_status",
+        "openrouter_http_status", "muse_probe_exit_code", "claude_probe_exit_code",
+        "deepseek_probe_exit_code", "qwen_probe_exit_code", "openrouter_probe_exit_code",
         "muse_usage_command", "payload_size_bytes", "payload_channel"]}
     # E2BIG observability: when the caller knows the review payload's size
     # and delivery channel (file/stdin/argv), every attempt's evidence and

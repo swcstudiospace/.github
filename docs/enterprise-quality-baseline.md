@@ -39,7 +39,7 @@ there, and meets this baseline on its next gated PR.
   (`.github/codeql-config.yml`). Security gates fail closed on
   confirmed high severity.
 - **Review:** `muse-review` caller per repo (ADR-0021, pinned
-  `REVIEWER_REF`). Three-bot order **Muse → Qwen → OpenRouter**,
+  `REVIEWER_REF`). Five-bot order **Muse → Claude → DeepSeek → Qwen → OpenRouter**,
   ordered fallback (one bot serves a run, sticky): merge-gate lane
   advances on usage-exhaustion only; advisory lanes fall through on
   any error (`docs/three-bot-activation.md`).

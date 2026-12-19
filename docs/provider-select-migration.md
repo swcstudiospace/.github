@@ -11,7 +11,7 @@ This is an interface change that needs owner approval before the next tag (see S
 ## When the gate runs
 
 - `force_provider` is set: the gate runs, because a forced provider is an override.
-- `provider_order` is set to anything other than the default `muse,qwen,openrouter`: the gate runs, because reordering or trimming the hierarchy is admin-only.
+- `provider_order` is set to anything other than the default `muse,claude,deepseek,qwen,openrouter`: the gate runs, because reordering or trimming the hierarchy is admin-only.
 - Neither is set: the gate does not run.
 
 ## Caller changes
