@@ -30,3 +30,7 @@ Linear (read back with `list_issues` / `get_issue` after the write):
 - Comments with evidence posted on SPE-48827, 48828, 50942, 50943, 50944, 50947, 50948, 50949, 47680.
 
 Notion (Agent Task Graph data source `collection://be3418f0-d2d8-411b-8677-fa8a95ee63be`): Issue and Sub-Issue rows of both graphs for the closed nodes set to Status Done, Linear State Done, Completed 2026-12-19. Rows for SPE-48828 (n5) and SPE-50949 (n8) untouched. The two Task rows are updated separately.
+
+## Sync pass 2026-12-19 (Detection-as-Code)
+
+Linear: SPE-46252, 46253, 46254, 46255 and 46259 set Done with evidence comments. The ultrathink graph ut-4629748565-de150c6d has no Linear issues or Notion rows (kickoff never ran), so ultrathink-sync had nothing to update. Notion graph rows for the earlier graphs are unchanged by this pass.

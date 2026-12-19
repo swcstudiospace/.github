@@ -32,3 +32,10 @@ Scope: Milestone 1 (Expansion, phases 1-6) and Milestone 2 (Toolkit and platform
 1. Audit: this file.
 2. Complete: **not run**. `gsd-tools milestone complete` archives and tags and is irreversible; G1-G4 are open.
 3. Cleanup: **not run**; follows complete.
+
+## Addendum 2026-12-19 (Detection-as-Code pass)
+
+| # | Gap | Owner | Why |
+| --- | --- | --- | --- |
+| G9 | The five PRs of this pass merged without a Muse 5/5 (quota); re-review owed after 2026-12-21 | agent | recorded exception, HITL Y6 |
+| G10 | DaC items deliberately left: negated-clause absent-field semantics, shadow-signal promotion, hash-pinned installs, App-token bot PRs, web3 baselines | human decision | each changes alerting or needs a secret |

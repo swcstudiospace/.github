@@ -94,3 +94,17 @@ Standing instruction for this run: merge to `main` skipping the Muse code review
 | Z3 | Detections #5, #1, #2 (recorded human-merge-only) | merge | merged in order #1, #5, #2 (6374c14, 944cdc7, 4d9dec0); #2's pins moved from PR #28's head to its merge commit 97e7a01 first. Follow-up defect: detections PR #6 |
 | Z4 | Branch protection on `main` (O2) | apply | existing protection already required `Red Team`; added `Policy checks (pins + workflow hardening)`. `test` not added: it is path-filtered and would block unrelated PRs. `enforce_admins` stays off |
 | Z5 | O1 three-bot budget, opt-outs, terms | defer | recorded; blocks milestone complete (MILESTONE-AUDIT G1) |
+
+## Owner answers, 2026-12-19 (second orchestration, Detection-as-Code)
+
+Instruction: improve Detection-as-Code; merge via PR with Muse review at 5/5 and all CI green.
+
+| ID | Question | Answer | Result |
+| --- | --- | --- | --- |
+| Y1 | Driver capped at 4/5 by the ai-security infrastructure failure | admin-merge as a recorded exception when that is the sole cap | applied to PR #60 (reviewer 5/5, all findings closed) |
+| Y2 | PR #60 (SomeRandmGuyy) | include, merge first | merged fb9b258; the author had already reduced it to comments plus a pin hold |
+| Y3 | DaC lanes | harness, workflows, corpus and packs | all three done: #61, #62, detections #8 |
+| Y4 | Detections merge | same gate, then merge | merged aaf059b |
+| Y5 | Stale Linear items SPE-46252/53/54/55/59 | close with evidence | closed with comments |
+| Y6 | Muse cannot score (quota until 2026-12-21; Claude, DeepSeek, Qwen and OpenRouter legs fail) | admin-merge now as a recorded exception | applied to #61 (d0e5407), #62 (95c59cd), #63 (ca80542), detections #8 (aaf059b) and #9 (81cf1b5). Not a 5/5: each PR body and comment says so. Muse's one real round on #61 and #62 found a YAML merge-key regression, a missing `needs: mode`, an argv credential, rename parsing and a decimal threshold; all fixed before merge |
+| Y7 | ship assess: GSD roadmap 0/8 | waive for this run (`--ignore-gsd` semantics) | the milestone close stays held; the PRs are not the close |
