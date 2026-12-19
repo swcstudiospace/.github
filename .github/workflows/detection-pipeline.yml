@@ -185,6 +185,10 @@ jobs:
         if: inputs.pr-number != 0
         env:
           PR_NUMBER: ${{ inputs.pr-number }}
+          # The job has no git checkout of the caller at the workspace root, so
+          # `gh issue comment` cannot infer the repository (it failed with
+          # "not a git repository" the first time a caller passed pr-number).
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           marker="<!-- muse-detection-pipeline -->"
