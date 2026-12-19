@@ -220,8 +220,12 @@ jobs:
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
           # The checkout keeps no credentials (the model step must not see the
-          # write token); authenticate for this one push only.
-          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" push origin "$branch"
+          # write token); authenticate for this one push only, through git's
+          # environment config so the header never appears in a process's argv.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push origin "$branch"
           {
             echo "New intel drops from Intel Intake (fetch + dedupe deterministic; ATT&CK mapping and summaries by Muse; no indicator invented - context-only items are marked as such)."
             echo ""

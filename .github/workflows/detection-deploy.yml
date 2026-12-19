@@ -64,6 +64,7 @@ jobs:
 
   record:
     name: Record the deployed pack (deterministic)
+    needs: mode
     if: inputs.mode == 'deploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -139,6 +140,7 @@ jobs:
 
   promote:
     name: Promote soaked shadow bindings (deterministic)
+    needs: mode
     if: inputs.mode == 'promote-check'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -256,8 +258,12 @@ jobs:
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
           # The checkout keeps no credentials (the model step must not see the
-          # write token); authenticate for this one push only.
-          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" push origin "$branch"
+          # write token); authenticate for this one push only, through git's
+          # environment config so the header never appears in a process's argv.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push origin "$branch"
           {
             echo "Promote check: the bindings in this PR have soaked in shadow for at least the configured window with their rules, fixtures and binding unchanged on main, and main passes every pipeline stage."
             echo ""

@@ -197,7 +197,9 @@ jobs:
           # binding, a stray file) is refused: the pipeline on the PR proves
           # rules still behave, not that nothing else changed.
           own = {rule_rel, f"tests/{stem}/positive/001.json", f"tests/{stem}/negative/001.json"}
-          changed = {line[3:] for line in git("status", "--porcelain", "--untracked-files=all").splitlines()}
+          # --no-renames: a moved file is a delete plus an add, so every entry is one plain path.
+          changed = {line[3:] for line in
+                     git("status", "--porcelain", "--no-renames", "--untracked-files=all").splitlines()}
           if changed != own | {"deploy/bindings.json"}:
               print(f"draft touched files outside its own: {sorted(changed ^ (own | {'deploy/bindings.json'}))}")
               sys.exit(1)
@@ -228,8 +230,12 @@ jobs:
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
           # The checkout keeps no credentials (the model step must not see the
-          # write token); authenticate for this one push only.
-          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" push origin "$branch"
+          # write token); authenticate for this one push only, through git's
+          # environment config so the header never appears in a process's argv.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push origin "$branch"
           {
             echo "Drafted by the Detection Author action from the intel drop. $summary"
             echo ""

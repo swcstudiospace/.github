@@ -143,7 +143,7 @@ jobs:
           python3 - <<'PY'
           import json, os, re
           clusters = json.load(open("clusters.json"))
-          threshold = int(os.environ["FP_THRESHOLD"])
+          threshold = float(os.environ["FP_THRESHOLD"])  # the input is `type: number`
           eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
           def clean(value):
               # Model text goes into an issue body: bounded, single-spaced, and
