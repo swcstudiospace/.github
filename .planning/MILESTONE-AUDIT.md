@@ -1,0 +1,34 @@
+# Milestone audit (Phase 8), 2026-12-19
+
+Scope: Milestone 1 (Expansion, phases 1-6) and Milestone 2 (Toolkit and platform hardening, phases 1-8). Method: re-checked every claim against `git log origin/main`, `gh pr list --state all`, the Linear and Notion state read this run, and local gate runs on the merged head. Verdict: **gaps_found**. Nothing here was completed or archived.
+
+## Verified on main (97eb105)
+
+| Item | Evidence |
+| --- | --- |
+| PRs #50-#56 merged | `git log origin/main`; #50/#51/#52 by owner exception, #53 genuine 5/5, #54 handoff sync, #55 five-provider chain (with the `REVIEWER_REF` bump b443c3c), #56 quality pass (Muse review skipped by owner instruction) |
+| Dependabot #45, #46, #47 merged | owner HITL 2026-12-19; policy checks green on each; Validate on main success |
+| Stale stack #43/#44/#49 closed, not merged | owner HITL 2026-12-19; branches kept |
+| Detections #1, #5, #2 merged | owner HITL 2026-12-19; callers re-pinned from PR #28's head to its merge commit 97e7a01 |
+| `main` protection | required checks `Red Team`, `Policy checks (pins + workflow hardening)`; no force-push, no deletion; `enforce_admins` off |
+| Detections callers fixed | Post-merge defect found by this audit: the four callers capped the token at `contents: read` while the reusables request write scopes, so `Deploy & drift` on 4d9dec0 ended in `startup_failure`. Fixed in detections PR #6 (caller jobs declare the requested permissions) |
+| Gates on the merged head | policy tests 16, detection-pipeline 65 (65 with Sigma, 6 skip without), setup-core 7, provider-select 56 OK; pins OK 54 files; hardening OK 40 workflows; Red Team 8/8; actionlint 0 non-noise findings; zizmor active 64 (0 high, 2 medium) |
+
+## Gaps (each blocks "complete")
+
+| # | Gap | Owner | Why it blocks |
+| --- | --- | --- | --- |
+| G1 | O1: `docs/three-bot-activation.md` §0 (budget, opt-outs, terms) blank; hierarchy inert | human | deferred by owner 2026-12-19; STATE says audit/complete wait for the activation train |
+| G2 | O3: settings baseline adoption (§14.5) | human | open; report-only stands |
+| G3 | O4: `detections` visibility for in-CI proof (private-repo Actions minutes billing block noted on detections PR #2) | human | open |
+| G4 | Wave 6 (SPE-47685): GitHub App setup click for Sandchest | human (Ove) | the only remaining step |
+| G5 | Wave 7 (SPE-47689) closeout: full inventory re-run vs finished repo, `DELIVERY.md` receipts | agent after G1-G4 | sequenced after Wave 6 |
+| G6 | zizmor: 2 medium (`muse-review.yml:88`, `muse-review-reusable.yml:108` checkout credential persistence) | agent with a push-path proof run | those jobs push fixes |
+| G7 | `omp.sh` installer unpinned (H-E) and untested composites (H-C) | owner decision stands | recorded risk, not a defect to fix here |
+| G8 | GSD artefacts: Expansion phases hold only `PLAN.md`; no `REQUIREMENTS.md`, `MILESTONES.md`, per-phase SUMMARY/VERIFICATION | agent | the GSD complete step cross-references these; backfill is paperwork over merged work and is not done here |
+
+## Phase 8 steps
+
+1. Audit: this file.
+2. Complete: **not run**. `gsd-tools milestone complete` archives and tags and is irreversible; G1-G4 are open.
+3. Cleanup: **not run**; follows complete.

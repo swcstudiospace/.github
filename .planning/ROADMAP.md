@@ -23,16 +23,33 @@ Phase plans: `.gsd/expansion-phase-0N-PLAN.md` (normalised to
 | 5 | Enterprise quality gate | `validate.yml` runs Red Team L1 beside existing guards; catalogue + README updated honestly (proof levels) | this repo |
 | 6 | Verification + ship packet | Node verification over real artifacts; PR/branch/commit packet; Linear+Notion sync payloads; L2 flip criteria recorded | this repo |
 
-## Progress
+## Progress (reconciled 2026-12-19 to merged truth)
+
+Everything below is on `main` unless stated. Evidence: `git log origin/main`, `gh pr list --state all`, STATE.md.
+
+### Milestone 1: Code Actions Expansion (phases 1-6)
 
 | Phase | Status |
 | --- | --- |
-| 1. Three-bot review contract | Built locally 2026-12-14 — static-proven; activation pending ultrathink `REVIEWER_REF` bump (cross-repo) |
-| 2. Full .github suite gaps | Built locally 2026-12-14 — static-proven; discussion-template files specced (host mkdir, sandbox cannot create dirs) |
-| 3. Detection-as-Code harness+ | Built locally 2026-12-14 — static-proven; pack execution phases specced for `detections` |
-| 4. Red Team CI/CD pack | Built locally 2026-12-14 — runner-proven (node); L1 until flip criteria met |
-| 5. Enterprise quality gate | Built locally 2026-12-14 — static-proven (python guards run in GitHub CI, not the build sandbox) |
-| 6. Verification + ship packet | Built locally 2026-12-14 — handoff packet `.planning/HANDOFF.md`; PR + tracker creation execute host-side per H1 |
+| 1. Three-bot review contract | Merged (PR #50). Hierarchy driver landed (PRs #54, #55: five-provider chain, `REVIEWER_REF` bump b443c3c). Activation record `docs/three-bot-activation.md` §0 still blank: **O1 deferred by owner 2026-12-19** |
+| 2. Full .github suite gaps | Merged (PR #50) |
+| 3. Detection-as-Code harness+ | Merged (PR #50). Detections repo: seed #1, packs #5, callers #2 merged 2026-12-19 (owner HITL) |
+| 4. Red Team CI/CD pack | Merged (PR #50); enforcing since the U4 flip; `Red Team` is a required check on `main` (O2, applied 2026-12-19) |
+| 5. Enterprise quality gate | Merged (PR #50); extended by PR #56 (actionlint gate, detection-pipeline and pin-guard tests, zizmor high 13 to 0) |
+| 6. Verification + ship packet | Merged (PR #50) |
+
+### Milestone 2: Toolkit and platform hardening (graph ut-09cb510bc3-290c2ec2, SPE-50942..50949)
+
+| Phase | Status |
+| --- | --- |
+| 1. Discovery and ground truth | Done (baseline/) |
+| 2. Inventory | Done (baseline/inventory.csv) |
+| 3. Tracker mapping | Done; Linear and Notion reconciled 2026-12-19 (TRACKER-MAP.md) |
+| 4. Actions upgrade | Done at the decided scope (PRs #51, #53, #55) |
+| 5. Diagrams and docs | Done at toolkit scope, H-C (PR #51) |
+| 6. Critique and HITL batch | Done; answers in HITL-LOG.md through 2026-12-19 |
+| 7. Verification gates | Done (PR #52 scans in CI, PR #56 quality pass) |
+| 8. Integration, milestone audit, complete, cleanup | **Audit written** (MILESTONE-AUDIT.md, `gaps_found`). Complete and cleanup HELD: irreversible, and O1, O3, O4 and the Wave 6 GitHub App click are open |
 
 ## Out of scope (deliberate)
 

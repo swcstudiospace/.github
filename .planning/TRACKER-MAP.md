@@ -36,3 +36,15 @@ Provenance tags: FETCHED = read through the tracker tool in this run. PLANNER = 
 ## Sync pass 2026-12-16
 
 - Toolkit payload phases 7 to 10 (.gsd/toolkit-trackers.json) are superseded. Their content is the current graph's n4 (SPE-50945, Actions) and n5 (SPE-50946, diagrams and docs), which already exist with sub-issues. No new Linear parents were created, to avoid duplicates. Row creation stays with ultrathink-kickoff.
+
+## Sync pass 2026-12-19
+
+| Node | Linear | State now | Evidence |
+| --- | --- | --- | --- |
+| Expansion n1, n2, n3, n4, n6, n7 | SPE-48827, 48831, 48830, 48829, 48832, 48833 (+ sub-issues) | Done | PR #50 (b9df53d), U4 flip runs |
+| Expansion n5 Decisions | SPE-48828 (+ 8 subs) | open | O1 deferred; O2 applied 2026-12-19; O3, O4 open |
+| Toolkit n1, n3, n2, n4, n5, n6, n7 | SPE-50942, 50943, 50944, 50945, 50946, 50947, 50948 (+ sub-issues) | Done | PRs #51 to #56 |
+| Toolkit n8 Wave plan | SPE-50949 (+ 8 subs) | In Progress | Phase 8 audit written; complete held (MILESTONE-AUDIT.md) |
+| Wave 5 detections | SPE-47680 to 47684 | Done | detections #1, #5, #2 merged 2026-12-19; #6 caller permissions fix |
+
+Every status above was written this run and is a tracker action, not proof of the work. The proof is the merged PR in the Evidence column.

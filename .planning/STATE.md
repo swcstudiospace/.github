@@ -96,3 +96,12 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 
 - PR #51 merged to `main` at e5d4cf2 by owner exception H-H, pinned to the reviewed head 78e7adc. The Muse gate was not passed (last verdict 4/5 self-assessed, driver 3/5). Minor findings F-1 to F-11 are recorded in `HITL-LOG.md`; the stale-run residual is accepted under H-F.
 - This branch is the H-D follow-up: report-only zizmor and gitleaks. It opens after PR #51, as decided.
+
+## Run 6 (2026-12-19, gsd-poteto orchestration)
+
+- Main at 97eb105. Merged: dependabot #45-#47, quality pass #56; detections #1, #5, #2. Closed unmerged: #43, #44, #49 (owner decision Z2). Detections PR #6 fixes the caller permissions defect found after merge.
+- `main` protection now requires `Red Team` and `Policy checks (pins + workflow hardening)`.
+- Quality pass (PR #56): zizmor active 83 to 64 (high 13 to 0, medium 8 to 2); actionlint 1.7.12 sha256-pinned gate in Validate; detection-pipeline (65) and pin-guard tests in CI; report-only zizmor job no longer fails when the highest severity drops below high (exit 13).
+- Trackers reconciled to merged truth: Linear Expansion nodes n1, n2, n3, n4, n6, n7 and Toolkit nodes SPE-50942 to 50948 closed with their sub-issues; SPE-48828 (n5) and SPE-50949 (n8) stay open. Notion mirror sync recorded in SYNC-QUEUE.md.
+- Phase 8: audit written (MILESTONE-AUDIT.md, `gaps_found`). Complete and cleanup not run (irreversible; O1 deferred, O3/O4 and the Wave 6 click open).
+- Not done and not claimed: O1 values, O3, O4, Wave 6 GitHub App click, Wave 7 closeout, the two Muse-review checkout findings (they push), `omp.sh` pin (H-E), composite tests (H-C).
