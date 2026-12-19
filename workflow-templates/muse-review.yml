@@ -363,22 +363,9 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Opt-in, default off, and requires a newer reviewer pin: the current
-          # REVIEWER_REF (5a16401) is not confirmed to read this variable, so
-          # until REVIEWER_REF is bumped to an ultrathink commit that implements
-          # the gate it is a no-op. Do not rely on it to keep PR diffs off the
-          # Anthropic and DeepSeek APIs at this pin; leave ANTHROPIC_API_KEY /
-          # DEEPSEEK_API_KEY unset instead (an absent key skips that leg).
-          # Once honored, "on" lets the Claude and DeepSeek security legs send
-          # PR diff content to those APIs with the secrets above. Adopters must
-          # enable it deliberately by setting the repo variable
-          # MUSE_SECURITY_AI_HIERARCHY to exactly "on" (lowercase); unset or any
-          # other value ("true", "ON", "1", ...) is off.
-          # The gate covers only the security legs: the API keys above stay set
-          # regardless because review-hierarchy legs 2, 3 and 5 (Claude,
-          # DeepSeek, OpenRouter) need them, and unsetting a key skips that leg
-          # (docs/three-bot-review.md).
-          MUSE_SECURITY_AI_HIERARCHY: ${{ vars.MUSE_SECURITY_AI_HIERARCHY || 'off' }}
+          # MUSE_SECURITY_AI_HIERARCHY is deliberately not set: REVIEWER_REF
+          # (5a16401) does not honor it, so it would give no protection. Add it
+          # only together with a REVIEWER_REF bump to a commit that does.
           SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
           ULTRATHINK_CI_UPLIFT: "on"
