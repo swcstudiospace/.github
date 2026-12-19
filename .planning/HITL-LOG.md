@@ -89,7 +89,7 @@ Standing instruction for this run: merge to `main` skipping the Muse code review
 
 | ID | Question | Answer | Result |
 | --- | --- | --- | --- |
-| Z1 | Dependabot #45, #46, #47 | squash-merge all three | merged (3205e6a, 398022f, 06088d1); policy checks were green; the actions bumps include a major (`download-artifact` 7 to 8.0.2) that no PR workflow exercises |
+| Z1 | Dependabot #45, #46, #47 | squash-merge all three | merged (3205e6a, 398022f, 06088d1); policy checks were green; the actions bumps include a major (`download-artifact` 7 to 8.0.2) that no PR workflow exercises (only the opt-in `fix-pr` job of `supply-chain-pin-audit.yml` uses it). **Not verified**; tracked as an open item in HANDOFF.md until a `fix-pr: true` run is green |
 | Z2 | Stale stack #43 to #44 to #49 | close, do not merge | closed with a comment; branches kept for recovery |
 | Z3 | Detections #5, #1, #2 (recorded human-merge-only) | merge | merged in order #1, #5, #2 (6374c14, 944cdc7, 4d9dec0); #2's pins moved from PR #28's head to its merge commit 97e7a01 first. Follow-up defect: detections PR #6 |
 | Z4 | Branch protection on `main` (O2) | apply | existing protection already required `Red Team`; added `Policy checks (pins + workflow hardening)`. `test` not added: it is path-filtered and would block unrelated PRs. `enforce_admins` stays off |

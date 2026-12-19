@@ -17,8 +17,8 @@
 
 ## Open items
 
-- **Detections merges are Ove's (human-merge-only)**: detections PR #5 (Wave 5 packs, fully green) and seed PRs #1/#2 remain open awaiting his merge clicks.
-- **Dependabot PRs #45–#47**: reruns failed closed — no review credentials available to any hierarchy leg in the rerun context; the credential-path fix is owned by P-SPE-21, not this programme. No new scores, nothing merged.
+- **Detections merges — DONE 2026-12-19**: detections #1, #5, #2 merged under the owner's authorisation (Z3); the earlier human-merge-only hold no longer applies.
+- **Dependabot #45–#47 — merged, one bump unverified**: the major `actions/download-artifact` 7 → 8.0.2 bump (Z1) is used only by the opt-in `fix-pr` job of the reusable `.github/workflows/supply-chain-pin-audit.yml`, which no PR workflow runs. Open until a caller run with `fix-pr: true` completes green against main; if it fails, revert to the v7 pin through the normal gate.
 - **Wave 7 closeout** remains after Wave 6 completes.
 - PR #52/#53 state: both merged (see above); no open Code Actions PRs from those waves.
 
