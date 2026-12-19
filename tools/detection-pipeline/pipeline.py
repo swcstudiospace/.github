@@ -89,6 +89,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 def _construct_unique_mapping(loader, node, deep=False):
     seen = set()
     for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue  # `<<: *anchor`: expanded by construct_mapping's flatten_mapping
         key = loader.construct_object(key_node, deep=deep)
         try:
             duplicate = key in seen
@@ -413,8 +415,14 @@ def cmd_lint(corpus: Path, report):
                             problems.append(f"bindings.json: rule {rid} is bound twice")
                         bound_ids.add(rid)
                         if rid not in rule_ids:
+                            unparsed = sum(1 for r in rules if r["error"])
                             problems.append(
                                 f"bindings.json: binds rule {rid}, which no file under rules/ carries"
+                                + (
+                                    f" (or one of the {unparsed} rule file(s) that failed to parse)"
+                                    if unparsed
+                                    else ""
+                                )
                             )
     result = {"stage": "lint", "problems": problems, "rules": len(rules)}
     emit(report, result)
@@ -763,14 +771,30 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             print(f"::error::{bindings_path}: bindings entry missing a string 'id': {entry}")
             return 2
     bound = {entry["id"]: entry for entry in entries}
-    rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
+    loaded = load_rules(pack)
+    rules = [r for r in loaded if r["data"] and str(r["data"].get("id")) in bound]
     errors = 0
-    for missing in sorted(set(bound) - {str(r["data"].get("id")) for r in rules}):
+    missing_ids = sorted(set(bound) - {str(r["data"].get("id")) for r in rules})
+    unloadable = [r for r in loaded if r["error"]] if missing_ids else []
+    for rule in unloadable:
+        # A bound rule that cannot load is indistinguishable from an absent
+        # one by id: name the files that failed so the cause is visible.
+        print(f"::error::{rule['path']}: cannot load rule: {rule['error']}")
+    for missing in missing_ids:
         # A binding with no rule behind it is a detection that is not running.
-        print(f"::error::{bindings_path}: binds rule {missing}, which the pack does not contain")
+        hint = " (or it is in an unloadable rule file above)" if unloadable else ""
+        print(f"::error::{bindings_path}: binds rule {missing}, which the pack does not contain{hint}")
         errors += 1
+    if events_path.stat().st_size > MAX_FILE_BYTES:
+        print(f"::error::{events_path}: larger than {MAX_FILE_BYTES} bytes")
+        return 2
+    try:
+        events_text = events_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        print(f"::error::{events_path}: not UTF-8: {exc}")
+        return 2
     events = []
-    for lineno, line in enumerate(events_path.read_text().splitlines(), 1):
+    for lineno, line in enumerate(events_text.splitlines(), 1):
         if not line.strip():
             continue
         try:

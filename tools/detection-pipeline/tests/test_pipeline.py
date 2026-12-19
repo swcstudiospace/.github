@@ -595,6 +595,22 @@ class EvaluateTests(PipelineCase):
         self.assertEqual(rc, 2)
         self.assertIn("events file not found", out)
 
+    def test_non_utf8_events_file_is_a_named_data_error(self):
+        self.bindings([])
+        self.events.write_bytes(b'{"a": "\xff"}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 2)
+        self.assertIn("not UTF-8", out)
+
+    def test_bound_rule_that_fails_to_load_is_named_not_reported_absent(self):
+        self.bindings([{"id": "ghost", "target": "t", "mode": "live"}])
+        self.write("rules/broken.yml", "title: t\ntitle: u\n")
+        self.events.write_text("")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("broken.yml: cannot load rule: ", out)
+        self.assertIn("or it is in an unloadable rule file above", out)
+
     def test_malformed_manifests_are_data_errors(self):
         self.events.write_text("")
         for body, needle in (
@@ -796,6 +812,15 @@ class HardeningTests(PipelineCase):
         rc, problems = self.lint()
         self.assertEqual(rc, 1)
         self.assertIn("duplicate mapping key 'level'", problems)
+
+    def test_yaml_merge_keys_expand_and_are_not_duplicates(self):
+        self.write(
+            "rules/merge.yml",
+            "title: t\nbase: &b {A: b, C: d}\ndetection:\n  s:\n    <<: *b\n    C: e\n  condition: s\n",
+        )
+        (rule,) = P.load_rules(self.corpus)
+        self.assertIsNone(rule["error"])
+        self.assertEqual(rule["data"]["detection"]["s"], {"A": "b", "C": "e"})
 
     def test_non_list_tags_and_unhashable_vocabulary_values_do_not_crash(self):
         self.rule("scalar_tags", tags=5)

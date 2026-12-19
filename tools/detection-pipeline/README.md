@@ -69,9 +69,9 @@ JSON booleans are `true`/`false`; lists and objects are canonical JSON text.
 Fields the rule names but no event carries become `NULL` columns, so they are
 a non-match, not an error. Field names are case-insensitive (SQLite): `Image`
 and `image` are one column across events, but one event carrying both is
-refused. Fixtures, baselines and rules are capped at 16 MiB each, a batch at
-1000 distinct fields, and a fixture or baseline that is a symlink leaving the
-corpus is refused.
+refused. Fixtures, baselines, rules and the evaluator's events file are capped
+at 16 MiB each, a batch at 1000 distinct fields, and a fixture or baseline that
+is a symlink leaving the corpus is refused.
 
 ## Dependencies
 
