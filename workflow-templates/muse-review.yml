@@ -366,7 +366,12 @@ jobs:
           # Opt-in, default off: turning this on lets the Claude and DeepSeek
           # security legs send PR diff content to the Anthropic and DeepSeek APIs
           # with the secrets above. Adopters must enable it deliberately by
-          # setting the repo variable MUSE_SECURITY_AI_HIERARCHY to "on".
+          # setting the repo variable MUSE_SECURITY_AI_HIERARCHY to exactly "on"
+          # (lowercase); unset or any other value ("true", "ON", "1", ...) is off.
+          # The gate covers only the security legs: the API keys above stay set
+          # regardless because review-hierarchy legs 2, 3 and 5 (Claude,
+          # DeepSeek, OpenRouter) need them, and unsetting a key skips that leg
+          # (docs/three-bot-review.md).
           MUSE_SECURITY_AI_HIERARCHY: ${{ vars.MUSE_SECURITY_AI_HIERARCHY || 'off' }}
           SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
