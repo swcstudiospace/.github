@@ -80,7 +80,7 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "290ceaff0723dd32836c9f8797a2c956b6ffad6c"
+      REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
       # Five-bot hierarchy driver (ultrathink review-chain wiring, 2026-12-18):
       # Muse > Claude > DeepSeek > Qwen > OpenRouter on any failure. Claude and
       # DeepSeek call their APIs; a leg whose secret is absent skips cleanly.
