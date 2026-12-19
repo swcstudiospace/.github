@@ -105,3 +105,10 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - Trackers reconciled to merged truth: Linear Expansion nodes n1, n2, n3, n4, n6, n7 and Toolkit nodes SPE-50942 to 50948 closed with their sub-issues; SPE-48828 (n5) and SPE-50949 (n8) stay open. Notion mirror sync recorded in SYNC-QUEUE.md.
 - Phase 8: audit written (MILESTONE-AUDIT.md, `gaps_found`). Complete and cleanup not run (irreversible; O1 deferred, O3/O4 and the Wave 6 click open).
 - Not done and not claimed: O1 values, O3, O4, Wave 6 GitHub App click, Wave 7 closeout, the two Muse-review checkout findings (they push), `omp.sh` pin (H-E), composite tests (H-C).
+
+## Run 7 (2026-12-19, gsd-poteto, Detection-as-Code)
+
+- Merged to main: #60 (review chain), #61 harness (fail-closed evaluate, Sigma value semantics, strict inputs, ReDoS guard, honest coverage), #62 workflows (no credentials in the agent step, draft diff allowlist, split deploy, honest soak), #63 coverage-comment fix. Detections: #8 corpus and pack runner, #9 re-pin to the hardened reusables.
+- Proof on the real artifact: the hardened pipeline passes all six stages on the detections corpus in CI, the coverage comment posts (11 techniques at quality 3, was all 2), and `Deploy & drift` runs the split record job green on main.
+- Review gate: Muse unavailable (quota until 2026-12-21). Five PRs merged as recorded owner exceptions (HITL Y6), not at 5/5; that bypassed the required gate, including on security-sensitive #62. Re-review is the BLOCKING gate HITL O6 (audit G9, SYNC-QUEUE item 6): nothing further relies on those heads until each has a recorded 5/5, #62 first.
+- Not done: absent-field semantics for negated pack clauses (alerting change), shadow-signal promotion gate, hash-pinned toolchain install, bot PRs from GITHUB_TOKEN do not trigger `validate` (needs an App token), web3 baselines, evaluator per-batch table reuse, logsource.service gating in replay. Milestone complete stays held (O1, O3, O4, Wave 6).

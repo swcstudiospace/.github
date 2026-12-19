@@ -14,6 +14,7 @@ BLOCKING items pause only the work they affect. Defaults applied are reversible.
 | O1 | open gate | Three-bot activation: budget ceiling, opt-outs, terms (docs/three-bot-activation.md section 0). Blocks the REVIEWER_REF bump. | none | DEFERRED 2026-12-19 (owner HITL): hierarchy stays inert; §0 values still owed |
 | O2 | open gate | Required check `Red Team`. Main has no branch protection to attach it to. | none | APPLIED 2026-12-19 (owner HITL): protection exists; required checks `Red Team` and `Policy checks (pins + workflow hardening)` |
 | O5 | open gate | Open PR collision check | done in Expansion run; PR #46 overlap noted | closed |
+| O6 | BLOCKING | Re-review owed: #61 (d0e5407), #62 (95c59cd), #63 (ca80542), detections #8 (aaf059b) and #9 (81cf1b5) merged under Y6 without a completed review. #62 changes CI workflows and credential handling, so the Y6 exception does not cover it as a precedent. | Until each head has a 5/5 review recorded here (#62 first), nothing further relies on those heads: no new pins to them, no tag or release cut from them, no work built on them, no milestone complete. A human reviewer clears this before 2026-12-21; Muse after the quota reset otherwise. Audit row MILESTONE-AUDIT G9 and SYNC-QUEUE item 6 track it. #62 re-review started 2026-12-19 (CI agent pass on 95c59cd, not a 5/5 and not a substitute for one): it found that the "model step never sees the write token" isolation does not hold. In detection-author.yml and intel-intake.yml, `muse exec` runs in the same job with write access to `work/`, so a prompt-injected model (intel content is external input) can plant `work/.git/hooks/*` or `work/.git/config` entries (`core.hooksPath`, `core.fsmonitor`, `include.path`), or leave a background process, that runs in the later push step holding GH_TOKEN (contents and pull-requests write); the diff allowlist reads `git status`, which never sees `.git/`. Fix required before #62 can score 5/5: push from a separate job that applies the validated draft (artifact) to a fresh checkout. #61, #63, detections #8 and #9 not yet re-reviewed | OPEN; #62 has an open finding |
 
 ## Decisions added after the judge review (2026-12-16)
 
@@ -94,3 +95,17 @@ Standing instruction for this run: merge to `main` skipping the Muse code review
 | Z3 | Detections #5, #1, #2 (recorded human-merge-only) | merge | merged in order #1, #5, #2 (6374c14, 944cdc7, 4d9dec0); #2's pins moved from PR #28's head to its merge commit 97e7a01 first. Follow-up defect: detections PR #6 |
 | Z4 | Branch protection on `main` (O2) | apply | existing protection already required `Red Team`; added `Policy checks (pins + workflow hardening)`. `test` not added: it is path-filtered and would block unrelated PRs. `enforce_admins` stays off |
 | Z5 | O1 three-bot budget, opt-outs, terms | defer | recorded; blocks milestone complete (MILESTONE-AUDIT G1) |
+
+## Owner answers, 2026-12-19 (second orchestration, Detection-as-Code)
+
+Instruction: improve Detection-as-Code; merge via PR with Muse review at 5/5 and all CI green.
+
+| ID | Question | Answer | Result |
+| --- | --- | --- | --- |
+| Y1 | Driver capped at 4/5 by the ai-security infrastructure failure | admin-merge as a recorded exception when that is the sole cap | applied to PR #60 (reviewer 5/5, all findings closed) |
+| Y2 | PR #60 (SomeRandmGuyy) | include, merge first | merged fb9b258; the author had already reduced it to comments plus a pin hold |
+| Y3 | DaC lanes | harness, workflows, corpus and packs | all three done: #61, #62, detections #8 |
+| Y4 | Detections merge | same gate, then merge | merged aaf059b |
+| Y5 | Stale Linear items SPE-46252/53/54/55/59 | close with evidence | closed with comments |
+| Y6 | Muse cannot score (quota until 2026-12-21; Claude, DeepSeek, Qwen and OpenRouter legs fail) | admin-merge now as a recorded exception | applied to #61 (d0e5407), #62 (95c59cd), #63 (ca80542), detections #8 (aaf059b) and #9 (81cf1b5). Not a 5/5: each PR body and comment says so. Muse's one real round on #61 and #62 found a YAML merge-key regression, a missing `needs: mode`, an argv credential, rename parsing and a decimal threshold; all fixed before merge. Governance defect: the required review gate was bypassed, including on security-sensitive #62 (CI workflows, credentials). Not a precedent; reliance on these heads is held by the BLOCKING gate O6 until re-review |
+| Y7 | ship assess: GSD roadmap 0/8 | waive for this run (`--ignore-gsd` semantics) | the milestone close stays held; the PRs are not the close |

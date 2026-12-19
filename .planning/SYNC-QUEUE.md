@@ -7,6 +7,7 @@
 | 3 | Linear Expansion sub-issues in graph-mapping (n1: 48834, 48835, 48836, 48837, 48838, 48840, 48841) | close on PR evidence | not verified this run; closing needs each issue read and its Notion row found |
 | 4 | Linear SPE-48839 (n1 host-pending: branch-protection reads) | record: main has no protection, rulesets none | the evidence is in required-checks.md; posting after the admin decision |
 | 5 | Notion and Linear rows for toolkit phases 7 to 10 | create | not done: kickoff owns row creation (see TRACKER-MAP) |
+| 6 | Linear issue and Notion row for HITL O6 (re-review of #61, #62, #63, detections #8, #9; #62 first) | create as a blocking open item; close only on a recorded 5/5 per head | not written from CI (CI sessions make no tracker writes); the next owner or sync pass creates it. Until then HITL O6 and audit G9 are the record |
 
 ## Status update (2026-12-16)
 
@@ -30,3 +31,7 @@ Linear (read back with `list_issues` / `get_issue` after the write):
 - Comments with evidence posted on SPE-48827, 48828, 50942, 50943, 50944, 50947, 50948, 50949, 47680.
 
 Notion (Agent Task Graph data source `collection://be3418f0-d2d8-411b-8677-fa8a95ee63be`): Issue and Sub-Issue rows of both graphs for the closed nodes set to Status Done, Linear State Done, Completed 2026-12-19. Rows for SPE-48828 (n5) and SPE-50949 (n8) untouched. The two Task rows are updated separately.
+
+## Sync pass 2026-12-19 (Detection-as-Code)
+
+Linear: SPE-46252, 46253, 46254, 46255 and 46259 set Done with evidence comments. The ultrathink graph ut-4629748565-de150c6d has no Linear issues or Notion rows (kickoff never ran), so ultrathink-sync had nothing to update. Notion graph rows for the earlier graphs are unchanged by this pass.
