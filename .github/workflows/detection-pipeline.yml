@@ -155,7 +155,8 @@ jobs:
               "",
               f"Techniques with a rule: {len(layer['techniques'])} "
               f"(quality 3 = tested: {sum(1 for t in layer['techniques'] if t['score'] == 3)}, "
-              f"quality 2 = untested: {sum(1 for t in layer['techniques'] if t['score'] == 2)})",
+              f"quality 2 = untested: {sum(1 for t in layer['techniques'] if t['score'] == 2)}, "
+              f"quality 1 = fixtures failing: {sum(1 for t in layer['techniques'] if t['score'] == 1)})",
               "",
               "Quality scale per DESIGN.md 12.3 stage 6 — no raw-percentage coverage claims.",
           ]
@@ -200,6 +201,7 @@ jobs:
           fi
 
       - name: Upload pipeline reports + coverage layer
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: detection-pipeline-${{ github.run_id }}

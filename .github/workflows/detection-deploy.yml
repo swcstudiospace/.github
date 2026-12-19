@@ -36,14 +36,46 @@ permissions:
   contents: read
 
 jobs:
-  deploy:
-    name: Deploy & promote (deterministic)
+  # An unknown mode, or a deploy record from anything but main, must be a red
+  # run: the two real jobs below are skipped by `if`, which reads as success.
+  mode:
+    name: Check the mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an unknown mode or a deploy record off main
+        env:
+          MODE: ${{ inputs.mode }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            deploy)
+              if [ "$REF" != "refs/heads/main" ]; then
+                echo "::error::deploy mode records what main deploys; this run is on $REF"
+                exit 1
+              fi ;;
+            promote-check) ;;
+            *)
+              echo "::error::mode must be deploy or promote-check, got: $MODE"
+              exit 1 ;;
+          esac
+
+  record:
+    name: Record the deployed pack (deterministic)
+    needs: mode
+    if: inputs.mode == 'deploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # A deploy record runs on every push to main and installs the pinned
+    # toolchain, so its token only reads code and writes one issue.
+    concurrency:
+      group: detection-deploy-record
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
       issues: write
-      pull-requests: write
     steps:
       - name: Checkout org CI home (for the harness)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,13 +85,12 @@ jobs:
           path: .org-ci
           persist-credentials: false
 
-      - name: Checkout detections repo at main
+      - name: Checkout detections repo at the deployed commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: work
-          ref: main
-          fetch-depth: 0
-          persist-credentials: true
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install the harness
         run: |
@@ -67,18 +98,21 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install -q -r .org-ci/tools/detection-pipeline/requirements.txt
 
-      - name: Compile proof + pack hash (deploy mode)
-        if: inputs.mode == 'deploy'
+      # The record must describe a pack that passes its own proof: a main that
+      # was merged red is reported as a red run, not recorded as deployed.
+      - name: Prove the pack, then compute its hash
         run: |
           set -euo pipefail
-          .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py compile work
+          harness=.org-ci/tools/detection-pipeline/pipeline.py
+          for stage in lint conventions replay sweep compile; do
+            .venv/bin/python "$harness" "$stage" work
+          done
           : > empty.jsonl
-          .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py evaluate work empty.jsonl verdicts.jsonl | tee evaluate.out
+          .venv/bin/python "$harness" evaluate work empty.jsonl verdicts.jsonl | tee evaluate.out
           grep -o "pack_hash=[a-f0-9]*" evaluate.out | head -1 > pack-hash.txt
           cat pack-hash.txt
 
-      - name: Record the deployed pack (deploy mode)
-        if: inputs.mode == 'deploy'
+      - name: Record the deployed pack
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -104,28 +138,74 @@ jobs:
             gh issue create --title "Deployed pack record" --label deployed-pack --body-file pack-body.md >/dev/null
           fi
 
+  promote:
+    name: Promote soaked shadow bindings (deterministic)
+    needs: mode
+    if: inputs.mode == 'promote-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: detection-deploy-promote
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout org CI home (for the harness)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo at main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the harness
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/pip install -q -r .org-ci/tools/detection-pipeline/requirements.txt
+
+      - name: Refuse to promote from a red main
+        run: |
+          set -euo pipefail
+          for stage in lint conventions replay sweep compile; do
+            .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py "$stage" work
+          done
+
       - name: Promote check (deterministic soak scan)
-        if: inputs.mode == 'promote-check'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SOAK_DAYS: ${{ inputs.soak-days }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json, os, subprocess, sys
+          .venv/bin/python - <<'PY'
+          import glob, json, os, subprocess, time
+          import yaml
           soak = int(os.environ["SOAK_DAYS"])
           bindings = json.load(open("work/deploy/bindings.json"))["bindings"]
           def git(*args):
               return subprocess.run(["git", "-C", "work"] + list(args),
                                     text=True, capture_output=True, check=True).stdout.strip()
-          import glob
-          import yaml
+          def last_change(*args):
+              out = git("log", "-1", "--format=%ct", "main", *args)
+              return int(out) if out else 0
           by_id = {}
           for path in glob.glob("work/rules/*/*.yml"):
               data = yaml.safe_load(open(path))
-              by_id[str(data["id"])] = path
-          now = int(git("log", "-1", "--format=%ct", "main"))
+              if isinstance(data, dict) and data.get("id"):
+                  by_id[str(data["id"])] = path
+          # Wall-clock now: the last commit on main is a stale "now" when main
+          # has been quiet, which is exactly when soak windows elapse.
+          now = int(time.time())
           ripe = []
           for b in bindings:
               if b.get("mode") != "shadow":
@@ -133,7 +213,18 @@ jobs:
               path = by_id.get(str(b.get("id")))
               if not path:
                   continue
-              changed = int(git("log", "-1", "--format=%ct", "main", "--", path.replace("work/", "", 1)))
+              rel = path.replace("work/", "", 1)
+              stem = os.path.splitext(os.path.basename(rel))[0]
+              # The soak restarts on any change to the rule, its fixtures, or
+              # the binding's introduction (-S finds the commit that added the id).
+              changed = max(
+                  last_change("--", rel),
+                  last_change("--", f"tests/{stem}"),
+                  last_change(f"-S{b['id']}", "--", "deploy/bindings.json"),
+              )
+              if changed == 0:
+                  print(f"{b['id']}: no history found; not promoted")
+                  continue
               age_days = (now - changed) // 86400
               print(f"{b['id']}: shadow for {age_days}d (soak {soak}d)")
               if age_days >= soak:
@@ -164,10 +255,20 @@ jobs:
           git checkout -b "$branch"
           git add deploy/bindings.json
           git commit -m "detections: promote soaked shadow bindings to live"
-          git push origin "$branch"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          # The checkout keeps no credentials (the model step must not see the
+          # write token); authenticate for this one push only, through git's
+          # environment config so the header never appears in a process's argv.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push origin "$branch"
           {
-            echo "Promote check: the bindings in this PR have soaked in shadow for at least the configured window with their rules unchanged on main."
+            echo "Promote check: the bindings in this PR have soaked in shadow for at least the configured window with their rules, fixtures and binding unchanged on main, and main passes every pipeline stage."
             echo ""
             echo "**Human-merge-only** (the repo merge law overrides 12.6 step 5's auto-merge eligibility - recorded in docs/catalogue.md). Promoting a binding changes what the evaluator enforces; the owner's click is the approval."
+            echo ""
+            echo "Soak is calendar-based today: shadow alert and false-positive counts are not yet a promotion condition, so review them before merging."
           } > ../promote-body.md
           gh pr create --title "detections: promote soaked bindings to live" --body-file ../promote-body.md --head "$branch"

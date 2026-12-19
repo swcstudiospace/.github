@@ -42,6 +42,9 @@ jobs:
     name: Fetch, dedupe and file intel drops
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    concurrency:
+      group: intel-intake
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -59,7 +62,7 @@ jobs:
         with:
           path: work
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
@@ -171,8 +174,34 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import datetime, json, re
+          import datetime, json, re, sys
           drops = json.load(open("drops.json"))["drops"]
+          # The model's output is data until it passes the same shape the
+          # lint stage will enforce: one drop per fetched item, nothing
+          # invented, ATT&CK technique ids only.
+          known = {str(i["id"]) for i in json.load(open("new-items.json"))}
+          seen = set()
+          for d in drops:
+              problems = []
+              if not isinstance(d, dict):
+                  problems.append("not an object")
+              else:
+                  if str(d.get("id")) not in known:
+                      problems.append(f"id {d.get('id')!r} is not a fetched item")
+                  if str(d.get("id")) in seen:
+                      problems.append("duplicate drop for one item")
+                  seen.add(str(d.get("id")))
+                  for key in ("source", "summary", "techniques"):
+                      if key not in d:
+                          problems.append(f"missing '{key}'")
+                  techniques = d.get("techniques")
+                  if not isinstance(techniques, list) or not all(
+                          isinstance(t, str) and re.fullmatch(r"T\d{4}(\.\d{3})?", t)
+                          for t in techniques):
+                      problems.append("techniques must be a list of ATT&CK ids (T1059 or T1059.004)")
+              if problems:
+                  print(f"refused drop {d!r:.120}: {'; '.join(problems)}")
+                  sys.exit(1)
           today = datetime.date.today().isoformat()
           for d in drops:
               slug = re.sub(r"[^a-z0-9]+", "-", str(d["id"]).lower()).strip("-")
@@ -188,7 +217,15 @@ jobs:
           git checkout -b "$branch"
           git add intel
           git commit -m "intel: intake drops $(date -u +%Y-%m-%d)"
-          git push origin "$branch"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          # The checkout keeps no credentials (the model step must not see the
+          # write token); authenticate for this one push only, through git's
+          # environment config so the header never appears in a process's argv.
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push origin "$branch"
           {
             echo "New intel drops from Intel Intake (fetch + dedupe deterministic; ATT&CK mapping and summaries by Muse; no indicator invented - context-only items are marked as such)."
             echo ""
