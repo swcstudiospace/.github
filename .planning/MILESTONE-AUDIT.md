@@ -37,5 +37,5 @@ Scope: Milestone 1 (Expansion, phases 1-6) and Milestone 2 (Toolkit and platform
 
 | # | Gap | Owner | Why |
 | --- | --- | --- | --- |
-| G9 | The five PRs of this pass merged without a Muse 5/5 (quota); re-review owed after 2026-12-21 | agent | recorded exception, HITL Y6 |
+| G9 | The five PRs of this pass merged without a Muse 5/5 (quota); the review gate was bypassed, including on security-sensitive #62. Re-review is BLOCKING gate O6: no further reliance on the heads (pins, tags, dependent work, milestone complete) until each has a recorded 5/5, #62 first, by a human reviewer before 2026-12-21 or Muse after | agent, human reviewer | open; HITL O6 (exception Y6), SYNC-QUEUE item 6 |
 | G10 | DaC items deliberately left: negated-clause absent-field semantics, shadow-signal promotion, hash-pinned installs, App-token bot PRs, web3 baselines | human decision | each changes alerting or needs a secret |

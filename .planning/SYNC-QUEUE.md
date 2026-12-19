@@ -7,6 +7,7 @@
 | 3 | Linear Expansion sub-issues in graph-mapping (n1: 48834, 48835, 48836, 48837, 48838, 48840, 48841) | close on PR evidence | not verified this run; closing needs each issue read and its Notion row found |
 | 4 | Linear SPE-48839 (n1 host-pending: branch-protection reads) | record: main has no protection, rulesets none | the evidence is in required-checks.md; posting after the admin decision |
 | 5 | Notion and Linear rows for toolkit phases 7 to 10 | create | not done: kickoff owns row creation (see TRACKER-MAP) |
+| 6 | Linear issue and Notion row for HITL O6 (re-review of #61, #62, #63, detections #8, #9; #62 first) | create as a blocking open item; close only on a recorded 5/5 per head | not written from CI (CI sessions make no tracker writes); the next owner or sync pass creates it. Until then HITL O6 and audit G9 are the record |
 
 ## Status update (2026-12-16)
 
