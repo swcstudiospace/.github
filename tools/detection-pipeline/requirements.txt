@@ -6,7 +6,7 @@
 # so a rule that passes here behaves identically there. NOTE: PyYAML is
 # pinned at 6.0.4 because pySigma requires pyyaml>=6.0.4,<7.0.0 - an
 # earlier 6.0.3 pin made this file unresolvable.
-sigma-cli==4.1.2
+sigma-cli==4.2.0
 pysigma-backend-sqlite==2.3.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 yamllint==1.38.0
