@@ -9,4 +9,4 @@
 sigma-cli==4.1.2
 pysigma-backend-sqlite==2.3.0
 PyYAML==6.0.4
-yamllint==1.37.1
+yamllint==1.38.0
