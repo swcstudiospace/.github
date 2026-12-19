@@ -32,7 +32,8 @@ runs:
       env:
         OMP_EXPECTED_VERSION: ${{ inputs.version }}
         OMP_REF: ${{ inputs.ref }}
-      run: |
+      # The only GITHUB_PATH write is the fixed "$HOME/.local/bin" the installer populates.
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
         curl -fsSL https://omp.sh/install | sh -s -- --binary --ref "$OMP_REF"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"

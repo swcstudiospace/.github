@@ -76,6 +76,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,10 +113,12 @@ jobs:
 
       - name: Install dependencies
         if: inputs.install-command != ''
-        run: ${{ inputs.install-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.install-command }} # zizmor: ignore[template-injection]
 
       - name: Audit
-        run: ${{ inputs.audit-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.audit-command }} # zizmor: ignore[template-injection]
 
   secret-scan:
     name: Secret scan (gitleaks)
@@ -126,6 +130,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout trusted scanner config (default branch)
         if: inputs.trusted-base
@@ -175,6 +180,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3

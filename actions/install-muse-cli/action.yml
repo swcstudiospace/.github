@@ -22,7 +22,8 @@ runs:
       env:
         MUSE_VERSION: ${{ inputs.version }}
         MUSE_SHA256: ${{ inputs.sha256 }}
-      run: |
+      # The only GITHUB_PATH write is the fixed "$RUNNER_TEMP/bin" the installer just populated.
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
         base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
         curl -fsSL "$base" -o "$RUNNER_TEMP/muse-manifest.json"

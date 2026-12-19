@@ -37,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -51,6 +53,32 @@ jobs:
 
       - name: Workflow hardening guard tests
         run: python3 -m unittest discover -s tools/policy-checks/tests
+
+      - name: setup-core tests
+        run: python3 -m unittest discover -s actions/setup-core/tests
+
+      # Installs the org-pinned Sigma toolchain so the real-matcher tests run
+      # (without it they skip), and so a Dependabot bump of those pins is
+      # exercised by this gate.
+      - name: Detection pipeline tests
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check -q -r tools/detection-pipeline/requirements.txt
+          python3 -m unittest discover -s tools/detection-pipeline/tests
+
+      - name: Install actionlint 1.7.12 (sha256 checked)
+        env:
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+
+      - name: actionlint
+        run: bash tools/policy-checks/actionlint_gate.sh "$RUNNER_TEMP/actionlint"
 
   # Fail-closed twin for fork PRs. The `Red Team` job below is skipped on a
   # fork PR (estate fork guard) and GitHub counts a skipped required check as

@@ -121,7 +121,7 @@ jobs:
               --jq '.artifacts[] | select(.expired == false) | .id' > artifact-ids.txt || true
             while IFS= read -r aid; do
               [ -n "$aid" ] || continue
-              gh api "repos/${{ github.repository }}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
+              gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
             done < artifact-ids.txt
             python3 - <<'PY'
           import glob, pathlib, zipfile

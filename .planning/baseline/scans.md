@@ -39,3 +39,18 @@ Five of the flagged files are byte-identical to `main`: `ci-standard.yml`, `muse
 - Low, hardening: `probe()` (line 89) runs `subprocess.run(exe, shell=True)` where `exe` comes from the `MUSE_USAGE_COMMAND` environment variable (default `muse usage`). The composite has no input for it, so only the calling job's environment can set it. Not exploitable as written. Replace with an argv list if the variable must stay.
 - `actions/setup-core/action.yml`: allowlisted repository, 40-hex ref, path fixed to `.org-core`, outputs written only after validation, pinned checkout with `persist-credentials: false`. No finding. The composite runs Core's python at the pinned ref by design; that is the trust boundary.
 - The two security subagents did not yield. Their results were checked by the orchestrator against the source lines above.
+
+## Update 2026-12-19 (code-quality pass)
+
+Same command and zizmor 1.33.1, run on the branch `chore/code-quality-hardening` before and after the edits.
+
+| | Active findings | High | Medium | Low | Informational |
+| --- | --- | --- | --- | --- | --- |
+| Before (main 06088d1) | 83 | 13 | 8 | 59 | 3 |
+| After | 64 | 0 | 2 | 59 | 3 |
+
+- template-injection (11 high): `muse-triage.yml` now passes `label-allowlist` and `route-map` through `env` and reads the allowlist with `json.loads(os.environ[...])`; `ci-standard.yml` and `security-standard.yml` pass `runtime` through `env`. The caller-supplied `*-command` inputs run caller code in the caller's runner by design; each carries `# zizmor: ignore[template-injection]` and a one-line reason.
+- github-env (2 high): `actions/install-muse-cli` and `actions/install-omp-cli` write only a fixed directory to `GITHUB_PATH`; ignored with a reason.
+- artipacked: six read-only checkouts now set `persist-credentials: false` (`ci-standard.yml`, `security-standard.yml` x3, `validate.yml`, `provider-select-tests.yml`). The remaining medium findings are the two Muse review checkouts (`muse-review.yml`, `muse-review-reusable.yml`); those jobs push fixes, so changing them needs a run that proves the push path.
+- Not changed, by owner decision: the unpinned `omp.sh` installer stays a documented open risk (H-E). Composite per-action tests stay out of scope (H-C).
+- zizmor and gitleaks now run report-only on PRs (`security-scan-report.yml`, PR #52); the "neither tool is in CI" line above is stale.
