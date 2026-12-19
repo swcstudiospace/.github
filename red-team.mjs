@@ -169,7 +169,11 @@ function checkYaml(files) {
       const m = line.match(/^\s*-?\s*uses:\s*['"]?([^'"\s#]+)['"]?/);
       if (!m) continue;
       const ref = m[1];
-      if (ref.startsWith("./") || ref.startsWith("../") || ref.includes("REPLACE-WITH-ORG-CI-RELEASE-SHA")) continue;
+      if (ref.startsWith("./") || ref.startsWith("../")) continue;
+      // Placeholder exemption is for workflow-templates/ only (same rule as
+      // check_action_pins.py, review finding F-4); elsewhere it would let a
+      // real workflow bypass the pin check with a mutable ref.
+      if (ref.includes("REPLACE-WITH-ORG-CI-RELEASE-SHA") && /(^|[\\/])workflow-templates[\\/]/.test(file)) continue;
       const at = ref.lastIndexOf("@");
       const pinned = ref.startsWith("docker://") ? /@sha256:[0-9a-f]{64}$/.test(ref) : at !== -1 && SHA40.test(ref.slice(at + 1));
       if (!pinned) problems.push(`line ${n + 1}: mutable uses: ref ${ref}`);

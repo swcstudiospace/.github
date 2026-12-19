@@ -80,6 +80,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The org composites are checked out at the exact commit this reusable
       # was called at (job.workflow_sha), so the setup actions a run
@@ -118,12 +120,15 @@ jobs:
 
       - name: Install dependencies
         if: inputs.install-command != ''
-        run: ${{ inputs.install-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.install-command }} # zizmor: ignore[template-injection]
 
       - name: Install dependencies (runtime default)
         if: inputs.install-command == ''
+        env:
+          RUNTIME: ${{ inputs.runtime }}
         run: |
-          case "${{ inputs.runtime }}" in
+          case "${RUNTIME}" in
             bun) bun install --frozen-lockfile ;;
             node) npm ci ;;
             python) pip install -r requirements.txt ;;
@@ -133,15 +138,19 @@ jobs:
 
       - name: Lint
         if: inputs.lint-command != ''
-        run: ${{ inputs.lint-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.lint-command }} # zizmor: ignore[template-injection]
 
       - name: Typecheck
         if: inputs.typecheck-command != ''
-        run: ${{ inputs.typecheck-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.typecheck-command }} # zizmor: ignore[template-injection]
 
       - name: Test
-        run: ${{ inputs.test-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.test-command }} # zizmor: ignore[template-injection]
 
       - name: Build
         if: inputs.build-command != ''
-        run: ${{ inputs.build-command }}
+        # Caller-supplied command by design: it runs in the caller's own runner.
+        run: ${{ inputs.build-command }} # zizmor: ignore[template-injection]

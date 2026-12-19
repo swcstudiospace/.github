@@ -7,13 +7,17 @@
 #
 # Ecosystems are limited to what this repo actually contains (Wave 1
 # forensic + manifest sweep, 2026-12-11): GitHub Actions references
-# throughout, and one pip requirements file under tools/. No package.json,
+# throughout (workflows and the composites under actions/*/), and one
+# pip requirements file under tools/. No package.json,
 # bun.lock, go.mod, Cargo.toml or Dockerfile exists in this repo, so no
 # npm/bun/gomod/cargo/docker entries are declared.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # "/" covers .github/workflows; the composites live under actions/*/.
+    directories:
+      - "/"
+      - "/actions/*"
     schedule:
       interval: "weekly"
       day: "monday"
