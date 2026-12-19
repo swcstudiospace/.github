@@ -149,10 +149,14 @@ def run_select(env_extra):
         # Variables set above (BACKOFF_SECONDS/SELECTION_FILE/GITHUB_OUTPUT/
         # GITHUB_STEP_SUMMARY/PATH/REPOSITORY) are intentional defaults.
         for _k in ("FORCE_PROVIDER", "PROVIDER_ORDER", "ACTOR", "MUSE_MODEL",
+                   "CLAUDE_MODEL", "DEEPSEEK_MODEL",
                    "QWEN_MODEL", "OPENROUTER_MODEL", "MUSE_USAGE_OUTPUT_FILE",
+                   "CLAUDE_PROBE_OUTPUT_FILE", "DEEPSEEK_PROBE_OUTPUT_FILE",
                    "QWEN_PROBE_OUTPUT_FILE", "OPENROUTER_PROBE_OUTPUT_FILE",
-                   "MUSE_HTTP_STATUS", "QWEN_HTTP_STATUS", "OPENROUTER_HTTP_STATUS",
-                   "MUSE_PROBE_EXIT_CODE", "QWEN_PROBE_EXIT_CODE",
+                   "MUSE_HTTP_STATUS", "CLAUDE_HTTP_STATUS", "DEEPSEEK_HTTP_STATUS",
+                   "QWEN_HTTP_STATUS", "OPENROUTER_HTTP_STATUS",
+                   "MUSE_PROBE_EXIT_CODE", "CLAUDE_PROBE_EXIT_CODE", "DEEPSEEK_PROBE_EXIT_CODE",
+                   "QWEN_PROBE_EXIT_CODE",
                    "OPENROUTER_PROBE_EXIT_CODE", "MUSE_USAGE_COMMAND",
                    "PAYLOAD_SIZE_BYTES", "PAYLOAD_CHANNEL", "ACTOR_PERMISSION",
                    "DEPRECATED_ACTOR", "GITHUB_ACTOR", "GITHUB_REPOSITORY",
@@ -175,26 +179,70 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual((d["provider"], d["reason"]), ("muse", "available"))
 
-    def test_muse_exhausted_advances_to_qwen_tentative(self):
+    def test_muse_exhausted_advances_to_claude_tentative(self):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d["provider"], "qwen")
+        self.assertEqual(d["provider"], "claude")
+        self.assertEqual(d["model"], "claude-haiku-5-5")
         self.assertEqual(d["evidence"][0]["classification"], "usage-exhausted")
-        # Qwen evidence records the no-preflight limitation.
-        self.assertEqual(d["evidence"][1]["matched_pattern"], "no-preflight-by-design")
+        # Claude (Anthropic API) has no preflight -> tentative selection.
+        self.assertEqual(d["evidence"][1]["matched_pattern"], "no-probe-supplied")
 
-    def test_muse_and_qwen_exhausted_advances_to_openrouter(self):
+    def test_muse_claude_exhausted_advances_to_deepseek_tentative(self):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "deepseek")
+        self.assertEqual(d["model"], "deepseek-v4-flash-vision-exp")
+
+    def test_muse_claude_deepseek_exhausted_advances_to_qwen(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
+                           "DEEPSEEK_PROBE_OUTPUT_FILE": str(FIX / "deepseek-usage-exhausted.txt")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "qwen")
+        self.assertEqual(d["model"], "qwen4-max")
+        self.assertEqual(d["evidence"][3]["matched_pattern"], "no-preflight-by-design")
+
+    def test_muse_claude_deepseek_qwen_exhausted_advances_to_openrouter(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
+                           "DEEPSEEK_PROBE_OUTPUT_FILE": str(FIX / "deepseek-usage-exhausted.txt"),
                            "QWEN_PROBE_OUTPUT_FILE": str(FIX / "qwen-usage-exhausted.txt")})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(d["provider"], "openrouter")
+        self.assertEqual(d["model"], "meta/muse-ember-1.1:free")
 
     def test_all_exhausted_fails_closed(self):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
+                           "DEEPSEEK_PROBE_OUTPUT_FILE": str(FIX / "deepseek-usage-exhausted.txt"),
                            "QWEN_PROBE_OUTPUT_FILE": str(FIX / "qwen-usage-exhausted.txt"),
                            "OPENROUTER_PROBE_OUTPUT_FILE": str(FIX / "openrouter-usage-402.txt")})
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertEqual((d["provider"], d["reason"]), ("", "all-providers-usage-exhausted"))
+
+    def test_claude_http_401_auth_invalid_retries_then_fails_loudly(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_HTTP_STATUS": "401"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(d["provider"], "")
+        attempts = [e for e in d["evidence"]
+                    if e["provider"] == "claude" and e["classification"] == "auth-invalid"]
+        self.assertEqual(len(attempts), 2)  # initial + exactly one retry
+
+    def test_claude_http_429_usage_exhausted_advances_to_deepseek(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_HTTP_STATUS": "429"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "deepseek")
+
+    def test_deepseek_http_402_usage_exhausted_advances_to_qwen(self):
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
+                           "DEEPSEEK_HTTP_STATUS": "402"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "qwen")
 
     def test_auth_invalid_retries_once_then_fails_loudly_no_downgrade(self):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-auth-invalid.txt")})
@@ -271,7 +319,7 @@ class ProviderOrderTests(unittest.TestCase):
     def test_default_order_recorded_without_gate(self):
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertEqual(d["provider_order"], ["muse", "claude", "deepseek", "qwen", "openrouter"])
         self.assertNotIn("provider_order_gate", d)
 
     def test_non_muse_first_order_requires_admin(self):
@@ -279,8 +327,9 @@ class ProviderOrderTests(unittest.TestCase):
         # muse entirely, or a muse-first skip/reorder/trim such as
         # muse,openrouter / muse,openrouter,qwen / muse -- must not
         # silently downgrade the reviewer without admin approval.
-        for order in ("qwen,muse", "openrouter,muse", "qwen",
-                      "muse,openrouter", "muse,openrouter,qwen", "muse", "muse,qwen"):
+        for order in ("qwen,muse", "openrouter,muse", "claude,muse", "qwen",
+                      "muse,openrouter", "muse,openrouter,qwen", "muse", "muse,qwen",
+                      "muse,qwen,openrouter"):
             p, d = run_select({"PROVIDER_ORDER": order, "ACTOR_PERMISSION": "write", "ACTOR": "someone"})
             self.assertEqual(p.returncode, 2, (order, p.stderr))
             self.assertIsNone(d)
@@ -471,7 +520,7 @@ class AdminGateTrustTests(unittest.TestCase):
                     os.environ[k] = v
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(d["provider"], "muse")
-        self.assertEqual(d["provider_order"], ["muse", "qwen", "openrouter"])
+        self.assertEqual(d["provider_order"], ["muse", "claude", "deepseek", "qwen", "openrouter"])
         self.assertEqual(d["model"], "muse-ember-1.1")
         self.assertFalse(d["override"]["used"])
 
@@ -558,7 +607,7 @@ class AdminGateTrustTests(unittest.TestCase):
         # F-2: the allowed-provider list reads as a plain comma list, not a Python repr.
         p, _ = run_select({"FORCE_PROVIDER": "nope"})
         self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertIn("force_provider must be one of muse, qwen, openrouter", p.stderr)
+        self.assertIn("force_provider must be one of muse, claude, deepseek, qwen, openrouter", p.stderr)
         self.assertNotIn("['", p.stderr)
 
     def test_actor_with_consecutive_hyphens_is_not_a_login(self):
@@ -622,7 +671,7 @@ class CompositeWiringTests(unittest.TestCase):
         # Caller omits the input -> GH applies the action default, so the
         # env arrives as the default string (never unset) in the composite.
         default = self._input_default("provider_order")
-        self.assertEqual(default, "muse,qwen,openrouter")
+        self.assertEqual(default, "muse,claude,deepseek,qwen,openrouter")
         p, d = run_select({"PROVIDER_ORDER": default,
                            "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt")})
         self.assertEqual(p.returncode, 0, p.stderr)

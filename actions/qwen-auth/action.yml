@@ -1,8 +1,8 @@
 name: Qwen auth (org, soft-fail)
 description: >-
-  Materialise the enrolled Qwen subscription credentials for the fallback
-  review bot #1 in the three-bot review hierarchy (Muse > Qwen >
-  OpenRouter; see docs/three-bot-review.md). The input is a JSON bundle
+  Materialise the enrolled Qwen subscription credentials for fallback
+  review bot #4 in the five-bot review hierarchy (Muse > Claude >
+  DeepSeek > Qwen > OpenRouter; see docs/three-bot-review.md). The input is a JSON bundle
   {"settings": <the host's ~/.qwen/settings.json object>, "credentials":
   <the host's ~/.qwen/subscription_credentials.json object>}; this
   composite writes them to ~/.qwen/settings.json and

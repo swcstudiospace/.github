@@ -2,7 +2,7 @@
 
 The org's Actions estate, the 35 entries from the programme design
 (DESIGN.md §§4, 7, 11–14; summary in the programme's `CATALOGUE-V2.md`),
-plus the three-bot review composites added 2026-12-10.
+plus the review-chain composites added 2026-12-10 and extended to the five-bot hierarchy (Claude and DeepSeek API legs) on 2026-12-18.
 The repo README carries the short version; this document is the per-entry
 record: where the code lives, what state it is honestly in, and what proof
 backs that claim.
@@ -99,7 +99,7 @@ action is report-only and its issues cite the baseline as a proposal.
 | 34 | Postmortem Drafter | `.github/workflows/postmortem-drafter.yml` | `incident` issue closes | C drafts · D verifies timestamps/ids | built (Wave 3d) | static-proven + validator observation: ran end-to-end; its anti-fabrication validator rejected the draft (bare clock times are not in its gathered ISO-timestamp set) and the action failed closed — contract question recorded, not a pass |
 | 35 | Engineering Digest | `.github/workflows/engineering-digest.yml` | weekly | D gathers · C narrates (no invented numbers) | built (Wave 3d) | dispatch-proven (scratch: digest issue filed) |
 
-## Review-bot composites (three-bot hierarchy, 2026-12-10)
+## Review-bot composites (five-bot hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter)
 
 Supporting composites for entry 1's fallback bots (`docs/three-bot-review.md`);
 not programme-design entries, so unnumbered. The review template inlines the
@@ -111,7 +111,7 @@ same logic; org workflows that check out `./.org-ci` use these, as they use
 | — | Install Qwen CLI | `actions/install-qwen-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; npm pin `0.28.6`, no runtime claim) |
 | — | Install Omp CLI | `actions/install-omp-cli/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; installer has no version pin — optional expected-version check fails closed on mismatch) |
 | — | Qwen auth (soft-fail) | `actions/qwen-auth/action.yml` | composite step (org workflows / template inline) | D only | built | static-proven (YAML parse only; empty secret is a no-op note so Muse-only runs never break, malformed bundles fail closed) |
-| — | Provider select (exhaustion-only, `provider_order`) | `actions/provider-select/action.yml` | composite step (review template) | C probes · D selects | built | unit-proven by `provider-select-tests.yml` (56 tests per copy) |
+| — | Provider select (exhaustion-only, `provider_order`, five providers) | `actions/provider-select/action.yml` | composite step (review template) | C probes · D selects | built | unit-proven by `provider-select-tests.yml` (61 tests) |
 | — | Setup Core (gsd-pstack) | `actions/setup-core/action.yml` | composite step (org workflows) | D only | built | static-proven; first run is in the ship packet |
 
 ---

@@ -1,7 +1,7 @@
 # provider-select — exhaustion-only provider hierarchy
 
 Composite action implementing the Wave 2 provider-select contract for the
-three-bot hierarchy **Muse > Qwen > OpenRouter** (`docs/three-bot-review.md`).
+five-bot hierarchy **Muse > Claude > DeepSeek > Qwen > OpenRouter** (`docs/three-bot-review.md`).
 It selects **exactly one** provider for a job and writes the selection to a
 job-scoped selection file **before any provider/review step runs**, so
 parallel provider runs are structurally impossible and every later step
@@ -15,7 +15,7 @@ usage exhaustion advances the hierarchy**.
 
 | Class | Behaviour |
 | --- | --- |
-| `usage-exhausted` | Advance to the next provider (Muse → Qwen → OpenRouter). All three exhausted → **fail closed** (exit 3, no provider selected, no review, no merge). |
+| `usage-exhausted` | Advance to the next provider (Muse → Claude → DeepSeek → Qwen → OpenRouter). All five exhausted → **fail closed** (exit 3, no provider selected, no review, no merge). |
 | `auth-invalid` | Retry once with backoff, then **fail loudly** (exit 2). Never downgrade. |
 | `subscription-inactive` | Retry once with backoff, then **fail loudly**. Never downgrade. |
 | `provider-outage` | Retry once with backoff, then **fail loudly**. Never downgrade. |
@@ -30,7 +30,9 @@ output → `malformed-output`; an empty result with a non-zero exit →
 | Provider | Signal | Limitation |
 | --- | --- | --- |
 | Muse | Patterns in `muse usage` preflight output (`classify.py`: usage/quota/weekly-limit wording, e.g. "weekly usage limit reached", "usage exhausted", "insufficient credits"). The action runs `muse usage` itself, or classifies a caller-captured file (`muse_usage_output_file`). | Pattern-based: wording the CLI has never emitted cannot be listed in advance, so unmatched failures fall to the conservative classes above rather than advancing. |
-| Qwen | **No reliable preflight signal exists** — by design (see `actions/qwen-auth`): the subscription token is short-lived (~900 s) and a probe could race the host's token rotation. When Muse is exhausted, Qwen is selected *tentatively* (recorded in the selection file with `matched_pattern: no-preflight-by-design`) and **Qwen's first real invocation must be classified** with `classify.py` (plan n6 default): if that classification is `usage-exhausted`, the caller advances to OpenRouter; any other failure class follows the retry-once-then-fail-loudly rule. | Exhaustion is only knowable after a real Qwen invocation has failed; there is no preflight proof Qwen can serve. |
+| Claude (Anthropic API) | HTTP **401/403** auth-invalid, **402/429** usage-exhausted, 5xx provider-outage, and quota wording in the first real invocation (`claude_http_status` / `claude_probe_output_file`). | No reliable preflight exists; without a supplied probe/status, reaching Claude selects it tentatively (`matched_pattern: no-probe-supplied`) and the first invocation must be classified with `classify.py`. |
+| DeepSeek (DeepSeek API) | Same HTTP and wording classification as Claude (`deepseek_http_status` / `deepseek_probe_output_file`). | No reliable preflight exists; without a supplied probe/status, reaching DeepSeek selects it tentatively (`matched_pattern: no-probe-supplied`). |
+| Qwen | **No reliable preflight signal exists** — by design (see `actions/qwen-auth`): the subscription token is short-lived (~900 s) and a probe could race the host's token rotation. When the earlier legs are exhausted, Qwen is selected *tentatively* (recorded in the selection file with `matched_pattern: no-preflight-by-design`) and **Qwen's first real invocation must be classified** with `classify.py` (plan n6 default): if that classification is `usage-exhausted`, the caller advances to OpenRouter; any other failure class follows the retry-once-then-fail-loudly rule. | Exhaustion is only knowable after a real Qwen invocation has failed; there is no preflight proof Qwen can serve. |
 | OpenRouter (via Omp) | HTTP **402** / **429** responses and quota/credits wording in Omp output (`openrouter_http_status` / `openrouter_probe_output_file`). | Without a supplied probe/status, reaching OpenRouter selects it tentatively; its invocation output must likewise be classified with `classify.py`. |
 
 `classify.py` is usable standalone by any step that runs a provider:
@@ -75,8 +77,10 @@ unit ships the action plus this contract and does not edit that workflow):
         id: provider
         uses: ./.org-ci/actions/provider-select
         with:
+          claude_model: ${{ vars.ULTRATHINK_CLAUDE_REVIEW_MODEL || 'claude-haiku-5-5' }}
+          deepseek_model: ${{ vars.ULTRATHINK_DEEPSEEK_REVIEW_MODEL || 'deepseek-v4-flash-vision-exp' }}
           openrouter_model: ${{ vars.ULTRATHINK_OPENROUTER_MODEL || 'meta/muse-ember-1.1:free' }}
-          # force_provider: qwen   # testing only; repo-admin gated, recorded
+          # force_provider: claude   # testing only; repo-admin gated, recorded
 
       - name: Run Muse review
         if: steps.provider.outputs.provider == 'muse'
@@ -97,7 +101,7 @@ in those cases — fail-closed by construction.
 
 ## Manual override (`force_provider`, admin-gated, recorded)
 
-For testing, `force_provider: muse|qwen|openrouter` skips probing and
+For testing, `force_provider: muse|claude|deepseek|qwen|openrouter` skips probing and
 selects that provider — **only** when the triggering actor is a repository
 admin. The gate follows the repo's `gh api` pattern: the action checks
 `gh api repos/<repo>/collaborators/<actor>/permission` and requires
@@ -126,7 +130,7 @@ Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `ove
 
 ## Provider order
 
-`provider_order` (default `muse,qwen,openrouter`) sets the hierarchy: an ordered,
+`provider_order` (default `muse,claude,deepseek,qwen,openrouter`) sets the hierarchy: an ordered,
 non-empty, duplicate-free subset of `muse`, `qwen` and `openrouter`. Unset uses
 the default; an explicitly empty value or empty comma segments
 (`muse,,qwen`, trailing commas) are invalid and fail with exit 2 before any
@@ -134,12 +138,12 @@ probe runs, never silently normalized to the default (segments are
 trimmed and lowercased first, so `MUSE, QWEN` resolves to `muse,qwen`
 and a value normalizing to the default order needs no admin gate --
 the resulting order is identical). Any order other than the default
-`muse,qwen,openrouter` — any reorder or trim, including muse-first
+`muse,claude,deepseek,qwen,openrouter` — any reorder or trim, including muse-first
 trims/reorders such as `muse,openrouter` or `muse,openrouter,qwen`, and any
 non-muse-first order — deviates from the default hierarchy and requires a
 repo admin, like `force_provider` — otherwise reordering would be an
 ungated equivalent of forcing a weaker provider. A forced provider must
-appear in the configured order. Adding a fourth provider needs a probe, a classifier pattern
+appear in the configured order. Adding a provider needs a probe, a classifier pattern
 set and a `DEFAULT_MODELS` entry in `select_provider.py`; the input alone does not
 add one.
 
@@ -150,6 +154,6 @@ python3 -m unittest discover -s actions/provider-select/tests -v
 ```
 
 Fixture-based (`fixtures/*.txt`): every class per provider, the
-conservative unknown rule, hierarchy advance Muse→Qwen→OpenRouter,
+conservative unknown rule, hierarchy advance Muse→Claude→DeepSeek→Qwen→OpenRouter,
 all-exhausted fail-closed, retry-exactly-once on `auth-invalid`, and the
 admin gate on `force_provider`.

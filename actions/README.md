@@ -16,7 +16,7 @@ Proof levels follow the catalogue: **static-proven** = YAML and shape checks onl
 | `qwen-auth` | Writes Qwen credentials from `QWEN_AUTH_JSON`. Empty secret is a no-op so Muse-only runs never break; a malformed bundle fails closed. | none | static-proven |
 | `setup-node-pinned` | `actions/setup-node` at the org's pinned SHA; one bump point. | SHA `949feb24…` | static-proven |
 | `setup-bun-pinned` | `oven-sh/setup-bun` at the org's pinned SHA; one bump point. | SHA `0c5077e5…` | static-proven |
-| `provider-select` | Exhaustion-only provider hierarchy. Selects exactly one provider before any review step. `provider_order` sets the tier order. | none | unit-proven in `provider-select-tests.yml`; the `provider_order` tests are static until that workflow runs on the PR |
+| `provider-select` | Exhaustion-only five-provider hierarchy (Muse > Claude > DeepSeek > Qwen > OpenRouter). Selects exactly one provider before any review step. `provider_order` sets the tier order. Claude and DeepSeek are API-key providers (`ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`) with no install composite. | none | unit-proven in `provider-select-tests.yml`; the `provider_order` tests are static until that workflow runs on the PR |
 | `setup-core` | Checks out Core (GSD-Core + pstack) at a pinned 40-hex SHA and proves its python entry points run. | caller supplies `ref` | static-proven; first host run is in the ship packet |
 
 ## Rules every action follows

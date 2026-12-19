@@ -1,8 +1,8 @@
 name: Install Omp CLI (org)
 description: >-
-  Install the omp CLI at the pinned binary ref, the fallback review bot
-  #2 (OpenRouter route) in the three-bot review hierarchy (Muse > Qwen
-  > OpenRouter; see docs/three-bot-review.md). The installer
+  Install the omp CLI at the pinned binary ref, fallback review bot #5
+  (OpenRouter route) in the five-bot review hierarchy (Muse > Claude >
+  DeepSeek > Qwen > OpenRouter; see docs/three-bot-review.md). The installer
   (https://omp.sh/install) installs the standalone binary to
   ~/.local/bin at the pinned --ref and verifies its sha256 against the
   release signed manifest before installing; this composite appends

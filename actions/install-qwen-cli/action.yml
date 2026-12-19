@@ -1,8 +1,8 @@
 name: Install Qwen CLI (org pinned)
 description: >-
-  Install the qwen CLI from npm at the org-pinned version, the fallback
-  review bot #1 in the three-bot review hierarchy (Muse > Qwen >
-  OpenRouter; see docs/three-bot-review.md). Mirrors the install-muse-cli
+  Install the qwen CLI from npm at the org-pinned version, fallback
+  review bot #4 in the five-bot review hierarchy (Muse > Claude >
+  DeepSeek > Qwen > OpenRouter; see docs/three-bot-review.md). Mirrors the install-muse-cli
   pattern: the version is the org's single bump point, the install is
   proven with `qwen --version`, and nothing lands in the workspace - the
   global npm prefix on the hosted runner holds the package, so the fix

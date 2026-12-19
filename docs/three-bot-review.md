@@ -1,21 +1,25 @@
-# Three-bot review hierarchy (Muse > Qwen > OpenRouter)
+# Five-bot review hierarchy (Muse > Claude > DeepSeek > Qwen > OpenRouter)
 
-Owner decision (HITL, 2026-12-10): the ultrathink review driver runs
-three review bots that replace each other in a fixed hierarchy. Muse is
-primary; when it cannot serve a review, Qwen takes over; when Qwen
-cannot, OpenRouter (via the omp CLI) finishes the run. The org caller
-template (`workflow-templates/muse-review.yml`) installs all three CLIs
-and passes the hierarchy env; the driver itself lives in
-`swcstudiospace/ultrathink` (`src/ship/muse-ci.ts` and its reviewer
+Owner direction (extends the 2026-12-10 three-bot decision; 2026-12-18):
+the ultrathink review driver runs five review bots that replace each
+other in a fixed hierarchy. Muse stays primary; when it cannot serve a
+review, Claude (Anthropic API) takes over; then DeepSeek (DeepSeek API),
+then Qwen, then OpenRouter (via the omp CLI). Claude and DeepSeek are
+API-key providers (no CLI install); the org caller template
+(`workflow-templates/muse-review.yml`) installs the Muse, Qwen and Omp
+CLIs and passes the hierarchy env and API keys. The driver itself lives
+in `swcstudiospace/ultrathink` (`src/ship/muse-ci.ts` and its reviewer
 modules) at the pinned `REVIEWER_REF`.
 
 ## The hierarchy
 
-| Order | Bot | CLI | Model | Max reasoning |
-| --- | --- | --- | --- | --- |
-| 1 (primary) | Muse | `muse exec` | `muse-ember-1.0` (pinned) | `--reasoning-effort max` |
-| 2 (fallback) | Qwen | `qwen` | `qwen4-max` | settings `model.reasoningEffort: "max"` (the CLI has no reasoning argv flag) |
-| 3 (fallback) | OpenRouter | `omp -p` | `meta/muse-ember-1.1:free` (default, swappable) | `--thinking max` |
+| Order | Bot | Transport / CLI | Model | Credential | Max reasoning |
+| --- | --- | --- | --- | --- | --- |
+| 1 (primary) | Muse | `muse exec` | `muse-ember-1.0` (pinned) | `MUSE_AUTH_JSON` + `MUSE_OAUTH_TOKEN` | `--reasoning-effort max` |
+| 2 (fallback) | Claude | Anthropic Messages API (`api.anthropic.com`) | `claude-haiku-5-5` (`ULTRATHINK_CLAUDE_REVIEW_MODEL`) | `ANTHROPIC_API_KEY` | single completion, `max_tokens` 4096 |
+| 3 (fallback) | DeepSeek | DeepSeek API (`api.deepseek.com`; text diff only) | `deepseek-v4-flash-vision-exp` (`ULTRATHINK_DEEPSEEK_REVIEW_MODEL`) | `DEEPSEEK_API_KEY` | single completion, `max_tokens` 4096 |
+| 4 (fallback) | Qwen | `qwen` | `qwen4-max` | `QWEN_AUTH_JSON` | settings `model.reasoningEffort: "max"` (the CLI has no reasoning argv flag) |
+| 5 (fallback) | OpenRouter | `omp -p` | `meta/muse-ember-1.1:free` (default, swappable) | `OPENROUTER_API_KEY` | `--thinking max` |
 
 - **Trigger: any transport failure** (owner chose `any_error`, not just
   quota exhaustion): auth failure, quota/usage rejection, timeout,
@@ -24,9 +28,10 @@ modules) at the pinned `REVIEWER_REF`.
 - **Replace-on-failure, sticky per run**: once a run falls to a lower
   bot, it stays there for the rest of that run (including fix-loop
   iterations); it does not bounce back to Muse mid-run.
-- **Fail-open at the provider layer**: the fallback installs and
-  credentials are soft-fail. An absent `QWEN_AUTH_JSON` or
-  `OPENROUTER_API_KEY` is a no-op note, never a job error, so Muse-only
+- **Fail-open at the provider layer**: the fallback credentials are
+  soft-fail. An absent `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`,
+  `QWEN_AUTH_JSON` or `OPENROUTER_API_KEY` skips that leg (named in the
+  final error when every leg fails), never a job error, so Muse-only
   runs keep working exactly as before. Muse itself keeps its existing
   fail-closed contract (REQ-MR-04): with no Muse credential the driver
   still exits before any review. If every bot in the chain fails, the
@@ -42,7 +47,7 @@ the `provider-select` exhaustion-only contract:
 | Lane | Advance rule | On auth/outage/malformed |
 | --- | --- | --- |
 | Merge gate (this driver) | Usage exhaustion only, via `provider-select` selection file | Retry once, then fail loudly — no silent downgrade of the gate |
-| Advisory (triage, digest, non-gating review) | Any transport error, sticky per run | Falls through Muse → Qwen → OpenRouter |
+| Advisory (triage, digest, non-gating review) | Any transport error, sticky per run | Falls through Muse → Claude → DeepSeek → Qwen → OpenRouter |
 
 All-exhausted at the gate fails closed: no review, no merge.
 Review mode is ordered fallback (U5), not a sequential panel.
@@ -68,6 +73,19 @@ variable is unset. To change the CI model without a commit:
 gh variable set ULTRATHINK_OPENROUTER_MODEL --org swcstudiospace --visibility all --body "<openrouter model id>"
 ```
 
+### Claude and DeepSeek models
+
+The Claude and DeepSeek legs default to `claude-haiku-5-5` and
+`deepseek-v4-flash-vision-exp`; override without a commit:
+
+```sh
+gh variable set ULTRATHINK_CLAUDE_REVIEW_MODEL --org swcstudiospace --visibility all --body "claude-haiku-5-5"
+gh variable set ULTRATHINK_DEEPSEEK_REVIEW_MODEL --org swcstudiospace --visibility all --body "deepseek-v4-flash-vision-exp"
+```
+
+An invalid model id fails the leg naming the variable; the driver never
+substitutes another model.
+
 ## Secrets and variables — exact provisioning commands
 
 All review secrets are org-level with `--visibility all`, matching the
@@ -75,7 +93,25 @@ existing `MUSE_*` secrets. **Never echo a secret value**; the commands
 below read from files or stdin, and the `jq` bundling one-liner writes
 straight to a mode-0600 file without printing token values.
 
-### OPENROUTER_API_KEY (fallback bot #3; also usable by qwen's OpenAI route)
+### ANTHROPIC_API_KEY (fallback bot #2 — Claude API)
+
+```sh
+# Paste the key at the hidden prompt (no shell history, no echo):
+gh secret set ANTHROPIC_API_KEY --org swcstudiospace --visibility all
+# Or from a file that holds only the key:
+gh secret set ANTHROPIC_API_KEY --org swcstudiospace --visibility all < /path/to/anthropic-api.key
+```
+
+### DEEPSEEK_API_KEY (fallback bot #3 — DeepSeek API)
+
+```sh
+# Paste the key at the hidden prompt (no shell history, no echo):
+gh secret set DEEPSEEK_API_KEY --org swcstudiospace --visibility all
+# Or from a file that holds only the key:
+gh secret set DEEPSEEK_API_KEY --org swcstudiospace --visibility all < /path/to/deepseek-api.key
+```
+
+### OPENROUTER_API_KEY (fallback bot #5; also usable by qwen's OpenAI route)
 
 ```sh
 # Paste the key at the hidden prompt (no shell history, no echo):
@@ -84,7 +120,7 @@ gh secret set OPENROUTER_API_KEY --org swcstudiospace --visibility all
 gh secret set OPENROUTER_API_KEY --org swcstudiospace --visibility all < /path/to/openrouter.key
 ```
 
-### QWEN_AUTH_JSON (fallback bot #2)
+### QWEN_AUTH_JSON (fallback bot #4)
 
 A JSON bundle of the subscription host's two `~/.qwen` files:
 `{"settings": <settings.json object>, "credentials":
@@ -136,9 +172,13 @@ gh variable set ULTRATHINK_OPENROUTER_MODEL --org swcstudiospace --visibility al
 
 | Env | Value | Purpose |
 | --- | --- | --- |
-| `ULTRATHINK_REVIEW_HIERARCHY` | `"on"` | Enables the three-bot chain |
-| `ULTRATHINK_OPENROUTER_MODEL` | `vars.ULTRATHINK_OPENROUTER_MODEL` or `meta/muse-ember-1.1:free` | Bot #3 model |
-| `OPENROUTER_API_KEY` | secret | Bot #3 auth (omp reads it from env; no login/store needed) |
+| `ULTRATHINK_REVIEW_HIERARCHY` | `"on"` | Enables the five-bot chain |
+| `ULTRATHINK_CLAUDE_REVIEW_MODEL` | `vars.ULTRATHINK_CLAUDE_REVIEW_MODEL` or `claude-haiku-5-5` | Claude leg model |
+| `ULTRATHINK_DEEPSEEK_REVIEW_MODEL` | `vars.ULTRATHINK_DEEPSEEK_REVIEW_MODEL` or `deepseek-v4-flash-vision-exp` | DeepSeek leg model |
+| `ANTHROPIC_API_KEY` | secret | Claude leg auth (Anthropic API) |
+| `DEEPSEEK_API_KEY` | secret | DeepSeek leg auth (DeepSeek API) |
+| `ULTRATHINK_OPENROUTER_MODEL` | `vars.ULTRATHINK_OPENROUTER_MODEL` or `meta/muse-ember-1.1:free` | Bot #5 model |
+| `OPENROUTER_API_KEY` | secret | Bot #5 auth (omp reads it from env; no login/store needed) |
 | `SUBSTRATE_URL` / `SUBSTRATE_TOKEN` | secrets | Substrate work-order emission |
 | `ULTRATHINK_CI_UPLIFT` | `"on"` | CI uplift pass |
 | `MUSE_PANEL_SECRET` | secret | Review panel |
@@ -157,7 +197,7 @@ The hierarchy env above is **inert** until that pin moves to a commit
 whose driver reads it. The pending bump is owned by the orchestrator
 and happens only after the driver PR merges:
 
-1. Merge the ultrathink driver PR (three-bot hierarchy + five-tool
+1. Merge the ultrathink driver PR (five-bot hierarchy + five-tool
    wiring) and take the merged commit SHA on `main`.
 2. Edit `REVIEWER_REF` in `workflow-templates/muse-review.yml` to that
    SHA and remove the `PENDING BUMP` comment.
@@ -187,6 +227,9 @@ and happens only after the driver PR merges:
 The review template inlines the same logic (its convention — the Muse
 install is inline too); org workflows that check out `./.org-ci` use the
 composites, exactly as they use `install-muse-cli`/`muse-auth` today.
+Claude and DeepSeek are API-key providers (`ANTHROPIC_API_KEY`,
+`DEEPSEEK_API_KEY`) called directly by the driver over HTTPS, so they
+need no CLI install composite.
 
 ## Template hardening (2026-12-10)
 
