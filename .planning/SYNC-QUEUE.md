@@ -19,3 +19,14 @@
 - Done: item 1 (Notion Task Checks set to Blocked), item 2 (SPE-48827 comment), item 3 (n1 closures, all eight), item 4 (SPE-48839 closed with protection evidence).
 - Superseded: item 5 (toolkit rows). Covered by SPE-50945 and SPE-50946; no duplicate issues.
 - Host-only, not a tracker action: first setup-core run on a scratch repository (toolkit handoff step).
+
+## Sync pass 2026-12-19 (gsd-poteto orchestration)
+
+Linear (read back with `list_issues` / `get_issue` after the write):
+
+- Done with their sub-issues: Expansion n1 SPE-48827, n2 SPE-48831, n3 SPE-48830, n4 SPE-48829, n6 SPE-48832, n7 SPE-48833; Toolkit SPE-50942, 50943, 50944, 50945, 50946, 50947, 50948. Wave 5 SPE-47680 with SPE-47681 to 47684.
+- Left open on purpose: SPE-48828 (n5 decisions; O1 deferred, O3 and O4 open) and its 8 sub-issues; SPE-50949 (n8 wave plan; Phase 8 complete held) and its 8 sub-issues; Wave 6 SPE-47685, Wave 7 SPE-47689; programme parents SPE-46229 and SPE-47662.
+- Not changed, unverified against git: SPE-47676 to 47678 (Wave 4 sub-issues), SPE-46252 to 46262 (older programme waves). Needs a per-issue read against the detections and provider-select history before closing.
+- Comments with evidence posted on SPE-48827, 48828, 50942, 50943, 50944, 50947, 50948, 50949, 47680.
+
+Notion (Agent Task Graph data source `collection://be3418f0-d2d8-411b-8677-fa8a95ee63be`): Issue and Sub-Issue rows of both graphs for the closed nodes set to Status Done, Linear State Done, Completed 2026-12-19. Rows for SPE-48828 (n5) and SPE-50949 (n8) untouched. The two Task rows are updated separately.

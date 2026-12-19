@@ -10,6 +10,11 @@
 - **Wave 6 Sandchest (SPE-47685) — INSTALLED + SSL LIVE 2026-12-17**: Sandchest installed on the VPS at `/opt/sandchest` (pinned commit `2489af0`), containers web+postgres healthy on `127.0.0.1:3000`. Cloudflare DNS for `sandchest.swcstudio.space` resolves (proxied, 172.67.209.85 / 104.21.58.224). Let's Encrypt cert issued 2026-12-17 (expires 2027-03-16, issuer Let's Encrypt YE2), pending SSL vhost installed, `nginx -t` exit 0, reload done. Public verification: `https://sandchest.swcstudio.space/api/health` → 200 `{"ok":true}`; `https://sandchest.swcstudio.space/setup` → 200, service in setup mode awaiting GitHub App creation.
 - **Wave 6 remaining owner action (only one)**: Ove's GitHub App setup click — retrieve the one-time link on the VPS with `cd /opt/sandchest/docker && docker compose logs web | grep setup`. Wave 6 / SPE-47685 stays **In Progress** until that click.
 
+## 2026-12-19 update (gsd-poteto orchestration)
+
+- Main is 97eb105. PR #56 (quality pass), dependabot #45-#47 merged; #43/#44/#49 closed unmerged; detections #1, #5, #2 merged, then #6 fixed their caller permissions. Details: STATE.md Run 6, MILESTONE-AUDIT.md.
+- Detections merges are no longer pending (owner authorised them 2026-12-19); Ove's remaining owner actions: Wave 6 GitHub App click, O1 values, O3, O4.
+
 ## Open items
 
 - **Detections merges are Ove's (human-merge-only)**: detections PR #5 (Wave 5 packs, fully green) and seed PRs #1/#2 remain open awaiting his merge clicks.
