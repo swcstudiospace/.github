@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
@@ -190,9 +192,11 @@ class HelperTests(PipelineCase):
 
 class LintTests(PipelineCase):
     def test_clean_corpus_passes_and_writes_report(self):
-        self.rule("r")
+        bound = self.rule("r")
         self.write("intel/drop.json", {"source": "s", "summary": "x", "techniques": []})
-        self.write("deploy/bindings.json", {"bindings": [{"id": "x", "target": "t", "mode": "shadow"}]})
+        self.write(
+            "deploy/bindings.json", {"bindings": [{"id": bound["id"], "target": "t", "mode": "shadow"}]}
+        )
         rc, out = run(P.cmd_lint, self.corpus, str(self.corpus / "report.json"))
         self.assertEqual(rc, 0)
         self.assertNotIn("::error::", out)
@@ -244,7 +248,7 @@ class ConventionsTests(PipelineCase):
             drop=("author", "falsepositives"),
             status="shipping",
             level="catastrophic",
-            tags=["attack.execution"],  # a tactic-only attack.* tag still satisfies the mapping rule
+            tags=["attack.execution", "attack.t1059"],
         )
         rc, problems = self.problems()
         self.assertEqual(rc, 1)
@@ -252,14 +256,15 @@ class ConventionsTests(PipelineCase):
         self.assertIn("missing required field 'falsepositives'", problems)
         self.assertIn("status must be one of", problems)
         self.assertIn("level must be one of", problems)
-        self.assertNotIn("no attack.* tag", problems)
+        self.assertNotIn("no ATT&CK technique tag", problems)
 
-    def test_attack_tag_is_mandatory(self):
+    def test_attack_technique_tag_is_mandatory(self):
         self.rule("none", tags=["cve.2024.1", 42])
         self.rule("missing", drop=("tags",))
+        self.rule("tactic_only", tags=["attack.execution"])
         rc, problems = self.problems()
         self.assertEqual(rc, 1)
-        self.assertEqual(problems.count("no attack.* tag"), 2)
+        self.assertEqual(problems.count("no ATT&CK technique tag"), 3)
 
     def test_id_must_be_unique_uuid_scalar(self):
         shared = str(uuid.uuid4())
@@ -531,11 +536,11 @@ class CoverageTests(PipelineCase):
         _, _, report = self.coverage()
         self.assertEqual(report["techniques"], {})
 
-    def test_malformed_baseline_degrades_to_quality_two(self):
+    def test_malformed_baseline_scores_two_and_fails_the_stage(self):
         self.make_covered_rule("r")
         self.write("baselines/linux/bad.json", "{nope")
         rc, out, report = self.coverage()
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(report["techniques"], {"T1059.004": 2})
         self.assertIn("::error::", out)
 
@@ -590,6 +595,22 @@ class EvaluateTests(PipelineCase):
         self.assertEqual(rc, 2)
         self.assertIn("events file not found", out)
 
+    def test_non_utf8_events_file_is_a_named_data_error(self):
+        self.bindings([])
+        self.events.write_bytes(b'{"a": "\xff"}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 2)
+        self.assertIn("not UTF-8", out)
+
+    def test_bound_rule_that_fails_to_load_is_named_not_reported_absent(self):
+        self.bindings([{"id": "ghost", "target": "t", "mode": "live"}])
+        self.write("rules/broken.yml", "title: t\ntitle: u\n")
+        self.events.write_text("")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("broken.yml: cannot load rule: ", out)
+        self.assertIn("or it is in an unloadable rule file above", out)
+
     def test_malformed_manifests_are_data_errors(self):
         self.events.write_text("")
         for body, needle in (
@@ -642,22 +663,35 @@ class EvaluateTests(PipelineCase):
         self.assertIn("verdicts_written=0", out)
         self.assertEqual(self.verdicts.read_text(), "")
 
-    def test_bindings_naming_absent_rules_warn(self):
+    def test_binding_without_a_rule_fails_the_run(self):
         self.bindings([{"id": "ghost", "target": "t", "mode": "live"}])
         self.events.write_text("")
         rc, out = self.evaluate()
-        self.assertEqual(rc, 0)
-        self.assertIn("::warning::bindings name rules the pack does not contain", out)
+        self.assertEqual(rc, 1)
+        self.assertIn("::error::", out)
+        self.assertIn("binds rule ghost, which the pack does not contain", out)
 
-    def test_conversion_failure_skips_rule_with_warning(self):
-        self.patch_matcher(boom_matcher)
-        bound = self.rule("bound")
-        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+    def test_rule_that_cannot_evaluate_fails_closed_but_others_still_run(self):
+        def one_bad(rule_data, events):
+            if rule_data["title"] == "Rule bad":
+                raise RuntimeError("boom")
+            return fake_matcher(rule_data, events)
+
+        self.patch_matcher(one_bad)
+        bad = self.rule("bad")
+        good = self.rule("good")
+        self.bindings(
+            [
+                {"id": bad["id"], "target": "t", "mode": "live"},
+                {"id": good["id"], "target": "t", "mode": "live"},
+            ]
+        )
         self.events.write_text('{"hit": true}\n')
         rc, out = self.evaluate()
-        self.assertEqual(rc, 0)
-        self.assertIn("cannot convert for evaluation: boom", out)
-        self.assertIn("verdicts_written=0", out)
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot evaluate: RuntimeError: boom", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 1)
 
 
 class MainDispatchTests(PipelineCase):
@@ -753,6 +787,214 @@ class RealMatcherTests(PipelineCase):
         status, detail = P.replay_rule(self.corpus, self.load("bad"))
         self.assertEqual(status, "error")
         self.assertTrue(detail)
+
+
+class HardeningTests(PipelineCase):
+    """Untrusted-input and fail-closed behaviour; runs without pySigma."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch_matcher()
+
+    def conventions(self):
+        rc, _ = run(P.cmd_conventions, self.corpus, str(self.corpus / "conv.json"))
+        return rc, "\n".join(self.report("conv.json")["problems"])
+
+    def lint(self):
+        rc, _ = run(P.cmd_lint, self.corpus, str(self.corpus / "lint.json"))
+        return rc, "\n".join(self.report("lint.json")["problems"])
+
+    def test_duplicate_yaml_key_is_a_parse_failure_not_last_one_wins(self):
+        self.write(
+            "rules/dup.yml",
+            "title: t\nlevel: low\nlevel: critical\ndetection:\n  s: {A: b}\n  condition: s\n",
+        )
+        rc, problems = self.lint()
+        self.assertEqual(rc, 1)
+        self.assertIn("duplicate mapping key 'level'", problems)
+
+    def test_yaml_merge_keys_expand_and_are_not_duplicates(self):
+        self.write(
+            "rules/merge.yml",
+            "title: t\nbase: &b {A: b, C: d}\ndetection:\n  s:\n    <<: *b\n    C: e\n  condition: s\n",
+        )
+        (rule,) = P.load_rules(self.corpus)
+        self.assertIsNone(rule["error"])
+        self.assertEqual(rule["data"]["detection"]["s"], {"A": "b", "C": "e"})
+
+    def test_non_list_tags_and_unhashable_vocabulary_values_do_not_crash(self):
+        self.rule("scalar_tags", tags=5)
+        self.rule("listy", status=["test"], level={"a": 1})
+        rc, problems = self.conventions()
+        self.assertEqual(rc, 1)
+        self.assertIn("tags must be a list", problems)
+        self.assertIn("status must be one of", problems)
+        self.assertIn("level must be one of", problems)
+
+    def test_intel_drop_that_is_not_an_object_is_a_problem(self):
+        self.write("intel/null.json", "null")
+        self.write("intel/list.json", "[1]")
+        rc, problems = self.lint()
+        self.assertEqual(rc, 1)
+        self.assertEqual(problems.count("intel drop must be a JSON object"), 2)
+
+    def test_bindings_must_point_at_a_rule_once(self):
+        bound = self.rule("r")
+        self.write(
+            "deploy/bindings.json",
+            {
+                "bindings": [
+                    {"id": bound["id"], "target": "t", "mode": "shadow"},
+                    {"id": bound["id"], "target": "t", "mode": "shadow"},
+                    {"id": "no-such-rule", "target": "t", "mode": "shadow"},
+                ]
+            },
+        )
+        rc, problems = self.lint()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"rule {bound['id']} is bound twice", problems)
+        self.assertIn("binds rule no-such-rule, which no file under rules/ carries", problems)
+
+    def test_rule_file_stems_must_be_unique_because_fixtures_are_keyed_by_stem(self):
+        self.rule("foo")
+        self.write("rules/sub/foo.yml", json.dumps({**self.rule("other"), "id": str(uuid.uuid4())}))
+        rc, problems = self.conventions()
+        self.assertEqual(rc, 1)
+        self.assertIn("rule file stem 'foo' also used by", problems)
+
+    def test_logsource_product_cannot_name_a_path(self):
+        self.rule("evil", logsource={"product": "../outside"})
+        rc, problems = self.conventions()
+        self.assertEqual(rc, 1)
+        self.assertIn("logsource.product '../outside' must match", problems)
+
+    def test_sweep_never_reads_outside_baselines_through_the_product(self):
+        self.rule("evil", status="stable", logsource={"product": "../outside"})
+        self.write("outside/ev.json", {"hit": True})  # would match if it were read
+        rc, out = run(P.cmd_sweep, self.corpus, str(self.corpus / "sw.json"))
+        self.assertEqual(rc, 1)
+        self.assertIn("invalid logsource.product '../outside'", out)
+        self.assertNotIn("matched", out)
+
+    def test_a_symlinked_fixture_that_leaves_the_corpus_is_an_error_verdict(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / "secret.json"
+        secret.write_text('{"hit": true}')
+        self.rule("r")
+        link = self.corpus / "tests" / "r" / "positive" / "p.json"
+        link.parent.mkdir(parents=True)
+        os.symlink(secret, link)
+        status, detail = P.replay_rule(self.corpus, self.load("r"))
+        self.assertEqual(status, "error")
+        self.assertIn("resolves outside the corpus", detail)
+
+    def test_oversized_inputs_are_refused_with_the_file_named(self):
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
+            big = self.write("ev.json", '{"a": "0123456789"}')
+            with self.assertRaisesRegex(ValueError, "ev.json: larger than 8 bytes"):
+                P.load_events_file(big)
+            self.write("rules/big.yml", "title: " + "x" * 64 + "\n")
+            self.assertIn("larger than 8 bytes", self.load("big")["error"])
+
+    def test_a_crash_is_exit_two_with_an_error_report_not_a_failed_stage(self):
+        report = self.corpus / "crash.json"
+        with mock.patch.object(P, "cmd_lint", side_effect=RuntimeError("kaput")):
+            rc, out = run(P.main, ["lint", str(self.corpus), "--report", str(report)])
+        self.assertEqual(rc, 2)
+        self.assertIn("::error::lint: internal error: RuntimeError: kaput", out)
+        self.assertEqual(json.loads(report.read_text()), {"stage": "lint", "error": "RuntimeError: kaput"})
+
+    def test_regex_guard_flags_nested_quantifiers_and_invalid_patterns(self):
+        for bad in (r"(a+)+$", r"(\w+\s?)*x", r"(?:a*)*", r"(a{1,})+", "[unclosed"):
+            with self.subTest(pattern=bad):
+                self.assertIsNotNone(P.regex_problem(bad))
+        for good in (r"evil[0-9]$", r"^(abc|def)\d+$", r"a+b", r"(?:ab)+c"):
+            with self.subTest(pattern=good):
+                self.assertIsNone(P.regex_problem(good))
+
+    def test_single_file_baseline_is_swept_like_the_directory_form(self):
+        self.rule("r", status="stable")
+        self.write("baselines/linux.json", [{"hit": True}, {"hit": False}])
+        rc, out = run(P.cmd_sweep, self.corpus, str(self.corpus / "sw.json"))
+        self.assertEqual(rc, 1)
+        self.assertIn("matched 1/2 baseline events (stable rule", out)
+
+    def test_coverage_scores_a_rule_whose_fixtures_fail_as_one_and_adds_packs(self):
+        self.rule("broken", tags=["attack.t1059.004"])
+        self.fixture("broken", "positive", "p.json", {"hit": False})  # must fire, does not
+        self.fixture("broken", "negative", "n.json", {"hit": False})
+        self.write("packs/linux/burst.json", {"tags": ["attack.credential-access", "attack.t1110.001"]})
+        self.write("packs/schema/pack.schema.json", {"tags": ["attack.t9999"]})
+        rc, _ = run(P.cmd_coverage, self.corpus, str(self.corpus / "cov.json"), False)
+        self.assertEqual(rc, 0)
+        report = self.report("cov.json")
+        self.assertEqual(report["techniques"], {"T1059.004": 1, "T1110.001": 2})
+        colors = {t["techniqueID"]: t["color"] for t in report["layer"]["techniques"]}
+        self.assertEqual(colors, {"T1059.004": "#ef4444", "T1110.001": "#f59e0b"})
+
+
+@requires_sigma
+class RealHardeningTests(PipelineCase):
+    """The same fixes against the actual pySigma SQLite backend."""
+
+    def matches(self, detection, events):
+        return P.matched_indices(self.rule("r", detection={**detection, "condition": "s"}), events)
+
+    def test_absent_and_null_fields_are_null_not_empty_string(self):
+        exists = {"s": {"A|exists": True}}
+        self.assertEqual(self.matches(exists, [{"A": "x"}, {"B": "x"}, {"A": None}]), {0})
+        is_null = {"s": {"N": None}}
+        self.assertEqual(self.matches(is_null, [{"B": 1}, {"N": "x"}, {"N": ""}]), {0})
+
+    def test_json_booleans_match_sigma_true_and_false(self):
+        self.assertEqual(self.matches({"s": {"Flag": True}}, [{"Flag": True}, {"Flag": False}, {}]), {0})
+
+    def test_numeric_comparison_is_numeric_not_lexicographic(self):
+        events = [{"EventID": 10000}, {"EventID": "9999"}, {"EventID": 4624}]
+        self.assertEqual(self.matches({"s": {"EventID|gte": 4625}}, events), {0, 1})
+
+    def test_a_field_no_event_carries_is_a_non_match_not_an_error(self):
+        self.assertEqual(self.matches({"s": {"CommandLine": "evil"}}, [{"Other": "evil"}]), set())
+        self.assertEqual(
+            self.matches({"s": {"Image|fieldref": "ParentImage"}}, [{"Image": "a"}]), set()
+        )
+
+    def test_field_named_rowid_cannot_misattribute_matches(self):
+        events = [{"rowid": "zzz", "CommandLine": "benign"}, {"CommandLine": "evil"}]
+        self.assertEqual(self.matches({"s": {"CommandLine": "evil"}}, events), {1})
+
+    def test_field_names_differing_only_by_case_collapse_across_events_but_not_within_one(self):
+        detection = {"s": {"CommandLine": "evil"}}
+        self.assertEqual(self.matches(detection, [{"CommandLine": "evil"}, {"commandline": "evil"}]), {0, 1})
+        with self.assertRaisesRegex(ValueError, "differ only by case"):
+            self.matches(detection, [{"CommandLine": "benign", "commandline": "evil"}])
+
+    def test_event_field_cannot_use_the_reserved_index_name(self):
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            self.matches({"s": {"A": "x"}}, [{"__event_index__": 1, "A": "x"}])
+
+    def test_too_many_distinct_fields_is_refused(self):
+        event = {f"f{i}": "x" for i in range(P.MAX_COLUMNS + 1)}
+        with self.assertRaisesRegex(ValueError, "distinct fields"):
+            self.matches({"s": {"A": "x"}}, [event])
+
+    def test_catastrophic_regex_is_refused_at_compile_and_at_match_time(self):
+        data = self.rule("redos", detection={"s": {"CommandLine|re": "(a+)+$"}, "condition": "s"})
+        rc, out = run(P.cmd_compile, self.corpus, None)
+        self.assertEqual(rc, 1)
+        self.assertIn("nests an unbounded quantifier", out)
+        with self.assertRaises(sqlite3.OperationalError):
+            P.matched_indices(data, [{"CommandLine": "a" * 40 + "!"}])
+
+    def test_evaluate_exits_one_when_a_batch_cannot_be_evaluated(self):
+        rule = self.rule("r")
+        pack = self.corpus
+        self.write("deploy/bindings.json", {"bindings": [{"id": rule["id"], "target": "t", "mode": "live"}]})
+        events = self.write("ev.jsonl", '{"CommandLine": "evil", "commandline": "x"}\n')
+        rc, out = run(P.cmd_evaluate, pack, events, self.corpus / "v.jsonl")
+        self.assertEqual(rc, 1)
+        self.assertIn("differ only by case", out)
 
 
 if __name__ == "__main__":

@@ -22,17 +22,18 @@ deterministic tooling and this harness; the model drafts, humans merge.
 ## Subcommands
 
 Each stage writes a JSON report when `--report <path>` is given, prints
-`::error::` lines for failures, and exits 0 (pass) / 1 (fail) / 2 (usage).
+`::error::` lines for failures, and exits 0 (pass) / 1 (fail) / 2 (usage, or an internal error: a crash
+never reads as the 1 of a failed stage, and writes `{stage, error}` to the report).
 
 | Subcommand | §12.3 stage | What it does |
 | --- | --- | --- |
-| `lint <corpus>` | 1 (lint & schema) | YAML/JSON parse of every rule, intel drop and the bindings manifest; shape checks on the JSON surface (intel drops carry `source`/`summary`/`techniques`; bindings entries carry `id`/`target`/`mode` with mode ∈ `shadow|live`). |
-| `conventions <corpus>` | 2 (validation) | Org conventions from §12.2: `id` is a UUID, unique across the corpus; required metadata (`title`, `description`, `author`, `date`, `logsource`, `detection`, `falsepositives`); `status` ∈ experimental/test/stable/deprecated; `level` vocabulary; at least one `attack.*` tag (ATT&CK mapping is mandatory). |
+| `lint <corpus>` | 1 (lint & schema) | YAML/JSON parse of every rule, intel drop and the bindings manifest; shape checks on the JSON surface (intel drops are objects carrying `source`/`summary`/`techniques`; bindings entries carry `id`/`target`/`mode` with mode ∈ `shadow|live`, each id is bound once and names a rule under `rules/`). A duplicated YAML mapping key is a parse failure. |
+| `conventions <corpus>` | 2 (validation) | Org conventions from §12.2: `id` is a UUID, unique across the corpus; required metadata (`title`, `description`, `author`, `date`, `logsource`, `detection`, `falsepositives`); `status` ∈ experimental/test/stable/deprecated; `level` vocabulary; `tags` is a list with at least one ATT&CK **technique** tag (`attack.t1059.004`; a tactic-only tag does not satisfy the mapping); `logsource.product` is a plain name (it becomes a directory); rule file stems are unique (fixtures are keyed by stem). |
 | `replay <corpus>` | 3 (unit tests, both directions) | Fixture replay. A rule at `test`/`stable` **must** carry ≥1 positive and ≥1 negative fixture; every positive must fire, no negative may. `experimental` rules replay what fixtures they have and report (never block on) missing fixtures. |
-| `sweep <corpus>` | 4 (baseline FP sweep) | Rules replay over `baselines/<logsource.product>/**` benign corpora. A match on a `stable` rule blocks; anything else is reported. |
-| `compile <corpus>` | 5 (compile proof) | Every rule converts with every backend named in the bindings manifest (default: `sqlite`, the evaluator's backend). A backend named in bindings with no converter installed in the harness fails the stage — an untranslatable target must not merge. |
-| `coverage <corpus> [--write]` | 6 (coverage artefact) | Regenerates the ATT&CK Navigator layer JSON with the three-level quality scale (2 = rule exists untested; 3 = rule tested: fixtures pass + baseline clean). `--write` writes it to `<corpus>/coverage/navigator-layer.json`. No raw-percentage coverage claims (§12.11 point 4). |
-| `evaluate <pack> <events.jsonl> <verdicts.jsonl>` | runtime | The VPS evaluator core: loads a deployed pack (`rules/` + `deploy/bindings.json`), prints the **pack hash** (sha256 over rule files + bindings — the rule-set hash the evaluator reports), and appends one verdict per matching event for every bound rule. `shadow|live` mode is carried into the verdict; alerting is the caller's business, not the matcher's. |
+| `sweep <corpus>` | 4 (baseline FP sweep) | Rules replay over `baselines/<logsource.product>/**` (or the single file `baselines/<logsource.product>.json|jsonl`) benign corpora. A match on a `stable` rule blocks; anything else is reported. |
+| `compile <corpus>` | 5 (compile proof) | Every rule converts with every backend named in the bindings manifest (default: `sqlite`, the evaluator's backend), and every `\|re` pattern compiles and does not nest an unbounded quantifier (`(a+)+`: catastrophic backtracking; a heuristic guard). A backend named in bindings with no converter installed in the harness fails the stage — an untranslatable target must not merge. |
+| `coverage <corpus> [--write]` | 6 (coverage artefact) | Regenerates the ATT&CK Navigator layer JSON with the three-level quality scale (1 = rule exists, its fixtures fail; 2 = rule exists untested, or a JSON query pack under `packs/`; 3 = rule tested: fixtures pass + baseline clean). A malformed baseline fails the stage. `--write` writes it to `<corpus>/coverage/navigator-layer.json`. No raw-percentage coverage claims (§12.11 point 4). |
+| `evaluate <pack> <events.jsonl> <verdicts.jsonl>` | runtime | The VPS evaluator core: loads a deployed pack (`rules/` + `deploy/bindings.json`), prints the **pack hash** (sha256 over rule files + bindings — the rule-set hash the evaluator reports), and appends one verdict per matching event for every bound rule. `shadow|live` mode is carried into the verdict; alerting is the caller's business, not the matcher's. **Fails closed:** a bound rule that cannot evaluate, or a binding with no rule behind it, exits 1 (the other rules still write their verdicts) instead of reading as "no detections". |
 
 ## Corpus layout the harness expects
 
@@ -45,6 +46,8 @@ The detections repo layout (§12.12):
 │   ├── positive/*.json|jsonl    # events that MUST fire (one object per
 │   └── negative/*.json|jsonl    #   file, or a JSON array of events)
 ├── baselines/<logsource.product>/**/*.json|jsonl   # benign corpora
+│   (or baselines/<logsource.product>.json|jsonl, one file per product)
+├── packs/**/*.json              # JSON query packs (tags feed the coverage layer)
 ├── intel/*.json                 # threat-intel drops (the trigger surface)
 ├── deploy/bindings.json         # {bindings: [{id, target, mode}], backends: [...]}
 └── coverage/navigator-layer.json  # generated by `coverage --write`
@@ -57,6 +60,18 @@ not a finding (§12.7). **Keyword selections** (most SigmaHQ linux/auth
 rules) search the event's `message` field: the harness configures the
 SQLite backend with `fulltext_field="message"`, so an event for a
 keyword-based rule carries its raw log line in `message`.
+
+## Matcher semantics
+
+Events become rows of one SQLite table. A field an event lacks, or carries as
+`null`, is SQL `NULL` (so `|exists` and `field: null` behave as Sigma says);
+JSON booleans are `true`/`false`; lists and objects are canonical JSON text.
+Fields the rule names but no event carries become `NULL` columns, so they are
+a non-match, not an error. Field names are case-insensitive (SQLite): `Image`
+and `image` are one column across events, but one event carrying both is
+refused. Fixtures, baselines, rules and the evaluator's events file are capped
+at 16 MiB each, a batch at 1000 distinct fields, and a fixture or baseline that
+is a symlink leaving the corpus is refused.
 
 ## Dependencies
 
