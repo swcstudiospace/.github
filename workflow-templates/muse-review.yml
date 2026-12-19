@@ -80,10 +80,13 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "d88edb35086d20a50f5220ab277cd56d753d76ef"
-      # Five-bot hierarchy driver (ultrathink review-chain wiring, 2026-12-18):
+      # Held at the last reviewed pin (ultrathink #551): the proposed bump to
+      # d88edb35 is not merged until its muse-ci.ts diff has been reviewed.
+      REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
+      # Five-bot hierarchy driver (ultrathink #551, src/ship/review-hierarchy.ts):
       # Muse > Claude > DeepSeek > Qwen > OpenRouter on any failure. Claude and
-      # DeepSeek call their APIs; a leg whose secret is absent skips cleanly.
+      # DeepSeek call their APIs; at this pin a leg whose secret is absent is
+      # skipped ("<leg>: skipped (no <KEY>)", covered by review-hierarchy.test.ts).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -360,10 +363,11 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Five-bot hierarchy: Muse > Claude > DeepSeek > Qwen > OpenRouter. Claude
-          # and DeepSeek call their APIs; a leg whose secret is absent skips cleanly,
-          # so this lands safely before the org secrets are granted to a repo.
-          MUSE_SECURITY_AI_HIERARCHY: "on"
+          # Opt-in, default off: turning this on lets the Claude and DeepSeek
+          # security legs send PR diff content to the Anthropic and DeepSeek APIs
+          # with the secrets above. Adopters must enable it deliberately by
+          # setting the repo variable MUSE_SECURITY_AI_HIERARCHY to "on".
+          MUSE_SECURITY_AI_HIERARCHY: ${{ vars.MUSE_SECURITY_AI_HIERARCHY || 'off' }}
           SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
           ULTRATHINK_CI_UPLIFT: "on"
