@@ -9,7 +9,8 @@ in DESIGN.md section 12.11 point 6 — fixtures prove logic, the drift job's
 positive-control replay proves the deployed path).
 
 Subcommands (each writes a JSON report when --report is given, prints
-::error:: lines for failures, and exits 0 pass / 1 fail / 2 usage):
+::error:: lines for failures, and exits 0 pass / 1 fail / 2 usage or
+internal error):
 
   lint        <corpus>   YAML/JSON parse of every rule, intel drop and the
                          bindings manifest + shape checks on the JSON surface.
@@ -28,9 +29,10 @@ Subcommands (each writes a JSON report when --report is given, prints
                          every backend named in the bindings manifest
                          (default: sqlite, the evaluator's backend).
   coverage    <corpus>   Stage 6: ATT&CK Navigator layer JSON with the
-                         three-level quality scale (2 = rule exists untested,
-                         3 = rule tested: fixtures pass + baseline clean).
-                         Writes the layer to <corpus>/coverage/ when --write.
+                         three-level quality scale (1 = rule exists, fixtures
+                         fail; 2 = rule exists untested; 3 = rule tested:
+                         fixtures pass + baseline clean). Writes the layer to
+                         <corpus>/coverage/ when --write.
   evaluate    <pack> <events.jsonl> <verdicts.jsonl>
                          The VPS evaluator core: load a deployed pack (rules/
                          + deploy/bindings.json), print the pack hash, and
@@ -42,10 +44,12 @@ Subcommands (each writes a JSON report when --report is given, prints
 Fixtures live at tests/<rule-file-stem>/positive|negative/*.json — one event
 object per file, or a JSON array of events. Events are flat JSON objects;
 field names match the rule's logsource fields verbatim (dotted names are
-literal keys). Baselines live at baselines/<product>/**/*.jsonl|json.
+literal keys). Baselines live at baselines/<product>/**/*.jsonl|json, or as one
+file baselines/<product>.json|jsonl.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import re
@@ -58,7 +62,17 @@ import yaml
 
 STATUSES = {"experimental", "test", "stable", "deprecated"}
 LEVELS = {"informational", "low", "medium", "high", "critical"}
-ATTACK_TAG = re.compile(r"^attack\.(t\d{4}(\.\d{3})?|[a-z_]+)$")
+# A technique-level tag (attack.t1059 / attack.t1059.004). A tactic-only tag
+# (attack.execution) does not satisfy the mandatory ATT&CK mapping.
+TECHNIQUE_TAG = re.compile(r"^attack\.(t\d{4}(?:\.\d{3})?)$")
+# logsource.product becomes a directory name under baselines/: no separators,
+# no leading dot, so it can never leave that directory.
+PRODUCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_COLUMNS = 1000
+# Reserved column that carries the event's position in the batch. Matching by
+# position (not SQLite's rowid) means an event field can never shadow it.
+INDEX_COLUMN = "__event_index__"
 
 
 def fail_lines(lines):
@@ -66,27 +80,73 @@ def fail_lines(lines):
         print(f"::error::{line}")
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects a duplicated mapping key. PyYAML keeps the last
+    one silently, so a rule could carry a benign `detection:` shadowed by a
+    different one, or an `id` that differs from what a reviewer read."""
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in seen
+        except TypeError:  # unhashable key: SafeLoader reports it itself below
+            duplicate = False
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"duplicate mapping key {key!r}", key_node.start_mark
+            )
+        try:
+            seen.add(key)
+        except TypeError:
+            pass
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def inside(path: Path, root: Path):
+    """True when `path` really lives under `root` (symlinks resolved)."""
+    return path.resolve().is_relative_to(root.resolve())
+
+
 def load_rules(corpus: Path):
     rules = []
     for path in sorted((corpus / "rules").rglob("*.yml")) + sorted(
         (corpus / "rules").rglob("*.yaml")
     ):
+        entry = {"path": path, "stem": path.stem, "data": None, "error": None}
+        rules.append(entry)
+        if not inside(path, corpus):
+            entry["error"] = "resolves outside the corpus (symlink)"
+            continue
         try:
-            data = yaml.safe_load(path.read_text())
-        except yaml.YAMLError as exc:
-            rules.append({"path": path, "stem": path.stem, "data": None, "error": str(exc)})
+            if path.stat().st_size > MAX_FILE_BYTES:
+                entry["error"] = f"larger than {MAX_FILE_BYTES} bytes"
+                continue
+            data = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+        except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+            entry["error"] = str(exc)
             continue
         if not isinstance(data, dict):
-            rules.append(
-                {"path": path, "stem": path.stem, "data": None, "error": "rule is not a mapping"}
-            )
+            entry["error"] = "rule is not a mapping"
             continue
-        rules.append({"path": path, "stem": path.stem, "data": data, "error": None})
+        entry["data"] = data
     return rules
 
 
 def load_events_file(path: Path):
-    text = path.read_text().strip()
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: not UTF-8: {exc}") from exc
     if not text:
         return []
     try:
@@ -98,6 +158,17 @@ def load_events_file(path: Path):
         # file named, never an unhandled traceback (review finding, PR #16).
         raise ValueError(f"{path}: malformed JSON: {exc}") from exc
     return data if isinstance(data, list) else [data]
+
+
+def event_files(directory: Path, corpus: Path, recursive: bool):
+    """Event files under `directory`. A file whose real location leaves the
+    corpus (a symlink) is refused: fixtures and baselines are corpus data."""
+    find = directory.rglob if recursive else directory.glob
+    files = sorted(find("*.json")) + sorted(find("*.jsonl"))
+    for path in files:
+        if not inside(path, corpus):
+            raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+    return files
 
 
 def rule_queries(rule_data):
@@ -128,42 +199,136 @@ def qident(name):
     return '"' + str(name).replace('"', '""') + '"'
 
 
+def _selection_items(rule_data):
+    """Every (field-with-modifiers, value) pair the rule's selections test."""
+    detection = rule_data.get("detection")
+    if not isinstance(detection, dict):
+        return
+    for name, body in detection.items():
+        if name in ("condition", "timeframe"):
+            continue
+        for item in body if isinstance(body, list) else [body]:
+            if isinstance(item, dict):
+                yield from item.items()
+
+
+def rule_fields(rule_data):
+    """Field names the rule references (modifiers stripped). They become
+    columns even when no event carries them: SQLite fails a query on an absent
+    column, so a rule that names a field no fixture or event has would be an
+    "error" verdict instead of the plain non-match it is."""
+    fields = set()
+    for key, value in _selection_items(rule_data):
+        name, *modifiers = str(key).split("|")
+        if name:
+            fields.add(name)
+        if "fieldref" in modifiers and isinstance(value, str):
+            fields.add(value)
+    return fields
+
+
+def rule_regexes(rule_data):
+    """Every pattern a `|re` selection carries."""
+    for key, value in _selection_items(rule_data):
+        if "re" in str(key).split("|")[1:]:
+            for pattern in value if isinstance(value, list) else [value]:
+                if isinstance(pattern, str):
+                    yield pattern
+
+
+# Nested unbounded quantifier, e.g. (a+)+ or (\w+\s?)*: the shape behind
+# catastrophic backtracking. Python's `re` cannot be interrupted, so a rule
+# carrying one is refused up front. A heuristic guard, not a proof of safety.
+_NESTED_QUANTIFIER = re.compile(
+    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\d*\})"
+)
+
+
+@functools.lru_cache(maxsize=1024)
+def regex_problem(pattern):
+    """Why `pattern` must not run in the matcher, or None."""
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return f"invalid regular expression {pattern!r}: {exc}"
+    if _NESTED_QUANTIFIER.search(pattern):
+        return f"regular expression {pattern!r} nests an unbounded quantifier (ReDoS risk)"
+    return None
+
+
+def _regexp(pattern, value):
+    # SQLite's REGEXP operator has no built-in implementation (the pySigma
+    # sqlite backend renders |re with it): pattern first, per its convention.
+    if value is None:
+        return 0
+    problem = regex_problem(pattern)
+    if problem:
+        raise ValueError(problem)
+    return 1 if re.search(pattern, str(value)) else 0
+
+
+def _cell(value):
+    """An event value as a SQLite cell. Absent/null is NULL (so `|exists` and
+    `field: null` mean what Sigma says), booleans use the spelling the sqlite
+    backend compares against ('true'), and containers are canonical JSON."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return str(value)
+
+
+def _columns(events, extra):
+    """Map every lowercased field name to its column. SQLite identifiers are
+    case-insensitive, so `Image` and `image` are one column; one event that
+    carries both would have a value silently dropped, so it is refused."""
+    canon = {}
+    for name in sorted(extra) + sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
+        canon.setdefault(name.lower(), name)
+    if INDEX_COLUMN in canon:
+        raise ValueError(f"field name {INDEX_COLUMN!r} is reserved")
+    if len(canon) > MAX_COLUMNS:
+        raise ValueError(f"events carry {len(canon)} distinct fields (limit {MAX_COLUMNS})")
+    for number, event in enumerate(events):
+        if isinstance(event, dict):
+            lowered = [str(k).lower() for k in event]
+            if len(set(lowered)) != len(lowered):
+                raise ValueError(
+                    f"event {number} has field names that differ only by case; "
+                    "SQLite columns are case-insensitive, so it cannot be evaluated unambiguously"
+                )
+    return canon
+
+
 def matched_indices(rule_data, events):
     """Indices of `events` the rule matches, via the SQLite backend."""
     queries = rule_queries(rule_data)
     if not events:
         return set()
-    cols = set()
-    for event in events:
-        if isinstance(event, dict):  # a non-object event contributes no fields
-            cols.update(event.keys())
+    canon = _columns(events, rule_fields(rule_data) | {"message"})
+    names = sorted(canon.values())
     con = sqlite3.connect(":memory:")
-    # The pySigma sqlite backend renders the |re modifier with SQLite's
-    # REGEXP operator, which has no built-in implementation: Python's
-    # sqlite3 raises "no such function: REGEXP" unless one is registered.
-    # Register it (pattern first, per SQLite's operator convention) so
-    # regex rules evaluate in replay, sweep and evaluate alike. (Found by
-    # the Wave 4 seed corpus's vulnerable-version rule.)
-    con.create_function(
-        "REGEXP", 2,
-        lambda pattern, value: 1 if value is not None and re.search(pattern, str(value)) else 0)
+    con.create_function("REGEXP", 2, _regexp)
     try:
-        coldefs = ", ".join(f"{qident(c)} TEXT" for c in sorted(cols))
-        con.execute(f"CREATE TABLE logs ({coldefs})")
-        keys = sorted(cols)
-        marks = ", ".join("?" for _ in keys)
-        collist = ", ".join(qident(k) for k in keys)
-        for event in events:
-            if not isinstance(event, dict):
-                event = {}
+        coldefs = ", ".join(f"{qident(c)} TEXT" for c in names)
+        con.execute(f"CREATE TABLE logs ({qident(INDEX_COLUMN)} INTEGER, {coldefs})")
+        collist = ", ".join(qident(c) for c in [INDEX_COLUMN, *names])
+        marks = ", ".join("?" for _ in range(len(names) + 1))
+        for index, event in enumerate(events):
+            row = {}
+            if isinstance(event, dict):  # a non-object event contributes no fields
+                row = {canon[str(k).lower()]: _cell(v) for k, v in event.items()}
             con.execute(
                 f"INSERT INTO logs ({collist}) VALUES ({marks})",
-                ["" if event.get(k) is None else str(event.get(k, "")) for k in keys],
+                [index, *(row.get(name) for name in names)],
             )
         matched = set()
         for query in queries:
-            for row in con.execute(query.replace("SELECT *", "SELECT rowid, *", 1)):
-                matched.add(row[0] - 1)
+            select = query.replace("SELECT *", f"SELECT {qident(INDEX_COLUMN)}, *", 1)
+            for row in con.execute(select):
+                matched.add(row[0])
         return matched
     finally:
         # Conversion/evaluation errors are verdicts upstream; the
@@ -191,7 +356,7 @@ def fixtures_for(corpus: Path, stem: str, direction: str):
     events = []
     directory = corpus / "tests" / stem / direction
     if directory.is_dir():
-        for path in sorted(directory.glob("*.json")) + sorted(directory.glob("*.jsonl")):
+        for path in event_files(directory, corpus, recursive=False):
             events.extend(load_events_file(path))
     return events
 
@@ -210,6 +375,9 @@ def cmd_lint(corpus: Path, report):
             except json.JSONDecodeError as exc:
                 problems.append(f"{path}: intel JSON parse failed: {exc}")
                 continue
+            if not isinstance(drop, dict):
+                problems.append(f"{path}: intel drop must be a JSON object")
+                continue
             for key in ("source", "summary", "techniques"):
                 if key not in drop:
                     problems.append(f"{path}: intel drop missing required key '{key}'")
@@ -226,6 +394,10 @@ def cmd_lint(corpus: Path, report):
             elif bindings.get("bindings") is not None and not isinstance(bindings.get("bindings"), list):
                 problems.append("bindings.json: 'bindings' must be an array")
             else:
+                rule_ids = {
+                    str(r["data"].get("id")) for r in rules if r["data"] and r["data"].get("id")
+                }
+                bound_ids = set()
                 for entry in bindings.get("bindings") or []:
                     if not isinstance(entry, dict):
                         problems.append(f"bindings.json: entry is not an object: {entry!r}")
@@ -235,6 +407,15 @@ def cmd_lint(corpus: Path, report):
                             problems.append(f"bindings.json: entry missing '{key}': {entry}")
                     if entry.get("mode") not in ("shadow", "live"):
                         problems.append(f"bindings.json: mode must be shadow|live: {entry}")
+                    rid = entry.get("id")
+                    if isinstance(rid, str):
+                        if rid in bound_ids:
+                            problems.append(f"bindings.json: rule {rid} is bound twice")
+                        bound_ids.add(rid)
+                        if rid not in rule_ids:
+                            problems.append(
+                                f"bindings.json: binds rule {rid}, which no file under rules/ carries"
+                            )
     result = {"stage": "lint", "problems": problems, "rules": len(rules)}
     emit(report, result)
     fail_lines(problems)
@@ -244,6 +425,7 @@ def cmd_lint(corpus: Path, report):
 def cmd_conventions(corpus: Path, report):
     problems = []
     seen_ids = {}
+    stems = {}
     for rule in load_rules(corpus):
         data, path = rule["data"], rule["path"]
         if data is None:
@@ -267,13 +449,30 @@ def cmd_conventions(corpus: Path, report):
         for key in ("title", "description", "author", "date", "logsource", "detection", "falsepositives"):
             if key not in data:
                 problems.append(f"{path}: missing required field '{key}'")
-        if data.get("status") not in STATUSES:
+        if not (isinstance(data.get("status"), str) and data["status"] in STATUSES):
             problems.append(f"{path}: status must be one of {sorted(STATUSES)}")
-        if data.get("level") not in LEVELS:
+        if not (isinstance(data.get("level"), str) and data["level"] in LEVELS):
             problems.append(f"{path}: level must be one of {sorted(LEVELS)}")
-        tags = data.get("tags") or []
-        if not any(isinstance(t, str) and ATTACK_TAG.match(t) for t in tags):
-            problems.append(f"{path}: no attack.* tag (ATT&CK mapping is mandatory)")
+        tags = data.get("tags")
+        if not isinstance(tags, list):
+            problems.append(f"{path}: tags must be a list")
+            tags = []
+        if not any(isinstance(t, str) and TECHNIQUE_TAG.match(t) for t in tags):
+            problems.append(
+                f"{path}: no ATT&CK technique tag such as attack.t1059.004 "
+                "(a tactic-only tag does not satisfy the mandatory mapping)"
+            )
+        product = logsource_product(data)
+        if product and not PRODUCT.match(product):
+            problems.append(f"{path}: logsource.product {product!r} must match {PRODUCT.pattern}")
+        # Fixtures are keyed by the file stem, so two rules sharing one would
+        # share (and overwrite) each other's fixtures and report entries.
+        if rule["stem"] in stems:
+            problems.append(
+                f"{path}: rule file stem {rule['stem']!r} also used by {stems[rule['stem']]}; "
+                "fixtures are keyed by stem"
+            )
+        stems.setdefault(rule["stem"], str(path))
     result = {"stage": "conventions", "problems": problems, "rules": len(seen_ids)}
     emit(report, result)
     fail_lines(problems)
@@ -333,11 +532,23 @@ def baseline_events(corpus: Path, product: str):
         # would sweep every product's events against the rule
         # (review finding, PR #16).
         return []
+    if not PRODUCT.match(product):
+        # The product names a directory: a separator or `..` would walk out
+        # of baselines/ and sweep arbitrary files on the runner.
+        raise ValueError(f"invalid logsource.product {product!r} (expected {PRODUCT.pattern})")
     events = []
     base = corpus / "baselines" / product
     if base.is_dir():
-        for path in sorted(base.rglob("*.json")) + sorted(base.rglob("*.jsonl")):
+        for path in event_files(base, corpus, recursive=True):
             events.extend(load_events_file(path))
+    # The detections repo keeps one file per product (baselines/linux.json);
+    # the directory form is for larger corpora. Both are the same baseline.
+    for suffix in (".json", ".jsonl"):
+        single = corpus / "baselines" / f"{product}{suffix}"
+        if single.is_file():
+            if not inside(single, corpus):
+                raise ValueError(f"{single}: resolves outside the corpus (symlink)")
+            events.extend(load_events_file(single))
     return events
 
 
@@ -407,14 +618,42 @@ def cmd_compile(corpus: Path, report):
                 rule_queries(rule["data"])
             except Exception as exc:
                 failures.append(f"{rule['path']}: sqlite conversion failed: {exc}")
+        for pattern in rule_regexes(rule["data"]):
+            problem = regex_problem(pattern)
+            if problem:
+                failures.append(f"{rule['path']}: {problem}")
     result = {"stage": "compile", "failures": failures, "backends": backends}
     emit(report, result)
     fail_lines(failures)
     return 1 if failures else 0
 
 
+def pack_techniques(corpus: Path):
+    """Technique ids tagged by the JSON query packs under packs/ (the schema
+    directory is not a pack). Packs are proven by the packs' own runner, so
+    this harness scores them 2 at most: they exist, they are not replayed here."""
+    found = set()
+    packs = corpus / "packs"
+    if not packs.is_dir():
+        return found
+    for path in sorted(packs.rglob("*.json")):
+        if "schema" in path.relative_to(packs).parts or not inside(path, corpus):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            continue
+        tags = data.get("tags") if isinstance(data, dict) else None
+        for tag in tags if isinstance(tags, list) else []:
+            match = TECHNIQUE_TAG.match(str(tag))
+            if match:
+                found.add(match.group(1).upper())
+    return found
+
+
 def cmd_coverage(corpus: Path, report, write: bool):
     techniques = {}
+    errors = []
     for rule in load_rules(corpus):
         if rule["data"] is None or rule["data"].get("status") == "deprecated":
             continue
@@ -428,32 +667,41 @@ def cmd_coverage(corpus: Path, report, write: bool):
         try:
             events = baseline_events(corpus, product)
         except ValueError as exc:  # malformed baseline: surface it, score untested
-            print(f"::error::{exc}")
+            errors.append(str(exc))
             events = []
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
             except Exception:
                 base_clean = False
-        quality = 3 if (status == "pass" and base_clean) else 2
-        for tag in rule["data"].get("tags") or []:
-            match = re.match(r"^attack\.(t\d{4}(?:\.\d{3})?)$", str(tag))
+        if status in ("fail", "error"):
+            quality = 1  # the rule exists but its own fixtures do not hold
+        elif status == "pass" and base_clean:
+            quality = 3
+        else:
+            quality = 2
+        tags = rule["data"].get("tags")
+        for tag in tags if isinstance(tags, list) else []:
+            match = TECHNIQUE_TAG.match(str(tag))
             if match:
                 tid = match.group(1).upper()
                 techniques[tid] = max(techniques.get(tid, 0), quality)
+    for tid in pack_techniques(corpus):
+        techniques[tid] = max(techniques.get(tid, 0), 2)
     layer = {
         "name": "swcstudiospace detections — ATT&CK coverage",
         "versions": {"attack": "17", "navigator": "5.1.0", "layer": "4.5"},
         "domain": "enterprise-attack",
         "description": "Generated by the org detection pipeline (DESIGN.md 12.3 stage 6). "
-        "Score is the three-level quality scale: 2 = rule exists untested, "
-        "3 = rule tested (fixtures pass, baseline clean). No raw-percentage "
+        "Score is the three-level quality scale: 1 = rule exists but its fixtures "
+        "fail, 2 = rule exists untested, 3 = rule tested (fixtures pass, baseline "
+        "clean). No raw-percentage "
         "coverage claims — see DESIGN.md 12.11 point 4.",
         "techniques": [
             {
                 "techniqueID": tid,
                 "score": score,
-                "color": "#10b981" if score == 3 else "#f59e0b",
+                "color": {3: "#10b981", 2: "#f59e0b"}.get(score, "#ef4444"),
                 "comment": f"quality {score}/3",
                 "enabled": True,
             }
@@ -464,10 +712,11 @@ def cmd_coverage(corpus: Path, report, write: bool):
         out = corpus / "coverage" / "navigator-layer.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(layer, indent=2) + "\n")
-    result = {"stage": "coverage", "techniques": techniques, "layer": layer}
+    result = {"stage": "coverage", "techniques": techniques, "layer": layer, "errors": errors}
     emit(report, result)
+    fail_lines(errors)
     print(json.dumps({"techniques_covered": len(techniques), "quality": techniques}, indent=2))
-    return 0
+    return 1 if errors else 0
 
 
 def pack_hash(pack: Path):
@@ -515,8 +764,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             return 2
     bound = {entry["id"]: entry for entry in entries}
     rules = [r for r in load_rules(pack) if r["data"] and str(r["data"].get("id")) in bound]
-    if bound and not rules:
-        print("::warning::bindings name rules the pack does not contain - 0 rules will evaluate")
+    errors = 0
+    for missing in sorted(set(bound) - {str(r["data"].get("id")) for r in rules}):
+        # A binding with no rule behind it is a detection that is not running.
+        print(f"::error::{bindings_path}: binds rule {missing}, which the pack does not contain")
+        errors += 1
     events = []
     for lineno, line in enumerate(events_path.read_text().splitlines(), 1):
         if not line.strip():
@@ -537,7 +789,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             try:
                 hits = matched_indices(rule["data"], events)
             except Exception as exc:
-                print(f"::warning::{rule['path']}: cannot convert for evaluation: {exc}")
+                # Fail closed: a rule that cannot evaluate must not read as
+                # "no detections". The other rules still run and write their
+                # verdicts; the exit code carries the failure.
+                print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
+                errors += 1
                 continue
             for index in sorted(hits):
                 event = events[index]
@@ -554,8 +810,8 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                     + "\n"
                 )
                 written += 1
-    print(f"verdicts_written={written}")
-    return 0
+    print(f"verdicts_written={written} errors={errors}")
+    return 1 if errors else 0
 
 
 def emit(report, result):
@@ -579,6 +835,17 @@ def main(argv=None):
     p.add_argument("events", type=Path)
     p.add_argument("verdicts", type=Path)
     args = parser.parse_args(argv)
+    try:
+        return dispatch(args)
+    except Exception as exc:  # a crash is not a verdict: exit 2, never the 1 of "fail"
+        print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
+        report = getattr(args, "report", None)
+        if report:
+            emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+
+
+def dispatch(args):
     if args.cmd == "lint":
         return cmd_lint(args.corpus, args.report)
     if args.cmd == "conventions":
