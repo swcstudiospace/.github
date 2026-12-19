@@ -60,9 +60,11 @@ jobs:
             head -c 60000 zizmor.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          # Exit 14 means findings were reported (observed with 1.33.1).
-          # Any other non-zero exit is a tool failure and fails the job.
-          if [ "$rc" -ne 0 ] && [ "$rc" -ne 14 ]; then
+          # zizmor exits 10-14 when findings were reported; the code is the
+          # highest severity found (14 high, 13 medium, 12 low, 11 informational,
+          # 10 unknown; observed with 1.33.1). Any other non-zero exit is a
+          # tool failure and fails the job.
+          if [ "$rc" -ne 0 ] && { [ "$rc" -lt 10 ] || [ "$rc" -gt 14 ]; }; then
             echo "::error::zizmor did not run to completion (exit $rc)"
             exit "$rc"
           fi
