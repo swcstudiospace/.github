@@ -80,10 +80,13 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
+      # Held at the last reviewed pin (ultrathink #551): the proposed bump to
+      # d88edb35 is not merged until its muse-ci.ts diff has been reviewed.
       REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
-      # Five-bot hierarchy driver (ultrathink review-chain wiring, 2026-12-18):
+      # Five-bot hierarchy driver (ultrathink #551, src/ship/review-hierarchy.ts):
       # Muse > Claude > DeepSeek > Qwen > OpenRouter on any failure. Claude and
-      # DeepSeek call their APIs; a leg whose secret is absent skips cleanly.
+      # DeepSeek call their APIs; at this pin a leg whose secret is absent is
+      # skipped ("<leg>: skipped (no <KEY>)", covered by review-hierarchy.test.ts).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -360,6 +363,9 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # MUSE_SECURITY_AI_HIERARCHY is deliberately not set: REVIEWER_REF
+          # (5a16401) does not honor it, so it would give no protection. Add it
+          # only together with a REVIEWER_REF bump to a commit that does.
           SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
           ULTRATHINK_CI_UPLIFT: "on"
