@@ -1,0 +1,17 @@
+[Unit]
+Description=Detection-as-Code dead-man checks
+# Wire the estate's notifier here once one exists on this host, e.g.
+#   OnFailure=estate-alert@%n.service
+# None was found under /etc/systemd/system on 2026-12-20, so a failure is
+# visible in the journal and in /var/lib/detections-evaluator/deadman.status.json.
+
+[Service]
+Type=oneshot
+# Probe the loopback bind: this host cannot resolve its own public hostname.
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/deadman.py --status-file /var/lib/detections-evaluator/deadman.status.json --inbox /var/lib/detections-evaluator/events.jsonl --sandchest-url http://127.0.0.1:3000/api/health
+TimeoutStartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/detections-evaluator
