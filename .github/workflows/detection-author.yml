@@ -39,10 +39,13 @@ jobs:
     name: Draft detection from intel
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # One draft per intel drop at a time; a second run for the same drop queues.
+    concurrency:
+      group: detection-author-${{ inputs.intel-path }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
-      issues: read
     steps:
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +60,7 @@ jobs:
         with:
           path: work
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
@@ -73,10 +76,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, json, os, sys
+          import glob, json, os, re, sys
           import yaml
-          intel_path = os.path.join("work", os.environ["INTEL_PATH"])
-          if not os.path.isfile(intel_path):
+          # The path is a workflow input and the file is model prompt input:
+          # only a plain intel/<name>.json inside the checkout is admitted.
+          rel = os.environ["INTEL_PATH"]
+          if not re.fullmatch(r"intel/[A-Za-z0-9._-]+\.json", rel):
+              print(f"intel-path must look like intel/<name>.json, got: {rel!r}")
+              sys.exit(1)
+          intel_path = os.path.join("work", rel)
+          if os.path.islink(intel_path) or not os.path.isfile(intel_path):
               print(f"intel file not found: {intel_path}")
               sys.exit(1)
           intel = json.load(open(intel_path))
@@ -140,24 +149,33 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, sys
+          import json, re, subprocess, sys
           import yaml
           verdict = json.load(open("verdict.json"))
-          rule_path = "work/" + verdict["rule_path"].removeprefix("work/")
+          stem = verdict.get("stem")
+          if not isinstance(stem, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_]*", stem):
+              print(f"verdict stem is not a plain rule name: {stem!r}")
+              sys.exit(1)
+          rule_rel = str(verdict.get("rule_path", "")).removeprefix("work/")
+          if not re.fullmatch(rf"rules/[a-z0-9_-]+/{stem}\.yml", rule_rel):
+              print(f"verdict rule_path must be rules/<platform>/{stem}.yml, got: {rule_rel!r}")
+              sys.exit(1)
+          rule_path = "work/" + rule_rel
           data = yaml.safe_load(open(rule_path))
           for field in ("title", "id", "status", "description", "author",
                         "date", "tags", "logsource", "detection", "level"):
               if not data.get(field):
                   print(f"draft rule missing required field: {field}")
                   sys.exit(1)
-          if not any(str(t).startswith("attack.") for t in data["tags"]):
-              print("draft rule carries no ATT&CK tag")
+          if not isinstance(data["tags"], list) or not any(
+                  re.fullmatch(r"attack\.t\d{4}(\.\d{3})?", str(t)) for t in data["tags"]
+              ):
+              print("draft rule carries no ATT&CK technique tag (attack.tNNNN)")
               sys.exit(1)
           index = {entry["id"] for entry in json.load(open("corpus-index.json"))}
           if str(data["id"]) in index:
               print("draft rule id already exists in the corpus - refused")
               sys.exit(1)
-          stem = verdict["stem"]
           for kind in ("positive", "negative"):
               path = f"work/tests/{stem}/{kind}/001.json"
               event = json.load(open(path))
@@ -168,6 +186,26 @@ jobs:
           mine = [b for b in bindings["bindings"] if b.get("id") == str(data["id"])]
           if len(mine) != 1 or mine[0].get("mode") != "shadow":
               print("binding missing or not shadow")
+              sys.exit(1)
+
+          def git(*args):
+              return subprocess.run(["git", "-C", "work", *args], text=True,
+                                    capture_output=True, check=True).stdout
+
+          # The draft may add exactly its own rule and two fixtures and append
+          # exactly one binding. Anything else (an edited rule, a flipped
+          # binding, a stray file) is refused: the pipeline on the PR proves
+          # rules still behave, not that nothing else changed.
+          own = {rule_rel, f"tests/{stem}/positive/001.json", f"tests/{stem}/negative/001.json"}
+          changed = {line[3:] for line in git("status", "--porcelain", "--untracked-files=all").splitlines()}
+          if changed != own | {"deploy/bindings.json"}:
+              print(f"draft touched files outside its own: {sorted(changed ^ (own | {'deploy/bindings.json'}))}")
+              sys.exit(1)
+          before = json.loads(git("show", "HEAD:deploy/bindings.json"))
+          if (bindings["bindings"][:-1] != before["bindings"] or bindings["bindings"][-1] != mine[0]
+                  or {k: v for k, v in bindings.items() if k != "bindings"}
+                  != {k: v for k, v in before.items() if k != "bindings"}):
+              print("draft changed existing bindings instead of appending its own")
               sys.exit(1)
           print("draft pre-flight ok")
           PY
@@ -187,7 +225,11 @@ jobs:
           git checkout -b "$branch"
           git add rules tests deploy/bindings.json
           git commit -m "detection: draft $stem from intel (Detection Author)"
-          git push origin "$branch"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          # The checkout keeps no credentials (the model step must not see the
+          # write token); authenticate for this one push only.
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" push origin "$branch"
           {
             echo "Drafted by the Detection Author action from the intel drop. $summary"
             echo ""

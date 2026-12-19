@@ -21,6 +21,11 @@ on:
         required: false
         type: number
         default: 3
+      window-days:
+        description: "Only alert issues created within this many days are counted"
+        required: false
+        type: number
+        default: 90
       model:
         description: "Muse model id"
         required: false
@@ -62,13 +67,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          WINDOW_DAYS: ${{ inputs.window-days }}
         run: |
           set -euo pipefail
+          since="$(date -u -d "${WINDOW_DAYS} days ago" +%Y-%m-%d)"
           gh issue list --label detection-alert --state all --limit 200 \
+            --search "created:>=${since}" \
             --json number,title,body,labels,state > alerts.json
           python3 - <<'PY'
           import json, re
           alerts = json.load(open("alerts.json"))
+          if len(alerts) >= 200:
+              print("::warning::alert list hit the 200-issue cap; counts below are a lower bound")
           clusters = {}
           for a in alerts:
               m = re.search(r'"rule_id":\s*"([0-9a-f-]{36})"', a.get("body") or "")
@@ -86,6 +96,7 @@ jobs:
                   c["true_positive"] += 1
           json.dump(sorted(clusters.values(), key=lambda c: -c["false_positive"]),
                     open("clusters.json", "w"), indent=2)
+          json.dump({"truncated": len(alerts) >= 200}, open("alerts-meta.json", "w"))
           print(f"{len(alerts)} alert issues, {len(clusters)} rules with verdicts")
           PY
 
@@ -126,12 +137,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          FP_THRESHOLD: ${{ inputs.fp-threshold }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json
+          import json, os, re
           clusters = json.load(open("clusters.json"))
-          proposals = json.load(open("proposals.json")).get("proposals", [])
+          threshold = int(os.environ["FP_THRESHOLD"])
+          eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
+          def clean(value):
+              # Model text goes into an issue body: bounded, single-spaced, and
+              # with @-mentions and HTML defused.
+              text = re.sub(r"\s+", " ", str(value or "")).strip()[:600]
+              return text.replace("@", "@\u200b").replace("<", "&lt;")
+          proposals = []
+          for p in json.load(open("proposals.json")).get("proposals", []):
+              # A proposal counts only for a rule that crossed the threshold.
+              if isinstance(p, dict) and str(p.get("rule_id")) in eligible:
+                  proposals.append({k: clean(p.get(k)) for k in ("rule_id", "mechanism", "change", "risk")})
+              else:
+                  print(f"dropped a proposal for a rule outside the threshold set: {str(p)[:80]!r}")
+          truncated = json.load(open("alerts-meta.json"))["truncated"]
           lines = ["<!-- muse-detection-tune -->", "## Detection tune report", "",
                    "| Rule | Alerts | False-positive | True-positive |",
                    "| --- | --- | --- | --- |"]
@@ -146,6 +172,8 @@ jobs:
                             f"- Blinding risk: {p['risk']}", ""]
           else:
               lines += ["", "No rule crossed the false-positive threshold this cycle."]
+          if truncated:
+              lines += ["", "> The alert list hit the 200-issue cap: counts are a lower bound."]
           open("tune-body.md", "w").write("\n".join(lines) + "\n")
           print("report built")
           PY
