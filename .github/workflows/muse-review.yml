@@ -25,12 +25,22 @@
 #     under this read-only top level (ultrathink policy W-R2/W-R4).
 # (2) Job timeout-minutes is 120 (never 360).
 # (3) The job carries the same-repo fork-PR guard in its `if:`.
-# (4) Steps open with a plain actions/checkout (fetch-depth 0), then a
+# (4) Steps open with an actions/checkout (fetch-depth 0), then a
 #     host-facts step running scripts/ci_host_facts.sh, then Resolve, then
 #     the pinned-SHA checkout. The host-facts step is guarded by
 #     hashFiles('scripts/ci_host_facts.sh') != '' so caller repos without
-#     that script do not break - this guard is the one deliberate deviation
-#     from agent-swarm's literal caller shape.
+#     that script do not break.
+# (5) No pull-request code runs beside the write token and the model
+#     credentials before the driver decides to run it:
+#     - the opening checkout takes the base revision and keeps no
+#       credentials, so host-facts is the reviewed script, never the PR's;
+#     - Resolve refuses a fork PR named through workflow_dispatch (the
+#       job-level guard reads only the pull_request payload);
+#     - the driver starts with an empty Bun config and no env file, because
+#       its working directory is the PR tree and Bun would otherwise load
+#       that tree's bunfig.toml (`preload` is code execution) and .env.
+#     (4)'s guard and (5) are the deliberate deviations from agent-swarm's
+#     literal caller shape.
 name: Muse Review
 
 on:
@@ -87,7 +97,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The base revision, not the default PR merge commit: the host-facts
+          # step below executes a script from this tree.
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Host facts
         if: hashFiles('scripts/ci_host_facts.sh') != ''
@@ -126,6 +140,13 @@ jobs:
           fi
           if [ -z "$pr" ] || [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
             echo "unresolved PR coordinates: number, ref, sha and author must all be non-empty" >&2
+            exit 1
+          fi
+          # A workflow_dispatch can name any PR number, a fork's included, and
+          # the job-level fork guard reads only the pull_request payload.
+          cross="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json isCrossRepository --jq .isCrossRepository)"
+          if [ "$cross" != "false" ]; then
+            echo "PR #$pr comes from a fork: it is not reviewed beside this job's secrets" >&2
             exit 1
           fi
           { echo "number=$pr"; echo "ref=$ref"; echo "sha=$sha"; echo "author=$author"; } >> "$GITHUB_OUTPUT"
@@ -364,4 +385,10 @@ jobs:
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
           ULTRATHINK_CI_UPLIFT: "on"
           MUSE_PANEL_SECRET: ${{ secrets.MUSE_PANEL_SECRET }}
-        run: bun ./.muse-reviewer/src/ship/muse-ci.ts
+        run: |
+          set -euo pipefail
+          # cwd is the PR tree. Without these flags Bun loads that tree's
+          # bunfig.toml and .env files into this step (proven on Bun 1.4.0:
+          # a `preload` entry runs before the driver, with every secret above).
+          : > "$RUNNER_TEMP/bunfig.toml"
+          bun --config="$RUNNER_TEMP/bunfig.toml" --env-file=/dev/null ./.muse-reviewer/src/ship/muse-ci.ts

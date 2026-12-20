@@ -94,3 +94,29 @@ identity rules: `docs/dac/event-schema.md`):
 inbox freshness, verdict growth, Sandchest health, disk), a status file, exit 1 on any FAIL.
 Systemd units and the install runbook: `deploy/systemd/`, `docs/dac/vps-install.md`.
 Nothing in this directory installs itself.
+
+## Model hand-off — `handoff.py`
+
+Detection Author, Intel Intake and Detection Tune each run a model. A model
+controls its work tree, `.git` and any process it leaves behind, so a job
+that runs one holds a read-only token, and its output crosses to a second
+job as an artifact. That second job runs no model code, starts from a clean
+checkout and calls `handoff.py` to admit the output. Nothing in the artifact
+is trusted.
+
+| Subcommand | Admits | Refuses |
+| --- | --- | --- |
+| `author --draft D --repo R --out F` | One new rule under `rules/<github\|linux\|stack>/` and its two fixtures. Writes the shadow binding itself. | An existing rule or rule id, any other path, a symlink, a rule outside the draft shape (`status: test`, the Detection Author as author, a UUID id, an ATT&CK technique tag), a credential-shaped value. |
+| `intake --items I --drops D --repo R --date YYYY-MM-DD --out F` | One `intel/<date>-<id>.json` per drop. Identity and references are copied from the fetched item, never from the model. | A drop for an item that was not fetched, a duplicate, an indicator that is not literally in the fetched item, any sample event, an existing file. |
+| `tune --clusters C [--proposals P] --threshold N --out F` | The tune report. Counts come from the cluster job. | A proposal for a rule under the threshold, and a second proposal for one rule. |
+
+Model text that reaches a pull request or issue body is reduced to one inert
+line: no mention, HTML, heading, issue reference, link or autolink.
+
+Evidence a write job is checked against (the fetched items, the counted
+clusters) comes from a job that ran no model, and the workflow compares its
+SHA-256 with the value that job reported before using it.
+
+Not closed by this split: the model job holds the Muse credential it runs
+with and can copy it into its output. `author` refuses the common credential
+shapes; that is a filter, not a guarantee.

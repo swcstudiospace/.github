@@ -3,17 +3,23 @@ name: Detection Author (reusable)
 # Triggered from swcstudiospace/detections when an intel JSON lands
 # (human drop, Intel Intake, or repository_dispatch) or by dispatch.
 #
-# Split: Muse drafts (rule + fixtures + ATT&CK mapping + shadow
-# binding) - the pipeline validates on the resulting PR - the owner
-# merges. Lane law (12.10): this action never deploys, never promotes,
-# and its PR is human-merge-only like every detection change.
+# Split: Muse drafts (rule + fixtures + ATT&CK mapping) - the workflow
+# adds the shadow binding - the pipeline validates on the resulting PR -
+# the owner merges. Lane law (12.10): this action never deploys, never
+# promotes, and its PR is human-merge-only like every detection change.
 #
 # Guardrails:
 #   - The draft must parse and carry the org's required fields before
 #     any PR opens (deterministic pre-flight, no model trust).
 #   - A rule id that already exists in the corpus is refused (the model
 #     may not silently replace a live detection).
-#   - Bindings are drafted at shadow, always.
+#   - Bindings are written at shadow, always, by the workflow itself.
+#   - The model never shares a job with the write token. The draft job is
+#     read-only and hands its output over as an artifact; the open-pr job
+#     runs no model code, starts from a clean checkout and admits only the
+#     draft's own four paths (tools/detection-pipeline/handoff.py). A model
+#     that plants a git hook, edits .git/config or leaves a process behind
+#     reaches nothing it can push with.
 
 on:
   workflow_call:
@@ -44,14 +50,13 @@ jobs:
       group: detection-author-${{ inputs.intel-path }}
       cancel-in-progress: false
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
+          repository: ${ job.workflow_repository }
+          ref: ${ job.workflow_sha }
           path: .org-ci
           persist-credentials: false
 
@@ -59,7 +64,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: work
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Muse binary
@@ -125,9 +129,8 @@ jobs:
              near-miss. Keyword-based rules carry the raw line in the
              event's "message" field. Never place a real credential in
              a fixture - public documentation examples only.
-          3. Append one binding to work/deploy/bindings.json:
-             {"id": <the rule id>, "target": "vps-evaluator",
-              "mode": "shadow", "backends": ["sqlite"]}.
+          Do not edit work/deploy/bindings.json or any other file: the
+          shadow binding is added for you once the draft is admitted.
 
           Output a JSON verdict as your final message:
           {"rule_path": "...", "stem": "...", "summary": "..."}
@@ -145,72 +148,75 @@ jobs:
           print(json.dumps(verdict, indent=2))
           PY
 
-      - name: Pre-flight the draft (deterministic)
+      # Not a check: this job ran a model, so everything in it is untrusted.
+      # The open-pr job re-validates every byte it admits.
+      - name: Package the draft for the write job
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, re, subprocess, sys
-          import yaml
+          import json, os, shutil
           verdict = json.load(open("verdict.json"))
-          stem = verdict.get("stem")
-          if not isinstance(stem, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_]*", stem):
-              print(f"verdict stem is not a plain rule name: {stem!r}")
-              sys.exit(1)
-          rule_rel = str(verdict.get("rule_path", "")).removeprefix("work/")
-          if not re.fullmatch(rf"rules/[a-z0-9_-]+/{stem}\.yml", rule_rel):
-              print(f"verdict rule_path must be rules/<platform>/{stem}.yml, got: {rule_rel!r}")
-              sys.exit(1)
-          rule_path = "work/" + rule_rel
-          data = yaml.safe_load(open(rule_path))
-          for field in ("title", "id", "status", "description", "author",
-                        "date", "tags", "logsource", "detection", "level"):
-              if not data.get(field):
-                  print(f"draft rule missing required field: {field}")
-                  sys.exit(1)
-          if not isinstance(data["tags"], list) or not any(
-                  re.fullmatch(r"attack\.t\d{4}(\.\d{3})?", str(t)) for t in data["tags"]
-              ):
-              print("draft rule carries no ATT&CK technique tag (attack.tNNNN)")
-              sys.exit(1)
-          index = {entry["id"] for entry in json.load(open("corpus-index.json"))}
-          if str(data["id"]) in index:
-              print("draft rule id already exists in the corpus - refused")
-              sys.exit(1)
-          for kind in ("positive", "negative"):
-              path = f"work/tests/{stem}/{kind}/001.json"
-              event = json.load(open(path))
-              if not isinstance(event, dict):
-                  print(f"fixture {path} is not a JSON object")
-                  sys.exit(1)
-          bindings = json.load(open("work/deploy/bindings.json"))
-          mine = [b for b in bindings["bindings"] if b.get("id") == str(data["id"])]
-          if len(mine) != 1 or mine[0].get("mode") != "shadow":
-              print("binding missing or not shadow")
-              sys.exit(1)
-
-          def git(*args):
-              return subprocess.run(["git", "-C", "work", *args], text=True,
-                                    capture_output=True, check=True).stdout
-
-          # The draft may add exactly its own rule and two fixtures and append
-          # exactly one binding. Anything else (an edited rule, a flipped
-          # binding, a stray file) is refused: the pipeline on the PR proves
-          # rules still behave, not that nothing else changed.
-          own = {rule_rel, f"tests/{stem}/positive/001.json", f"tests/{stem}/negative/001.json"}
-          # --no-renames: a moved file is a delete plus an add, so every entry is one plain path.
-          changed = {line[3:] for line in
-                     git("status", "--porcelain", "--no-renames", "--untracked-files=all").splitlines()}
-          if changed != own | {"deploy/bindings.json"}:
-              print(f"draft touched files outside its own: {sorted(changed ^ (own | {'deploy/bindings.json'}))}")
-              sys.exit(1)
-          before = json.loads(git("show", "HEAD:deploy/bindings.json"))
-          if (bindings["bindings"][:-1] != before["bindings"] or bindings["bindings"][-1] != mine[0]
-                  or {k: v for k, v in bindings.items() if k != "bindings"}
-                  != {k: v for k, v in before.items() if k != "bindings"}):
-              print("draft changed existing bindings instead of appending its own")
-              sys.exit(1)
-          print("draft pre-flight ok")
+          stem = str(verdict.get("stem", ""))
+          rule = str(verdict.get("rule_path", "")).removeprefix("work/")
+          os.makedirs("draft/files", exist_ok=True)
+          shutil.copy("verdict.json", "draft/verdict.json")
+          for rel in (rule, f"tests/{stem}/positive/001.json",
+                      f"tests/{stem}/negative/001.json"):
+              dest = os.path.join("draft/files", rel)
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              shutil.copy(os.path.join("work", rel), dest)
           PY
+
+      - name: Upload the draft
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: detection-draft
+          path: draft/
+          if-no-files-found: error
+          retention-days: 1
+
+  open-pr:
+    name: Admit the draft and open the PR
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: detection-author-pr-${{ inputs.intel-path }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout org CI home (for the admission tool)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${ job.workflow_repository }
+          ref: ${ job.workflow_sha }
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo (clean; no model has touched it)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the draft
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: detection-draft
+          path: draft
+
+      # The draft may add exactly its own rule and two fixtures; this step
+      # writes the one shadow binding itself. Anything else in the artifact is
+      # never read, and an existing rule is never replaced: the pipeline on
+      # the PR proves rules still behave, not that nothing else changed.
+      - name: Admit the draft (deterministic)
+        run: |
+          set -euo pipefail
+          python3 .org-ci/tools/detection-pipeline/handoff.py author \
+            --draft draft --repo work --out admitted.json
 
       - name: Open the draft PR (human-merge-only)
         env:
@@ -218,20 +224,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          stem="$(python3 -c "import json; print(json.load(open('verdict.json'))['stem'])")"
-          summary="$(python3 -c "import json; print(json.load(open('verdict.json'))['summary'])")"
+          stem="$(jq -r .stem admitted.json)"
+          summary="$(jq -r .summary admitted.json)"
           branch="muse/detection-$stem"
           cd work
           git config user.name "Muse Detection Author"
           git config user.email "muse-detection-author@localhost"
           git checkout -b "$branch"
-          git add rules tests deploy/bindings.json
+          jq -r '.paths[]' ../admitted.json | xargs -d '\n' git add --
           git commit -m "detection: draft $stem from intel (Detection Author)"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
-          # The checkout keeps no credentials (the model step must not see the
-          # write token); authenticate for this one push only, through git's
-          # environment config so the header never appears in a process's argv.
+          # The checkout keeps no credentials; authenticate for this one push
+          # only, through git's environment config so the header never
+          # appears in a process's argv.
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \

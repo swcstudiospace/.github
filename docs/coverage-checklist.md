@@ -51,7 +51,6 @@ Generated from the files on this head. A row says named when the file stem appea
 | workflow | muse-dependabot-fix | named | none |
 | workflow | muse-docs-changelog | named | none |
 | workflow | muse-feature-request | named | none |
-| workflow | muse-review-reusable | MISSING | none |
 | workflow | muse-review | named | none |
 | workflow | muse-triage | named | none |
 | workflow | performance-regression-watch | named | none |

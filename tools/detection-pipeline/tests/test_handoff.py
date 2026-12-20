@@ -1,0 +1,355 @@
+"""Tests for tools/detection-pipeline/handoff.py (stdlib unittest; PyYAML for the author path)."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HANDOFF_PATH = Path(__file__).resolve().parent.parent / "handoff.py"
+_spec = importlib.util.spec_from_file_location("handoff_under_test", HANDOFF_PATH)
+H = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(H)
+
+try:
+    import yaml  # noqa: F401
+    HAS_YAML = True
+except ImportError:
+    HAS_YAML = False
+
+RULE_ID = "11111111-2222-4333-8444-555555555555"
+OLD_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+RULE = f"""title: Evil shell
+id: {RULE_ID}
+status: test
+description: d
+author: Spectrum Web Co (Detection Author)
+date: 2026-12-20
+tags: [attack.execution, attack.t1059.004]
+logsource: {{product: linux}}
+detection: {{selection: {{CommandLine: evil}}, condition: selection}}
+level: high
+"""
+OLD_BINDING = {"target": "vps-evaluator", "mode": "live", "backends": ["sqlite"], "id": OLD_ID}
+NEW_BINDING = {"target": "vps-evaluator", "mode": "shadow", "backends": ["sqlite"], "id": RULE_ID}
+
+
+def run(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = H.main(argv)
+    return code, buf.getvalue()
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = self.tmp / "work"
+
+    def write(self, rel, content):
+        path = self.tmp / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content, indent=2) + "\n")
+        return path
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              check=True, capture_output=True, text=True).stdout
+
+    def commit_repo(self):
+        self.repo.mkdir(exist_ok=True)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "base")
+
+    def changed(self):
+        return sorted(line[3:] for line in self.git("status", "--porcelain", "--untracked-files=all").splitlines())
+
+
+@unittest.skipUnless(HAS_YAML, "PyYAML not installed")
+class AuthorTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.write("work/rules/linux/old_rule.yml", RULE.replace(RULE_ID, OLD_ID))
+        self.write("work/deploy/bindings.json", {"bindings": [OLD_BINDING]})
+        self.commit_repo()
+        self.draft = self.tmp / "draft"
+        self.stage()
+
+    def stage(self, stem="evil_shell", rule=RULE, rule_path=None, summary="Drafted."):
+        self.write("draft/verdict.json", {
+            "stem": stem, "summary": summary,
+            "rule_path": rule_path or f"work/rules/linux/{stem}.yml",
+        })
+        self.write(f"draft/files/rules/linux/{stem}.yml", rule)
+        self.write(f"draft/files/tests/{stem}/positive/001.json", {"CommandLine": "evil"})
+        self.write(f"draft/files/tests/{stem}/negative/001.json", {"CommandLine": "good"})
+
+    def admit(self):
+        return run(["author", "--draft", str(self.draft), "--repo", str(self.repo),
+                    "--out", str(self.tmp / "admitted.json")])
+
+    def assertRefused(self, needle):
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn(needle, out)
+        self.assertEqual(self.changed(), [], "a refused draft must leave the checkout untouched")
+
+    def test_admits_the_rule_its_fixtures_and_one_generated_shadow_binding(self):
+        code, out = self.admit()
+        self.assertEqual(code, 0, out)
+        paths = ["deploy/bindings.json", "rules/linux/evil_shell.yml",
+                 "tests/evil_shell/negative/001.json", "tests/evil_shell/positive/001.json"]
+        self.assertEqual(self.changed(), paths)
+        admitted = json.loads((self.tmp / "admitted.json").read_text())
+        self.assertEqual((admitted["stem"], admitted["paths"]), ("evil_shell", paths))
+        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
+        self.assertEqual(bindings, {"bindings": [OLD_BINDING, NEW_BINDING]})
+        # Appended in the file's own format: the diff is the new entry only.
+        diff = self.git("diff", "--numstat", "--", "deploy/bindings.json").split()
+        self.assertEqual(diff[:2], ["8", "0"])
+
+    def test_nothing_else_in_the_artifact_reaches_the_checkout(self):
+        self.write("draft/files/.github/workflows/evil.yml", "on: push")
+        self.write("draft/files/rules/linux/second_rule.yml", RULE)
+        # The model's own idea of the bindings file: everything live, the old binding gone.
+        self.write("draft/files/deploy/bindings.json", {"bindings": [{**NEW_BINDING, "mode": "live"}]})
+        self.assertEqual(self.admit()[0], 0)
+        self.assertEqual(len(self.changed()), 4)
+        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
+        self.assertEqual(bindings, {"bindings": [OLD_BINDING, NEW_BINDING]})
+
+    def test_summary_is_inert_in_a_pull_request_body(self):
+        self.stage(summary="ping @owner\n<img src=x> Closes #12 [x](https://e.vil)")
+        self.assertEqual(self.admit()[0], 0)
+        summary = json.loads((self.tmp / "admitted.json").read_text())["summary"]
+        self.assertEqual(summary, "ping @\u200bowner &lt;img src=x> Closes #\u200b12 &#91;x](https:\u200b//e.vil)")
+
+    def test_refuses_a_stem_that_escapes_the_rules_tree(self):
+        for stem in ("../../.github/x", "Evil", "", "a/b", "-x", "a" * 65):
+            with self.subTest(stem=stem):
+                self.write("draft/verdict.json", {"stem": stem, "rule_path": f"rules/linux/{stem}.yml"})
+                self.assertRefused("not a plain rule name")
+
+    def test_refuses_a_rule_path_outside_the_known_platforms(self):
+        for rule_path in ("work/.github/workflows/evil_shell.yml", "rules/windows/evil_shell.yml",
+                          "rules/linux/other.yml", "rules/linux/sub/evil_shell.yml"):
+            with self.subTest(rule_path=rule_path):
+                self.stage(rule_path=rule_path)
+                self.assertRefused("rule_path must be")
+
+    def test_refuses_replacing_an_existing_rule(self):
+        self.stage(stem="old_rule")
+        self.assertRefused("already exists")
+
+    def test_refuses_a_reused_rule_id(self):
+        self.stage(rule=RULE.replace(RULE_ID, OLD_ID))
+        self.assertRefused("already exists in the corpus")
+
+    def test_refuses_an_id_that_already_has_a_binding(self):
+        self.write("work/deploy/bindings.json", {"bindings": [OLD_BINDING, NEW_BINDING]})
+        self.git("commit", "-q", "-am", "orphan binding")
+        self.assertRefused("binding for the draft rule id already exists")
+
+    def test_refuses_a_rule_outside_the_draft_shape(self):
+        cases = {
+            "missing required field: level": RULE.replace("level: high\n", ""),
+            "no ATT&CK technique tag": RULE.replace(", attack.t1059.004", ""),
+            "status must be 'test'": RULE.replace("status: test", "status: stable"),
+            "author must be": RULE.replace("(Detection Author)", "(Someone Else)"),
+            "not a UUID": RULE.replace(RULE_ID, "rule-1"),
+            "lower-case hyphenated UUID": RULE.replace(RULE_ID, RULE_ID.replace("-", "")),
+            "not a YAML mapping": "- not\n- a mapping\n",
+            "not valid YAML": "a: [unclosed\n",
+        }
+        for needle, rule in cases.items():
+            with self.subTest(needle):
+                self.stage(rule=rule)
+                self.assertRefused(needle)
+
+    def test_refuses_a_fixture_that_is_not_an_object(self):
+        self.write("draft/files/tests/evil_shell/negative/001.json", [1, 2])
+        self.assertRefused("is not a JSON object")
+
+    def test_refuses_a_credential_shaped_value(self):
+        shapes = ["ghp_" + "a1B2" * 9, "github_pat_" + "a1B2_" * 13, "AKIAIOSFODNN7EXAMPLE",
+                  "-----BEGIN OPENSSH PRIVATE KEY-----", "sk-ant-" + "aB3_" * 10]
+        for shape in shapes:
+            with self.subTest(shape=shape[:12]):
+                self.write("draft/files/tests/evil_shell/positive/001.json", {"CommandLine": f"curl -H {shape}"})
+                self.assertRefused("credential-shaped")
+
+    def test_refuses_a_symlinked_draft_file(self):
+        secret = self.write("secret.yml", RULE)
+        link = self.draft / "files/rules/linux/evil_shell.yml"
+        link.unlink()
+        link.symlink_to(secret)
+        self.assertRefused("not a plain file")
+
+    def test_refuses_a_draft_reached_through_a_symlinked_directory(self):
+        outside = self.tmp / "outside"
+        (self.draft / "files/tests").rename(outside)
+        (self.draft / "files/tests").symlink_to(outside, target_is_directory=True)
+        self.assertRefused("outside the hand-off directory")
+
+    def test_refuses_an_oversized_rule(self):
+        self.stage(rule=RULE + "# " + "x" * H.MAX_RULE_BYTES + "\n")
+        self.assertRefused("larger than")
+
+    def test_refuses_a_path_git_ignores(self):
+        # `git add` would drop it without a word, and the PR would open without its fixtures.
+        self.write("work/.gitignore", "tests/\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "ignore tests")
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("differs from the admitted paths", out)
+
+
+class IntakeTests(Case):
+    ITEMS = [
+        {"source": "cisa-kev", "id": "CVE-2026-0001", "title": "Acme Gateway RCE", "vendor": "Acme",
+         "product": "Gateway", "description": "Acme Gateway 4.2 allows remote code execution.",
+         "references": ["https://cisa.example/kev"]},
+        {"source": "cisa-kev", "id": "CVE-2026-0002", "title": "Other", "vendor": "V", "product": "P",
+         "description": "d", "references": ["https://cisa.example/kev"]},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.commit_repo()
+
+    def drop(self, **over):
+        drop = {"id": "CVE-2026-0001", "source": "cisa-kev", "summary": "A flaw.",
+                "techniques": ["T1190"], "indicators": ["CVE-2026-0001", "acme gateway 4.2"],
+                "sample_events": [], "references": [], "context_only": False}
+        drop.update(over)
+        return drop
+
+    def admit(self, drops):
+        self.write("items/new-items.json", self.ITEMS)
+        self.write("drops/drops.json", drops)
+        return run(["intake", "--items", str(self.tmp / "items/new-items.json"),
+                    "--drops", str(self.tmp / "drops/drops.json"), "--repo", str(self.repo),
+                    "--date", "2026-12-20", "--out", str(self.tmp / "admitted.json")])
+
+    def assertRefused(self, drops, needle):
+        code, out = self.admit(drops)
+        self.assertEqual(code, 1, out)
+        self.assertIn(needle, out)
+        self.assertEqual(self.changed(), [], "one refused drop must file nothing")
+
+    def test_writes_one_file_per_drop_and_reports_the_paths(self):
+        code, out = self.admit({"drops": [self.drop(), self.drop(id="CVE-2026-0002", indicators=[])]})
+        self.assertEqual(code, 0, out)
+        paths = ["intel/2026-12-20-cve-2026-0001.json", "intel/2026-12-20-cve-2026-0002.json"]
+        self.assertEqual(self.changed(), paths)
+        self.assertEqual(json.loads((self.tmp / "admitted.json").read_text()), {"paths": paths})
+
+    def test_identity_and_references_come_from_the_fetched_item(self):
+        self.admit({"drops": [self.drop(source="attacker", references=["https://evil.example"], extra="smuggled")]})
+        filed = json.loads((self.repo / "intel/2026-12-20-cve-2026-0001.json").read_text())
+        self.assertEqual(filed["source"], "cisa-kev")
+        self.assertEqual(filed["references"], ["https://cisa.example/kev"])
+        self.assertNotIn("extra", filed)
+
+    def test_a_drop_without_indicators_is_context_only(self):
+        self.admit({"drops": [self.drop(indicators=[], context_only=False)]})
+        filed = json.loads((self.repo / "intel/2026-12-20-cve-2026-0001.json").read_text())
+        self.assertTrue(filed["context_only"])
+
+    def test_no_drops_files_nothing(self):
+        code, out = self.admit({"drops": []})
+        self.assertEqual((code, self.changed()), (0, []), out)
+        self.assertEqual(json.loads((self.tmp / "admitted.json").read_text()), {"paths": []})
+
+    def test_refuses_an_indicator_the_source_does_not_carry(self):
+        self.assertRefused({"drops": [self.drop(indicators=["CVE-2026-0001", "198.51.100.7"])]},
+                           "not present in the fetched item")
+        self.assertRefused({"drops": [self.drop(indicators=[" "])]}, "not present in the fetched item")
+
+    def test_refuses_invented_duplicate_and_malformed_drops(self):
+        self.assertRefused({"drops": [self.drop(id="CVE-1999-9999")]}, "is not a fetched item")
+        self.assertRefused({"drops": [self.drop(), self.drop()]}, "duplicate drop")
+        self.assertRefused({"drops": [self.drop(techniques=["T1190", "Initial Access"])]}, "ATT&CK ids")
+        self.assertRefused({"drops": [self.drop(techniques="T1190")]}, "must be a list")
+        self.assertRefused({"drops": [self.drop(summary="x" * (H.MAX_SUMMARY_CHARS + 1))]}, "'summary'")
+        self.assertRefused({"drops": [self.drop(summary="fine\x1b[31m red")]}, "control characters")
+        self.assertRefused({"drops": [self.drop(indicators=[{"nested": 1}])]}, "'indicators'")
+        self.assertRefused({"drops": [self.drop(sample_events=[{"line": "invented"}])]}, "'sample_events'")
+        self.assertRefused({"drops": [self.drop(context_only="no")]}, "'context_only'")
+        self.assertRefused({"drops": ["CVE-2026-0001"]}, "not an object")
+        self.assertRefused(["CVE-2026-0001"], "no drops list")
+
+    def test_a_bad_drop_after_a_good_one_files_neither(self):
+        self.assertRefused({"drops": [self.drop(), self.drop(id="CVE-1999-9999")]}, "is not a fetched item")
+
+    def test_refuses_to_overwrite_an_existing_drop_file(self):
+        self.write("work/intel/2026-12-20-cve-2026-0001.json", {"id": "kept"})
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "existing drop")
+        self.assertRefused({"drops": [self.drop()]}, "already exists")
+
+
+class TuneTests(Case):
+    A, B = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+
+    def report(self, proposals=None, truncated=False, threshold="3"):
+        self.write("clusters/clusters.json", {"truncated": truncated, "clusters": [
+            {"rule_id": self.A, "alerts": 5, "false_positive": 4, "true_positive": 1, "issues": [1]},
+            {"rule_id": self.B, "alerts": 2, "false_positive": 1, "true_positive": 1, "issues": [2]},
+        ]})
+        argv = ["tune", "--clusters", str(self.tmp / "clusters/clusters.json"),
+                "--threshold", threshold, "--out", str(self.tmp / "body.md")]
+        if proposals is not None:
+            self.write("proposals/proposals.json", proposals)
+            argv += ["--proposals", str(self.tmp / "proposals/proposals.json")]
+        code, out = run(argv)
+        self.assertEqual(code, 0, out)
+        return (self.tmp / "body.md").read_text()
+
+    def proposal(self, rule_id, **over):
+        return {"rule_id": rule_id, "mechanism": "m", "change": "c", "risk": "r", **over}
+
+    def test_counts_are_reported_without_a_model_run(self):
+        body = self.report(threshold="10")
+        self.assertTrue(body.startswith(H.TUNE_MARKER))
+        self.assertIn(f"| `{self.A}` | 5 | 4 | 1 |", body)
+        self.assertIn("No rule crossed the false-positive threshold", body)
+
+    def test_only_rules_over_the_threshold_carry_a_proposal(self):
+        body = self.report({"proposals": [self.proposal(self.A), self.proposal(self.B),
+                                          self.proposal("not-a-rule"), "junk"]})
+        self.assertIn(f"### `{self.A}`", body)
+        self.assertNotIn(f"### `{self.B}`", body)
+        self.assertNotIn("not-a-rule", body)
+
+    def test_proposal_text_cannot_mention_or_inject_markup(self):
+        body = self.report({"proposals": [self.proposal(
+            self.A, change="cc @owner\n\n## Fake heading <script>", risk="x" * 5000)]})
+        self.assertIn("cc @\u200bowner #\u200b#\u200b Fake heading &lt;script>", body)
+        self.assertNotIn("\n## Fake heading", body)
+        self.assertNotIn("x" * 601, body)
+
+    def test_one_proposal_per_rule(self):
+        body = self.report({"proposals": [self.proposal(self.A, change="first"),
+                                          self.proposal(self.A, change="second")]})
+        self.assertIn("first", body)
+        self.assertNotIn("second", body)
+
+    def test_a_malformed_proposals_payload_yields_no_proposals(self):
+        for payload in ({"proposals": "all of them"}, [], {"other": 1}):
+            with self.subTest(payload=payload):
+                self.assertIn("1 rule(s) crossed the false-positive threshold; no usable proposal", self.report(payload))
+
+    def test_truncation_is_stated(self):
+        self.assertIn("lower bound", self.report(truncated=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
