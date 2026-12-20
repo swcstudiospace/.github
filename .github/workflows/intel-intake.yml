@@ -11,6 +11,14 @@ name: Intel Intake (reusable)
 # feed, no credentials). Any other source name fails loudly rather
 # than silently fetching nothing - admitting a new source is a code
 # change with its own review, not a config flip.
+#
+# Three jobs, so the model never shares a job with the write token or
+# with the evidence its output is checked against:
+#   fetch  no model. Fetches, dedupes, reports the digest of what it found.
+#   map    the model. Read-only token, no detections checkout.
+#   file   no model. Clean checkout; admits the drops against the fetched
+#          items (digest-checked) and opens the PR
+#          (tools/detection-pipeline/handoff.py).
 
 on:
   workflow_call:
@@ -38,41 +46,24 @@ permissions:
   contents: read
 
 jobs:
-  intake:
-    name: Fetch, dedupe and file intel drops
+  fetch:
+    name: Fetch and dedupe intel
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    concurrency:
-      group: intel-intake
-      cancel-in-progress: false
+    timeout-minutes: 10
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+    outputs:
+      count: ${{ steps.fetch.outputs.count }}
+      sha256: ${{ steps.fetch.outputs.sha256 }}
     steps:
-      - name: Checkout org CI home (for composite actions)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .org-ci
-          persist-credentials: false
-
       - name: Checkout detections repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: work
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Muse binary
-        uses: ./.org-ci/actions/install-muse-cli
-
-      - name: Install Muse credentials
-        uses: ./.org-ci/actions/muse-auth
-        with:
-          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
-
       - name: Fetch and dedupe (deterministic)
+        id: fetch
         env:
           SOURCES: ${{ inputs.sources }}
           DAYS: ${{ inputs.days }}
@@ -122,18 +113,55 @@ jobs:
           json.dump(items, open("new-items.json", "w"), indent=2)
           print(f"{len(items)} new intel items after dedupe")
           PY
+          mkdir items
+          mv new-items.json items/new-items.json
+          echo "count=$(jq length items/new-items.json)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum items/new-items.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the fetched items
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intel-new-items
+          path: items/
+          if-no-files-found: error
+          retention-days: 1
+
+  map:
+    name: Map intel to ATT&CK
+    needs: fetch
+    if: needs.fetch.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout org CI home (for composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${ job.workflow_repository }
+          ref: ${ job.workflow_sha }
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
+
+      - name: Download the fetched items
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intel-new-items
+          path: .
 
       - name: Map to ATT&CK and summarise (Muse)
         env:
           MODEL: ${{ inputs.model }}
         run: |
           set -euo pipefail
-          count="$(python3 -c "import json; print(len(json.load(open('new-items.json'))))")"
-          if [ "$count" = "0" ]; then
-            echo "no new items; nothing to map"
-            echo '{"drops": []}' > drops.json
-            exit 0
-          fi
           cat > prompt.md <<'EOF'
           Read new-items.json (fresh threat-intel items, already
           deduped). For each item produce one intel drop in the org
@@ -154,74 +182,100 @@ jobs:
           muse exec --model "$MODEL" --output-format json \
             --prompt-file prompt.md > muse-out.json
           python3 - <<'PY'
-          import json
+          import json, os
           out = json.load(open("muse-out.json"))
           text = out.get("result") or out.get("output") or ""
           start, end = text.find("{"), text.rfind("}")
-          json.dump(json.loads(text[start:end + 1]), open("drops.json", "w"), indent=2)
+          os.makedirs("drops", exist_ok=True)
+          json.dump(json.loads(text[start:end + 1]), open("drops/drops.json", "w"), indent=2)
           print("drops mapped")
           PY
 
-      - name: File the drops as a PR (human-merge-only)
+      - name: Upload the mapped drops
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intel-drops
+          path: drops/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Skipped with `map` when the fetch found nothing new.
+  file:
+    name: File the drops as a PR
+    needs: [fetch, map]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: intel-intake
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout org CI home (for the admission tool)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${ job.workflow_repository }
+          ref: ${ job.workflow_sha }
+          path: .org-ci
+          persist-credentials: false
+
+      - name: Checkout detections repo (clean; no model has touched it)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: work
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the fetched items
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intel-new-items
+          path: items
+
+      - name: Download the mapped drops
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intel-drops
+          path: drops
+
+      # The model's output is data until it passes the shape the lint stage
+      # enforces: one drop per fetched item, nothing invented, ATT&CK ids
+      # only. The fetched items are what "invented" is measured against, and
+      # the model job ran between their upload and this download, so their
+      # digest must still be the one the fetch job reported.
+      - name: Admit the drops (deterministic)
+        env:
+          ITEMS_SHA256: ${{ needs.fetch.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "${ITEMS_SHA256}  items/new-items.json" | sha256sum -c -
+          python3 .org-ci/tools/detection-pipeline/handoff.py intake \
+            --items items/new-items.json --drops drops/drops.json \
+            --repo work --date "$(date -u +%Y-%m-%d)" --out admitted.json
+
+      - name: Open the intake PR (human-merge-only)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          count="$(python3 -c "import json; print(len(json.load(open('drops.json'))['drops']))")"
-          if [ "$count" = "0" ]; then
+          if [ "$(jq '.paths | length' admitted.json)" = "0" ]; then
             echo "no drops to file"
             exit 0
           fi
-          python3 - <<'PY'
-          import datetime, json, re, sys
-          drops = json.load(open("drops.json"))["drops"]
-          # The model's output is data until it passes the same shape the
-          # lint stage will enforce: one drop per fetched item, nothing
-          # invented, ATT&CK technique ids only.
-          known = {str(i["id"]) for i in json.load(open("new-items.json"))}
-          seen = set()
-          for d in drops:
-              problems = []
-              if not isinstance(d, dict):
-                  problems.append("not an object")
-              else:
-                  if str(d.get("id")) not in known:
-                      problems.append(f"id {d.get('id')!r} is not a fetched item")
-                  if str(d.get("id")) in seen:
-                      problems.append("duplicate drop for one item")
-                  seen.add(str(d.get("id")))
-                  for key in ("source", "summary", "techniques"):
-                      if key not in d:
-                          problems.append(f"missing '{key}'")
-                  techniques = d.get("techniques")
-                  if not isinstance(techniques, list) or not all(
-                          isinstance(t, str) and re.fullmatch(r"T\d{4}(\.\d{3})?", t)
-                          for t in techniques):
-                      problems.append("techniques must be a list of ATT&CK ids (T1059 or T1059.004)")
-              if problems:
-                  print(f"refused drop {d!r:.120}: {'; '.join(problems)}")
-                  sys.exit(1)
-          today = datetime.date.today().isoformat()
-          for d in drops:
-              slug = re.sub(r"[^a-z0-9]+", "-", str(d["id"]).lower()).strip("-")
-              path = f"work/intel/{today}-{slug}.json"
-              json.dump(d, open(path, "w"), indent=2)
-              open(path, "a").write("\n")
-              print("wrote", path)
-          PY
           cd work
           git config user.name "Muse Intel Intake"
           git config user.email "muse-intel-intake@localhost"
           branch="muse/intel-$(date -u +%Y%m%d)"
           git checkout -b "$branch"
-          git add intel
+          jq -r '.paths[]' ../admitted.json | xargs -d '\n' git add --
           git commit -m "intel: intake drops $(date -u +%Y-%m-%d)"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
-          # The checkout keeps no credentials (the model step must not see the
-          # write token); authenticate for this one push only, through git's
-          # environment config so the header never appears in a process's argv.
+          # The checkout keeps no credentials; authenticate for this one push
+          # only, through git's environment config so the header never
+          # appears in a process's argv.
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
