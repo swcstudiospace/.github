@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the dead-man checks every 15 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+Unit=detections-deadman.service
+
+[Install]
+WantedBy=timers.target

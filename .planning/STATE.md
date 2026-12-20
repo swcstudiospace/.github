@@ -112,3 +112,13 @@ Milestone audit/complete/cleanup only after ship + trains recorded.
 - Proof on the real artifact: the hardened pipeline passes all six stages on the detections corpus in CI, the coverage comment posts (11 techniques at quality 3, was all 2), and `Deploy & drift` runs the split record job green on main.
 - Review gate: Muse unavailable (quota until 2026-12-21). Five PRs merged as recorded owner exceptions (HITL Y6), not at 5/5; that bypassed the required gate, including on security-sensitive #62. Re-review is the BLOCKING gate HITL O6 (audit G9, SYNC-QUEUE item 6): nothing further relies on those heads until each has a recorded 5/5, #62 first.
 - Not done: absent-field semantics for negated pack clauses (alerting change), shadow-signal promotion gate, hash-pinned toolchain install, bot PRs from GITHUB_TOKEN do not trigger `validate` (needs an App token), web3 baselines, evaluator per-batch table reuse, logsource.service gating in replay. Milestone complete stays held (O1, O3, O4, Wave 6).
+
+## Run 8 (2026-12-20): Code Actions forensic follow-through
+
+Owner decisions (HITL-LOG R8-1 to R8-5): merge on green CI as recorded exceptions while Muse is down; re-pin the VPS harness now; both org admins own detections review; protect detections main; build U7 and a first U9 pack.
+
+Done and read back: `/opt/org-github` at 4caefd7 (evaluator logged the same pack_hash, errors=0); detections CODEOWNERS valid (0 errors) and `main` protected; Linear and Notion programmed for Phase 9.
+
+Found live, not in the forensic: the 8 JSON packs were never evaluated in production (the runner only calls `pipeline.py evaluate`); the verdicts file held 57 lines for 3 distinct verdicts; `pack_hash` covers Sigma rules and `deploy/bindings.json` only, so packs have no drift identity; the five-bot review legs fail independently of the Muse quota (MILESTONE-AUDIT G11).
+
+Open: O6 re-review (now also .github #65 and detections #10, #11), O1, O3, O4, the Sandchest App click, and the owner-gated VPS installs (producers, new evaluator runner, dead-man, second harness re-pin).

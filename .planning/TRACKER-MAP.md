@@ -48,3 +48,23 @@ Provenance tags: FETCHED = read through the tracker tool in this run. PLANNER = 
 | Wave 5 detections | SPE-47680 to 47684 | Done | detections #1, #5, #2 merged 2026-12-19; #6 caller permissions fix |
 
 Every status above was written this run and is a tracker action, not proof of the work. The proof is the merged PR in the Evidence column.
+
+## Graph ut-7310601d28-9807b5f6 (Run 8, 2026-12-20)
+
+Parent SPE-47662. Notion Task row plus 11 Issue and 27 Sub-Issue rows in the Agent Task Graph data source; Linear state mirrored on every row.
+
+| Node | Linear | State | Evidence |
+| --- | --- | --- | --- |
+| U1 re-review | SPE-52575 (+2) | Backlog | blocked on Muse quota |
+| U2 re-pin | SPE-52576 (+3) | Done | /opt/org-github 4caefd7; third sub (re-pin after #65) Backlog |
+| U3 governance | SPE-52580 (+3) | Done | detections #10; protection read back; pack-validate sub Backlog |
+| U4 close-out | SPE-52577 (+3) | In Progress | Wave 7 finding disposed |
+| U5 Sandchest runbook | SPE-52578 | In Review | .github #65 |
+| U6 dead-man | SPE-52579 (+2) | In Review | .github #65 |
+| U7 events and packs | SPE-52582 (+6) | In Review | .github #65, detections #11 |
+| U8 promotion standard | SPE-52581 (+3) | In Review | .github #65 |
+| U9 estate packs | SPE-52585 (+3) | In Review | detections #11 |
+| U10 automation identity | SPE-52583 (+1) | In Review | .github #65 |
+| U11 model pick | SPE-52584 (+1) | In Review | .github #65 |
+
+Existing rows not touched: SPE-47685 (Sandchest App click), SPE-47689 (Wave 7), SPE-47677 and SPE-47678 (to close on the Z2 record).

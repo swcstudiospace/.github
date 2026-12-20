@@ -39,3 +39,12 @@ Scope: Milestone 1 (Expansion, phases 1-6) and Milestone 2 (Toolkit and platform
 | --- | --- | --- | --- |
 | G9 | The five PRs of this pass merged without a Muse 5/5 (quota); the review gate was bypassed, including on security-sensitive #62. Re-review is BLOCKING gate O6: no further reliance on the heads (pins, tags, dependent work, milestone complete) until each has a recorded 5/5, #62 first, by a human reviewer before 2026-12-21 or Muse after. The first #62 pass (2026-12-19, CI agent, not a 5/5) found the model step can reach the push step's write token through `work/.git` hooks or config or a lingering process (detection-author, intel-intake); a separate push job is required before #62 can score 5/5 | agent, human reviewer | open; HITL O6 (exception Y6), SYNC-QUEUE item 6 |
 | G10 | DaC items deliberately left: negated-clause absent-field semantics, shadow-signal promotion, hash-pinned installs, App-token bot PRs, web3 baselines | human decision | each changes alerting or needs a secret |
+
+## Addendum 2026-12-20 (Run 8)
+
+| # | Gap | Owner | Why |
+| --- | --- | --- | --- |
+| G10 | O6 re-review list grew: .github #60 to #65 and detections #8 to #11 merged without a Muse 5/5 | agent after the quota resets | review gate bypassed by recorded owner exceptions (HITL Y6, R8-1) |
+| G11 | The fallback review legs do not rescue a Muse outage. Last run on .github #65 (REVIEWER_REF 5a16401e): claude returned a credit-exhausted error; deepseek returned HTTP 200 with empty `content` and only `reasoning_content`; qwen reported `permission_denials` with `num_turns: 0` | human (credits) and agent (driver) | re-review after 2026-12-21 can still end with no score |
+| G12 | Owner-gated VPS installs: producers, dead-man, new evaluator runner, second harness re-pin (`docs/dac/vps-install.md`, `ops/vps/README.md`) | human | until installed the inbox stays frozen and the packs are not evaluated |
+| G13 | `pack_hash` omits packs, so pack drift is invisible to the deploy record | agent, with a recorded hash break | changing it breaks hash continuity |

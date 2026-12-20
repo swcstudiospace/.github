@@ -1,0 +1,12 @@
+[Unit]
+Description=Detection-as-Code journald producer (appends to the evaluator inbox)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/producers/journal_producer.py --inbox /var/lib/detections-evaluator/events.jsonl --cursor-file /var/lib/detections-evaluator/journal.cursor
+TimeoutStartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/detections-evaluator

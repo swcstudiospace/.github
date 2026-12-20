@@ -654,6 +654,69 @@ class EvaluateTests(PipelineCase):
             self.assertEqual(v["rule"], "Bound rule")
             self.assertEqual((v["target"], v["mode"]), ("vps-1", "shadow"))
 
+    def bound_rule(self):
+        bound = self.rule("bound", title="Bound rule")
+        self.bindings([{"id": bound["id"], "target": "vps-1", "mode": "shadow"}])
+        return bound
+
+    def test_rerun_over_the_same_inbox_writes_no_duplicate_verdicts(self):
+        self.bound_rule()
+        self.events.write_text('{"hit": true, "n": 1}\n{"hit": true, "n": 2}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("verdicts_written=2", out)
+        first = self.verdicts.read_text()
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("verdicts_written=0", out)
+        self.assertIn("verdicts_deduped=2", out)
+        self.assertEqual(self.verdicts.read_text(), first)
+
+    def test_only_the_new_event_in_a_grown_inbox_gets_a_verdict(self):
+        self.bound_rule()
+        self.events.write_text('{"hit": true, "n": 1}\n')
+        self.evaluate()
+        with self.events.open("a") as inbox:
+            inbox.write('{"hit": true, "n": 2}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("verdicts_written=1", out)
+        verdicts = [json.loads(line) for line in self.verdicts.read_text().splitlines()]
+        self.assertEqual([v["event"]["n"] for v in verdicts], [1, 2])
+
+    def test_verdicts_written_before_the_key_existed_still_suppress_their_event(self):
+        bound = self.bound_rule()
+        event = {"hit": True, "n": 1}
+        legacy = {"rule_id": bound["id"], "rule": "Bound rule", "target": "vps-1", "mode": "shadow", "event": event}
+        self.verdicts.write_text(json.dumps(legacy) + "\n")
+        self.events.write_text(json.dumps(event) + "\n")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("verdicts_written=0", out)
+        self.assertIn("verdicts_deduped=1", out)
+
+    def test_events_differing_only_in_event_id_are_distinct_occurrences(self):
+        self.bound_rule()
+        self.events.write_text('{"hit": true, "event_id": "a"}\n{"hit": true, "event_id": "b"}\n')
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=2", out)
+
+    def test_same_event_under_two_rules_keeps_one_verdict_per_rule(self):
+        a, b = self.rule("a"), self.rule("b")
+        self.bindings([{"id": a["id"], "target": "t", "mode": "shadow"}, {"id": b["id"], "target": "t", "mode": "shadow"}])
+        self.events.write_text('{"hit": true}\n')
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=2", out)
+
+    def test_unreadable_verdict_line_is_reported_and_does_not_stop_the_run(self):
+        self.bound_rule()
+        self.verdicts.write_text("not json\n")
+        self.events.write_text('{"hit": true}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("1 unreadable line(s) cannot be used for dedup", out)
+        self.assertIn("verdicts_written=1", out)
+
     def test_no_matching_events_writes_nothing(self):
         bound = self.rule("bound")
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
