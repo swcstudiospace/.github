@@ -35,3 +35,9 @@ Notion (Agent Task Graph data source `collection://be3418f0-d2d8-411b-8677-fa8a9
 ## Sync pass 2026-12-19 (Detection-as-Code)
 
 Linear: SPE-46252, 46253, 46254, 46255 and 46259 set Done with evidence comments. The ultrathink graph ut-4629748565-de150c6d has no Linear issues or Notion rows (kickoff never ran), so ultrathink-sync had nothing to update. Notion graph rows for the earlier graphs are unchanged by this pass.
+
+## Sync pass 2026-12-20 (Run 8)
+
+Created (user-requested programming of the trackers; the ultrathink graph had no rows because kickoff never ran): Linear 11 node issues and 27 sub-issues under SPE-47662, Notion 1 Task, 11 Issue and 27 Sub-Issue rows, each Notion row carrying the Linear identifier and state. Read back from Notion by Graph ID: 39 rows, no duplicates.
+
+Queued (after merge): set PR State and the Linear states of the In Review nodes to match the merged PRs; close SPE-47677, SPE-47678 on the Z2 record; SPE-47689 and SPE-47662 wait for SPE-47685.

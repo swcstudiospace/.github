@@ -109,3 +109,17 @@ Instruction: improve Detection-as-Code; merge via PR with Muse review at 5/5 and
 | Y5 | Stale Linear items SPE-46252/53/54/55/59 | close with evidence | closed with comments |
 | Y6 | Muse cannot score (quota until 2026-12-21; Claude, DeepSeek, Qwen and OpenRouter legs fail) | admin-merge now as a recorded exception | applied to #61 (d0e5407), #62 (95c59cd), #63 (ca80542), detections #8 (aaf059b) and #9 (81cf1b5). Not a 5/5: each PR body and comment says so. Muse's one real round on #61 and #62 found a YAML merge-key regression, a missing `needs: mode`, an argv credential, rename parsing and a decimal threshold; all fixed before merge. Governance defect: the required review gate was bypassed, including on security-sensitive #62 (CI workflows, credentials). Not a precedent; reliance on these heads is held by the BLOCKING gate O6 until re-review |
 | Y7 | ship assess: GSD roadmap 0/8 | waive for this run (`--ignore-gsd` semantics) | the milestone close stays held; the PRs are not the close |
+
+## Run 8 batch (2026-12-20)
+
+Instruction: orchestrate the Code Actions forensic upgrades; merge via PR with Muse 5/5 and green CI.
+
+| ID | Question | Answer | Result |
+| --- | --- | --- | --- |
+| R8-1 | How to treat the 5/5 gate while Muse is down (quota until 2026-12-21) | admin-merge on green CI as recorded exceptions | applied to detections #10 (merged), detections #11 and .github #65 at merge; each merge comment carries the record. Not a 5/5: all three failed Muse with no score |
+| R8-2 | Re-pin `/opt/org-github` (production evaluator) now | yes | done: 252339d to 4caefd7; same pack_hash; manual run errors=0 |
+| R8-3 | detections CODEOWNERS | both org admins | detections #10: `* @SomeRandmGuyy @hadidbilla`; GitHub reports 0 errors |
+| R8-4 | Protect detections main | yes, after #10 | applied: PR required, `validate / Detection pipeline (stages 1-6)` required, force-push off, enforce_admins off. `pack-validate` not required yet: it was path-filtered; detections #11 removes the filter |
+| R8-5 | Scope of design-first items | build U7 and a first U9 pack; U10, U11 as designs | built (.github #65, detections #11); not installed on the VPS |
+
+O6 now lists: .github #60 to #65 and detections #8 to #11.

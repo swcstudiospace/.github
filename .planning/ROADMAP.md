@@ -119,3 +119,22 @@ This update supersedes the Run 4 table for the phases listed.
 | 6. Critique and HITL batch | done: owner answers H-A to H-E recorded in `HITL-LOG.md`; H-A and H-B applied on this branch |
 | 7. Verification gates | done for evidence: zizmor and gitleaks run (`baseline/scans.md`). Q10 decided (H-D): report-only follow-up PR, prepared locally, opened after PR #51 merges |
 | 8. Integration, milestone audit, complete, cleanup | not started: blocked by the hold on PR #51, the owner items O1, O2 and Q9, and the exhausted OpenRouter credit. The complete step is irreversible |
+
+## Run 8 update (2026-12-20, Code Actions forensic follow-through)
+
+### Phase 9: Detection-as-Code production loop and forensic upgrades
+**Goal:** the DaC loop evaluates real events once, is watched, and its governance is platform-true; findings of the 2026-12-20 forensic (U1 to U11) each have a disposition.
+**Status:** partial. Linear graph `ut-7310601d28-9807b5f6`: 11 node issues SPE-52575 to 52585 under SPE-47662, 27 sub-issues, mirrored in Notion (see TRACKER-MAP.md).
+
+| Item | Status |
+| --- | --- |
+| U1 re-review of exception heads (O6) | blocked: Muse quota until 2026-12-21; fallback legs unreliable (see MILESTONE-AUDIT G11) |
+| U2 re-pin `/opt/org-github` | done 2026-12-20 (4caefd7); pack_hash unchanged. Second re-pin after #65 is owner-gated |
+| U3 detections governance | done: CODEOWNERS (detections #10), main protected, read back. `pack-validate` becomes requirable with detections #11 |
+| U4 tracker close-out, Wave 7 | Wave 7 actionlint finding disposed (stale 1.7.7 binary; pinned 1.7.12 gate green). SPE-47677/47678 and SPE-47689 closure pending (rows in this graph) |
+| U5 Sandchest activation runbook | built (`docs/runbooks/sandchest-activation.md`); the App click is still the owner's |
+| U6 dead-man checks | built, not installed |
+| U7 real events, once-only verdicts, packs evaluated | built and proven on real artifacts; install on the VPS is owner-gated |
+| U8 promotion standard | proposal (`docs/dac/promotion-standard.md`); owner decision |
+| U9 estate-signal packs | two shadow packs (detections #11) |
+| U10, U11 | designs (`docs/designs/`) |
