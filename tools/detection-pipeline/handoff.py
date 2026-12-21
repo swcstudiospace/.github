@@ -658,7 +658,9 @@ def _effective_block_indent(header: bytes, bindent_len: int) -> int:
         _digit = int(_m.group(1) or _m.group(2))
         return bindent_len + _digit - 2
     if re.search(rb"(?:^|[ \t])-[ \t]+[>|]", header):
-        return bindent_len - 1
+        # F-129: break at a sibling sequence entry sitting at bindent
+        # indent (indent <= threshold), not run past it as content.
+        return bindent_len
     return bindent_len
 
 
@@ -888,6 +890,20 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                  rb"![A-Za-z0-9_-]+![^\s,\[\]{}#\"']*"):
         for _m in re.finditer(_pat, data):
             _cand.setdefault(_m.start(), _m)
+    # F-130: shared work budget across every candidate. Without it, many
+    # tags sharing one long base64 tail rescan/join/decode that tail per
+    # candidate (quadratic); charging every scanned line bounds total
+    # work per call (and, via the chunked caller, per chunk).
+    _work = 0
+    _budget = max(len(data) * 20, 1024 * 1024)
+
+    def _charge(n: int) -> None:
+        nonlocal _work
+        _work += n
+        if _work > _budget:
+            raise Refused("corpus binary scan exceeds the CPU budget; "
+                          "cannot verify rule-id uniqueness")
+
     for m in sorted(_cand.values(), key=lambda _m: _m.start()):
         if lit is not None and _in_literal_ranges(m.start(), lit, lit_starts):
             continue
@@ -902,6 +918,7 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
             while p < len(data):
                 nxt = data.find(b"\n", p)
                 end = len(data) if nxt < 0 else nxt
+                _charge(end - p + 1)
                 line = data[p:end].strip()
                 if not line:
                     p = end + 1
@@ -926,10 +943,12 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
             # below the tag line's indent ends the scalar).
             _tag_ls = data.rfind(b"\n", 0, m.start()) + 1
             _tag_indent = _line_indent(data[_tag_ls:line_end])
+            _charge(line_end - pos)
             _p = line_end + 1
             while _p < len(data):
                 _nxt = data.find(b"\n", _p)
                 _end = len(data) if _nxt < 0 else _nxt
+                _charge(_end - _p + 1)
                 _line = data[_p:_end]
                 if not _line.strip():
                     _p = _end + 1
@@ -951,6 +970,7 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
         if not tokens:
             continue
         payload = b"".join(tokens)
+        _charge(len(payload))
         payload += b"=" * (-len(payload) % 4)
         try:
             decoded = base64.b64decode(payload, validate=True).strip()
@@ -2187,8 +2207,10 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    if existing is not _NO_SNAPSHOT and existing is not None and existing != b"" and existing != raw:
-        # F-97: refuse to silently discard pre-modified working-tree bindings.
+    if existing is not _NO_SNAPSHOT and existing is not None and existing != raw:
+        # F-97/F-131: refuse to silently discard pre-modified working-tree
+        # bindings; a pre-existing empty file (b"") differs too -- only a
+        # genuinely missing file arrives as _NO_SNAPSHOT from admit_author.
         raise Refused(f"{BINDINGS}: working tree differs from HEAD version; "
                       "refusing to overwrite local modifications")
     try:

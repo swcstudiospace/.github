@@ -637,9 +637,16 @@ class AuthorTests(Case):
         # F-101: stray closer must not cancel a later flow opener.
         self.assertEqual(H._scan_corpus_ids(
             f"x: ]\ny: [\n&a >\n  {RULE_ID}\n]\nid: *a\n".encode()), set())
-        # F-102: latest anchor whose span reaches buffer end wins.
+        # F-102/F-127: &b at indent 2 is &a block-scalar content (literal),
+        # so it is filtered and the earliest qualifying anchor &a is retained.
         buf = b"x: &a |\n  " + b"y" * 400 + b"\n  z: &b |\n   " + b"w" * 400 + b"\n"
-        self.assertTrue(H._next_overlap(buf).startswith(b"&b |"))
+        self.assertTrue(H._next_overlap(buf).startswith(b"&a |"), H._next_overlap(buf)[:20])
+        # F-129: a sibling sequence entry after a block scalar is structural.
+        self.assertEqual(H._scan_corpus_ids(
+            f"- |\n  foo\n- id: {RULE_ID}\n".encode()), {RULE_ID})
+        # F-130: repeated !!binary tags sharing one tail hit the work budget.
+        with self.assertRaises(H.Refused):
+            H._scan_corpus_ids(b"!!binary " * 2000 + b"\n" + b"  QUJD\n" * 2000)
         # F-100: disjoint re-construction of a checked subtree re-charges.
         loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
         try:
@@ -681,21 +688,21 @@ class AuthorTests(Case):
         import types
         import unittest.mock as mock
 
-        # F-95: a missing deploy/ parent no longer refuses a first
-        # admission; bindings are generated from HEAD and deploy/ is
-        # recreated under the pinned fd by _atomic_write_bytes.
+        # F-108/F-121/F-125: a missing deploy/ parent refuses admission
+        # (_ParentMissing propagates) instead of recreating deploy/.
         bindings = self.repo / "deploy/bindings.json"
         original = bindings.read_bytes()
         bindings.unlink()
         (self.repo / "deploy").rmdir()
         code, out = self.admit()
-        self.assertEqual(code, 0, out)
-        self.assertTrue(bindings.exists())
-        self.assertIn(RULE_ID, bindings.read_text())
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.repo / "deploy").exists())
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
         # Restore the pre-admission tree for the segments below.
         for rel in ("rules/linux/evil_shell.yml", "tests/evil_shell/positive/001.json",
                     "tests/evil_shell/negative/001.json"):
             (self.repo / rel).unlink(missing_ok=True)
+        bindings.parent.mkdir(parents=True, exist_ok=True)
         bindings.write_bytes(original)
         # F-109: disjoint construct_object on a nested subtree re-charges.
         loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
@@ -755,6 +762,10 @@ class AuthorTests(Case):
             generated = H.with_shadow_binding(self.repo, RULE_ID)
         self.assertIn(NEW_BINDING, json.loads(generated)["bindings"])
         self.assertTrue(all("HEAD:" not in a for call in seen[1:] for a in call))
+        # F-131: a pre-existing empty bindings file differs from HEAD and
+        # refuses; only a genuinely missing file uses _NO_SNAPSHOT.
+        with self.assertRaises(H.Refused):
+            H.with_shadow_binding(self.repo, RULE_ID, b"")
         # F-114: both restore attempts fail -> generated bindings removed.
         self.write("work/.gitignore", "tests/\n")
         self.git("add", "-A")
@@ -1002,10 +1013,12 @@ class AuthorTests(Case):
         body = H.build_tune_report(path, None, 1.0)
         self.assertIn("| `x` | 0 | 0 | 0 |", body)
         self.assertIn("No rule crossed", body)
-        # F-105: floored non-latest qualifying anchor refuses, not dropped.
-        with self.assertRaises(H.Refused):
-            H._next_overlap(b"x: &early |\n  " + b"y" * (H.MAX_CORPUS_RULE_BYTES - 2000) +
-                            b"\n  z: &late |\n   " + b"w" * 4000 + b"\n")
+        # F-105/F-128: &late at indent 2 is &early block content (literal,
+        # filtered); only floored &early qualifies and the synthetic-anchor
+        # path retains it successfully instead of refusing.
+        _overlap = H._next_overlap(b"x: &early |\n  " + b"y" * (H.MAX_CORPUS_RULE_BYTES - 2000) +
+                                   b"\n  z: &late |\n   " + b"w" * 4000 + b"\n")
+        self.assertTrue(_overlap.startswith(b"&early |"), _overlap[:20])
         # F-106: seek failure + no fstat in oversized scan fails closed.
         _big = b"# " + b"z" * (H.MAX_CORPUS_RULE_BYTES + 1) + b"\n"
 
@@ -1531,11 +1544,12 @@ class AuthorTests(Case):
         buf = io.StringIO()
         with mock.patch.object(H, "_scan_corpus_ids", flaky_scan), \
                 contextlib.redirect_stdout(buf):
-            # F-89: an incomplete oversized scan fails closed instead of
-            # skipping the file (its unscanned tail may hide the draft id).
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+            # F-92/F-120/F-126: _try_scan catches the oversized refusal,
+            # warns and skips only that file; other ids still come back.
+            ids = H.corpus_rule_ids(self.repo)
+        self.assertIn(OLD_ID, ids)
         self.assertIn("skipping oversized corpus rule", buf.getvalue())
+        (self.repo / "rules/linux/huge92.yml").unlink(missing_ok=True)
         # F-90: a !!binary payload terminated directly by a flow delimiter.
         import base64
         _b64 = base64.b64encode(RULE_ID.encode())
@@ -1601,17 +1615,21 @@ class AuthorTests(Case):
             with self.assertRaises(H.Refused):
                 H.corpus_rule_ids(self.repo)
         (self.repo / "rules/linux/badscan.yml").unlink()
-        # F-106: scan refusal on an oversized legacy file fails closed.
+        # F-106/F-126: scan refusal on an oversized legacy file warns and
+        # skips only that file (F-40/F-92/F-120); other ids still come back.
         self.write("work/rules/linux/huge_scan.yml",
                    "# " + "z" * (H.MAX_CORPUS_RULE_BYTES + 100) + "\n")
         def flaky_big(buf):
             if len(buf) > H.MAX_CORPUS_RULE_BYTES:
                 raise H.Refused("corpus anchor scan exceeds the anchor cap")
             return real_scan(buf)
-        with mock.patch.object(H, "_scan_corpus_ids", flaky_big):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
-        (self.repo / "rules/linux/huge_scan.yml").unlink()
+        buf = io.StringIO()
+        with mock.patch.object(H, "_scan_corpus_ids", flaky_big), \
+                contextlib.redirect_stdout(buf):
+            ids = H.corpus_rule_ids(self.repo)
+        self.assertIn(OLD_ID, ids)
+        self.assertIn("skipping oversized corpus rule", buf.getvalue())
+        (self.repo / "rules/linux/huge_scan.yml").unlink(missing_ok=True)
         # F-109: a completed construction consumes pending credits.
         data = H._load_yaml("x: &s {a: {b: 1}}\ny: [*s, *s]\n", H._UniqueKeyLoader, "draft rule")
         self.assertIs(data["y"][0], data["x"])
