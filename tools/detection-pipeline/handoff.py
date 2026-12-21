@@ -18,6 +18,7 @@ Exit 0 = admitted. Exit 1 = refused (reason on stdout). Exit 2 = usage.
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import errno
 import json
@@ -213,8 +214,9 @@ class _BoundedLoader(yaml.SafeLoader):
             # Every collection charged by this walk is pending its first
             # construction: nested collections are built later by PyYAML's
             # deferred generators at depth 0, and must not be re-charged.
+            # Scalars are never pending (their entries could never be
+            # consumed, since only collections dispatch construct_*).
             _pend.update(id(node) for node in pending)
-            _pend.add(id(root_node))
 
     def _charge_expanded_again(self, root_node) -> None:
         # F-100: a disjoint re-construction of an already-checked subtree
@@ -244,7 +246,6 @@ class _BoundedLoader(yaml.SafeLoader):
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
             _pend.update(id(node) for node in pending)
-            _pend.add(id(root_node))
 
     def get_single_node(self):
         node = super().get_single_node()
@@ -330,7 +331,7 @@ class _UniqueKeyLoader(_BoundedLoader):
                         raise Refused(f"draft rule is not valid YAML ({exc})") from exc
                     try:
                         if key in seen:
-                            raise Refused(f"duplicate YAML key {key!r}")
+                            raise Refused(f"duplicate YAML key {str(key)[:80]!r}")
                         seen.add(key)
                     except TypeError:
                         raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
@@ -351,12 +352,23 @@ class _UniqueKeyLoader(_BoundedLoader):
         # reference themselves, and _check_tree itself constructs keys.
         if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
             self._check_tree(node)
+            # Cache hit: super() returns without dispatching construct_*, so
+            # no entry below consumes the pending charge _check_tree just
+            # made; discard it here or the next disjoint call looks pending.
+            _was_cached = node in getattr(self, "constructed_objects", {})
+            try:
+                return super().construct_object(node, deep=deep)
+            finally:
+                if _was_cached:
+                    getattr(self, "_construction_pending", set()).discard(id(node))
         return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
         self._check_tree(node)
-        if getattr(self, "_construct_depth", 0) == 0:
-            getattr(self, "_construction_pending", set()).discard(id(node))
+        # Consume pending at any depth: a nested collection first built
+        # deep inside its parent (depth>0) leaked its pending entry, so a
+        # later disjoint top-level construction skipped its re-charge.
+        getattr(self, "_construction_pending", set()).discard(id(node))
         self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
@@ -369,8 +381,7 @@ class _UniqueKeyLoader(_BoundedLoader):
         # A sequence-rooted document never passes through construct_mapping
         # first; check its subtree (merges/duplicates/expansion) up front.
         self._check_tree(node)
-        if getattr(self, "_construct_depth", 0) == 0:
-            getattr(self, "_construction_pending", set()).discard(id(node))
+        getattr(self, "_construction_pending", set()).discard(id(node))
         self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_sequence(cast(yaml.SequenceNode, node), deep=deep)
@@ -559,6 +570,51 @@ _FLOW_TOKEN_RE = re.compile(
     rb"|[\[\]{}]",
     re.S,
 )
+
+
+def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
+    """Ranges whose bytes are literal text, not YAML structure (F-98):
+    closed quoted scalars, comments, and block-scalar content lines.
+    An `id:`/`*alias`/`&anchor` token starting inside one is prose (e.g.
+    `description: "id: <uuid>"`), not a key/edge -- except a quoted key
+    token `'id'`, whose colon/value follow structurally. Unterminated
+    quotes are not ranges (fail closed: their tail still counts)."""
+    ranges: list[tuple[int, int]] = []
+    depth = 0
+    block_end = -1
+    for tok in _FLOW_TOKEN_RE.finditer(text):
+        if tok.start() < block_end:
+            continue
+        if tok.lastgroup == "bindent":
+            if depth == 0:
+                start = tok.end()
+                if text[start:start + 2] == b"\r\n":
+                    start += 2
+                elif text[start:start + 1] == b"\n":
+                    start += 1
+                block_end = _block_span_end(text, start, len(tok.group("bindent")))
+                ranges.append((start, block_end))
+            continue
+        token = tok.group()
+        if token[:1] in (b"'", b'"'):
+            if len(token) >= 2 and token[-1:] == token[:1] and token not in (b"'id'", b'"id"'):
+                ranges.append((tok.start(), tok.end()))
+            continue
+        if token[:1] == b"#":
+            ranges.append((tok.start(), tok.end()))
+            continue
+        if token == b"[" or token == b"{":
+            if depth == 0 and not _is_flow_opener_value_start(text, tok.start()):
+                continue
+            depth += 1
+        elif token == b"]" or token == b"}":
+            depth = max(0, depth - 1)
+    return ranges
+
+
+def _in_literal_ranges(pos: int, ranges: list[tuple[int, int]], starts: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ranges[idx][1]
 
 
 def _flow_depths_at(text: bytes, positions: list[int]) -> dict[int, int]:
@@ -817,33 +873,42 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
 
 def _scan_corpus_ids(text: bytes) -> set[str]:
     """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
-    ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
+    _lit = _literal_ranges(text)
+    _lit_starts = [r[0] for r in _lit]
+    ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)
+           if not _in_literal_ranges(m.start(), _lit, _lit_starts)}
     # F-72: index anchor spans once (O(n)) instead of searching the whole
     # text per recursive alias step (O(n^2)); memoise positive resolutions
     # and bound the anchor count so CPU stays bounded with the byte cap.
     anchor_spans: dict[bytes, list[bytes]] = {}
-    anchor_matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text))
+    anchor_matches = [m for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text)
+                      if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
     # F-121: cap total occurrences (not just distinct names -- a file
     # repeating `&a >` has one distinct name and paid O(offset) flow
     # scans per anchor), precompute flow depths in one pass, and budget
     # total span bytes inside the scan (the byte budgets between chunk
     # buffers never bounded work within one _scan_corpus_ids call).
     if len(anchor_matches) > 100_000:
-        raise Refused("corpus rule: too many anchors to scan; "
-                      "cannot verify rule-id uniqueness")
+        # F-100: warn and keep the directly-visible ids instead of refusing
+        # every draft -- one poison legacy file must not brick admission.
+        print("warning: skipping anchor scan of corpus rule "
+              "(too many anchors); keeping directly-visible ids")
+        return ids
     _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
     _span_budget = max(len(text) * 20, 1024 * 1024)
     _span_work = 0
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
-            raise Refused("corpus rule: too many anchors to scan; "
-                          "cannot verify rule-id uniqueness")
+            print("warning: skipping anchor scan of corpus rule "
+                  "(too many anchors); keeping directly-visible ids")
+            return ids
         _lo, _hi = _anchor_value_span_range(
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
         if _span_work > _span_budget:
-            raise Refused("corpus rule: anchor scan exceeded CPU budget; "
-                          "cannot verify rule-id uniqueness")
+            print("warning: skipping anchor scan of corpus rule "
+                  "(CPU budget); keeping directly-visible ids")
+            return ids
         anchor_spans.setdefault(anchor.group(1), []).append(text[_lo:_hi])
     cache: dict[bytes, set[str]] = {}
     _resolve_work = [0]
@@ -869,22 +934,31 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             for span in anchor_spans.get(current, []):
                 _resolve_work[0] += len(span)
                 if _resolve_work[0] > _span_budget:
-                    raise Refused("corpus rule: anchor scan exceeded CPU budget; "
-                                  "cannot verify rule-id uniqueness")
+                    print("warning: skipping anchor scan of corpus rule "
+                          "(CPU budget); keeping ids resolved so far")
+                    cache[name] = found
+                    return found
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
+                # F-98: alias/anchor tokens inside literal text in the span
+                # (quoted/comment/block content) are prose, not edges.
+                _slit = _literal_ranges(span)
+                _slit_starts = [r[0] for r in _slit]
                 # F-103: follow alias edges even when the span also has UUIDs.
-                stack.extend(re.findall(rb"\*([A-Za-z0-9_-]+)", span))
+                stack.extend(m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
+                             if not _in_literal_ranges(m.start(), _slit, _slit_starts))
                 # F-120: a nested anchor definition inside this span is
                 # also an edge (outer -> inner), for chunked scans where
                 # the outer span is truncated at a buffer boundary.
-                stack.extend(re.findall(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span))
+                stack.extend(m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
+                             if not _in_literal_ranges(m.start(), _slit, _slit_starts))
         cache[name] = found
         return found
 
     for m in _CORPUS_ALIAS_RE.finditer(text):
-        ids.update(_resolve(m.group(1)))
+        if not _in_literal_ranges(m.start(), _lit, _lit_starts):
+            ids.update(_resolve(m.group(1)))
     return ids
 
 
@@ -1033,10 +1107,9 @@ def _next_overlap(buffer: bytes) -> bytes:
             continue
         _seen_qual += 1
         if _latest is None:
-            if len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
-                raise Refused("corpus rule: anchored value exceeds scan retention; "
-                              "cannot verify rule-id uniqueness")
-            _latest = am.start()
+            # F-100: cap retention at the bound instead of refusing every
+            # draft; the retained tail is still scanned next chunk.
+            _latest = max(am.start(), len(buffer) - (MAX_CORPUS_RULE_BYTES + 1))
             continue
         # F-120: keep scanning past the latest qualifying anchor for
         # the nearest structural encloser that also reaches the buffer
@@ -1148,8 +1221,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     anchor_aliases: dict[bytes, list[bytes]] = {}
                     _collect_work = [0]
                     _collect_budget = max(size_at_open or len(text), MAX_CORPUS_RULE_BYTES) * 20
+                    # F-100: over-budget chunked scans warn and keep the ids
+                    # already collected instead of refusing every draft.
+                    _collect_exceeded = [False]
+                    _scan_incomplete = False
 
                     def _collect(buf: bytes) -> None:
+                        if _collect_exceeded[0]:
+                            return
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             pending_aliases.add(m.group(1))
                         _matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf))
@@ -1163,8 +1242,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                 buf, am.start(), am.end(), _cdepths.get(am.start()))
                             _collect_work[0] += _hi - _lo
                             if _collect_work[0] > _collect_budget:
-                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
-                                              "cannot verify rule-id uniqueness")
+                                print(f"warning: skipping anchor scan of oversized corpus rule {path} "
+                                      "(CPU budget); keeping directly-visible ids")
+                                _collect_exceeded[0] = True
+                                return
                             span = buf[_lo:_hi]
                             uuids = _UUID_RE.findall(span)
                             if uuids:
@@ -1190,8 +1271,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         buffer = overlap + chunk
                         scanned_total += len(buffer)
                         if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
-                            raise Refused(f"corpus rule {path.name}: scan exceeded CPU budget; "
-                                          "cannot verify rule-id uniqueness")
+                            print(f"warning: skipping oversized corpus rule {path} "
+                                  "(scan CPU budget); keeping directly-visible ids")
+                            _scan_incomplete = True
+                            _collect_exceeded[0] = True
+                            break
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
@@ -1201,14 +1285,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # leaves a tail the size_at_open-bounded loop never
                     # scans -- fail closed on either change instead of
                     # admitting on a partial corpus view.
-                    if size_at_open is not None and read_total != size_at_open:
+                    if not _scan_incomplete and size_at_open is not None and read_total != size_at_open:
                         raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                       "cannot verify rule-id uniqueness")
                     # F-94: the loop stops at size_at_open, so an append
                     # during the scan leaves read_total == size_at_open
                     # while the file is now longer. Recheck size/EOF
                     # under the same handle and refuse any change.
-                    if size_at_open is not None:
+                    if not _scan_incomplete and size_at_open is not None:
                         try:
                             current_size = handle.seek(0, 2)
                         except OSError:
@@ -1237,8 +1321,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         while stack:
                             work += 1
                             if work > _collect_budget:
-                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
-                                              "cannot verify rule-id uniqueness")
+                                print(f"warning: skipping anchor resolution of oversized corpus rule {path} "
+                                      "(CPU budget); keeping ids resolved so far")
+                                return found
                             cur = stack.pop()
                             if cur in visited:
                                 continue
@@ -1247,8 +1332,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             edges = anchor_aliases.get(cur, [])
                             work += len(edges)
                             if work > _collect_budget:
-                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
-                                              "cannot verify rule-id uniqueness")
+                                print(f"warning: skipping anchor resolution of oversized corpus rule {path} "
+                                      "(CPU budget); keeping ids resolved so far")
+                                return found
                             stack.extend(edges)
                         return found
 

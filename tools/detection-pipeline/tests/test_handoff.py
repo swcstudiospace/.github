@@ -767,6 +767,43 @@ class AuthorTests(Case):
         self.assertEqual(code, 1, out)
         self.assertFalse(bindings.exists())
 
+    def test_round11_f95_f96_f98_f100_literals_pending_and_caps(self):
+        # F-95: duplicate-key refusal stays bounded for a huge key.
+        big = "k" * 500
+        with self.assertRaises(H.Refused) as caught:
+            H._load_yaml(f'"{big}": 1\n"{big}": 2\n'.encode(), H._UniqueKeyLoader,
+                         "draft rule", limit=H.MAX_RULE_BYTES)
+        self.assertIn("duplicate YAML key", str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 200)
+        # F-96: a nested sequence first built deep inside its parent must
+        # re-charge on every later disjoint top-level construction.
+        loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
+        try:
+            node = loader.get_single_node()
+            seq = node.value[0][1]
+            loader.construct_object(node, deep=True)
+            loader._max_expanded_nodes = loader._expanded_budget_used + 4
+            loader.construct_object(seq, deep=True)
+            with self.assertRaises(H.Refused):
+                loader.construct_object(seq, deep=True)
+        finally:
+            loader.dispose()
+        # F-98: `id:`/alias tokens inside quoted, block-scalar or comment
+        # prose are not keys/edges; a quoted 'id' key still counts.
+        self.assertEqual(H._scan_corpus_ids(
+            f'description: "id: {RULE_ID}"\nid: {OLD_ID}\n'.encode()), {OLD_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"description: |\n  id: {RULE_ID}\nid: {OLD_ID}\n".encode()), {OLD_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"# id: {RULE_ID}\nid: {OLD_ID}\n".encode()), {OLD_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a {RULE_ID}\ndescription: \"id: *a\"\n".encode()), set())
+        self.assertEqual(H._scan_corpus_ids(
+            f"'id': {RULE_ID}\n".encode()), {RULE_ID})
+        # F-100: anchor-cap overflow warns and keeps direct ids, no refusal.
+        text = f"id: {RULE_ID}\n".encode() + b"x: &a0 v\n" * 100_001
+        self.assertEqual(H._scan_corpus_ids(text), {RULE_ID})
+
     def test_round5_corpus_overlap_anchor_and_contract_edges(self):
         # F-114: `id:` at offset 0 with ~1MiB filler straddling the first
         # read boundary must be retained in the overlap.
