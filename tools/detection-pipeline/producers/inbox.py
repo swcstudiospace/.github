@@ -56,6 +56,10 @@ def append_events(inbox, events, retain_hours=168, now=None):
             stamp = parse_ts(event.get("timestamp")) if isinstance(event, dict) else None
             if stamp is not None and stamp < cutoff:
                 trimmed += 1
+                # Suppress the trimmed id: a producer re-offering this event
+                # (e.g. Actions polling the latest 50 runs) must not re-append it.
+                if isinstance(event, dict) and event.get("event_id") is not None:
+                    ids.add(str(event["event_id"]))
                 continue
             if isinstance(event, dict) and event.get("event_id") is not None:
                 ids.add(str(event["event_id"]))
@@ -66,6 +70,12 @@ def append_events(inbox, events, retain_hours=168, now=None):
             if event_id in ids:
                 continue
             ids.add(event_id)
+            # Drop incoming events already past retention (undated ones are
+            # kept, like undated lines already in the inbox), so a producer
+            # re-offering an expired event cannot resurrect it after a trim.
+            stamp = parse_ts(event.get("timestamp")) if isinstance(event, dict) else None
+            if stamp is not None and stamp < cutoff:
+                continue
             fresh.append(json.dumps(event, sort_keys=True, ensure_ascii=False))
         if trimmed:
             atomic_write(inbox, "".join(line + "\n" for line in kept + fresh))

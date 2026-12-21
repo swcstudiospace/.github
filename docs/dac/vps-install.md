@@ -32,7 +32,7 @@ install -d -m 0750 /etc/detections-evaluator
 # actions producer only: GH_TOKEN=<read-only token>, mode 0600
 install -m 0600 /dev/null /etc/detections-evaluator/gh.env
 systemctl daemon-reload
-systemctl enable --now detections-journal-producer.timer detections-deadman.timer
+systemctl enable --now detections-journal-producer.timer detections-actions-producer.timer detections-deadman.timer
 ```
 
 ## Rollback

@@ -764,10 +764,12 @@ def seen_verdict_keys(verdicts_path: Path):
         try:
             record = json.loads(line)
             key = record.get("verdict_key") or verdict_key(record["rule_id"], record["event"])
+            if not isinstance(key, str):
+                raise TypeError(f"verdict_key is not a string: {key!r}")
+            seen.add(key)
         except (json.JSONDecodeError, AttributeError, KeyError, TypeError):
             unreadable += 1
             continue
-        seen.add(key)
     return seen, unreadable
 
 
