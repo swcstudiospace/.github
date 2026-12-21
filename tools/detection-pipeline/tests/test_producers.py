@@ -178,7 +178,19 @@ class JournalConvertTests(unittest.TestCase):
     def test_collect_advances_the_cursor_past_filtered_entries(self):
         lines = [json.dumps(jentry(cursor="c1", ident="dockerd")), "garbage", json.dumps(jentry(cursor="c2", ident="dockerd"))]
         events, cursor, scanned = journal.collect(iter(lines))
-        self.assertEqual((events, cursor, scanned), ([], "c2", 2))
+        self.assertEqual((events, cursor, scanned), ([], "c2", 3))
+
+    def test_collect_bounds_malformed_and_non_dict_lines(self):
+        lines = ["garbage", "[]", '"text"'] + [json.dumps(jentry(cursor="c9"))] * 3
+        events, cursor, scanned = journal.collect(iter(lines), max_scan=3)
+        self.assertEqual((events, cursor, scanned), ([], None, 3))
+
+    def test_out_of_range_timestamp_is_dropped_not_fatal(self):
+        self.assertIsNone(journal.convert(jentry(micros=999999999999999999999)))
+        lines = [json.dumps(jentry(cursor="c1", micros=999999999999999999999)),
+                 json.dumps(jentry(cursor="c2", message="Failed password for a from 1.2.3.4 port 1"))]
+        events, cursor, scanned = journal.collect(iter(lines))
+        self.assertEqual((len(events), cursor, scanned), (1, "c2", 2))
 
 
 class JournalMainTests(TmpCase):
@@ -219,7 +231,19 @@ class JournalMainTests(TmpCase):
         self.assertEqual(rc, 1)
         self.assertIn("::error::journalctl exited 1: boom", out)
         self.assertEqual(len(self.lines()), 1)
-        self.assertEqual((self.dir / "cur").read_text().strip(), "c1")
+        self.assertFalse((self.dir / "cur").exists())  # cursor must not skip unemitted entries
+
+    def test_collect_failure_terminates_and_waits_for_journalctl(self):
+        proc = mock.Mock()
+        proc.stdout = io.StringIO("")
+        proc.stderr = io.StringIO("")
+        proc.wait.return_value = -15
+        with mock.patch.object(journal, "journal_lines", return_value=proc), \
+                mock.patch.object(journal, "collect", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                journal.main(["--inbox", str(self.inbox), "--cursor-file", str(self.dir / "cur")])
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once()
 
     def test_max_scan_termination_is_tolerated(self):
         entries = [jentry(cursor=f"c{i}", message="Failed password for a from 1.2.3.4 port 1") for i in range(3)]

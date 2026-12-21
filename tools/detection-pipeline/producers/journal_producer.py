@@ -57,9 +57,9 @@ def convert(entry, identifiers=DEFAULT_IDENTIFIERS):
         return None
     try:
         micros = int(entry["__REALTIME_TIMESTAMP"])
-    except (KeyError, TypeError, ValueError):
+        stamp = datetime.fromtimestamp(micros // 1_000_000, tz=timezone.utc).replace(microsecond=micros % 1_000_000)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
-    stamp = datetime.fromtimestamp(micros // 1_000_000, tz=timezone.utc).replace(microsecond=micros % 1_000_000)
     pid = entry.get("_PID")
     event = {
         "timestamp": inbox_mod.iso(stamp),
@@ -83,13 +83,13 @@ def collect(lines, identifiers=DEFAULT_IDENTIFIERS, max_scan=20000):
     for line in lines:
         if scanned >= max_scan:
             break
+        scanned += 1
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
         if not isinstance(entry, dict):
             continue
-        scanned += 1
         last_cursor = entry.get("__CURSOR") or last_cursor
         event = convert(entry, identifiers)
         if event:
@@ -125,6 +125,11 @@ def main(argv=None):
         lines = proc.stdout
     try:
         events, last_cursor, scanned = collect(lines, identifiers, args.max_scan)
+    except BaseException:
+        if proc is not None:
+            proc.terminate()
+            proc.wait()
+        raise
     finally:
         if args.input and args.input != "-":
             lines.close()
@@ -142,7 +147,7 @@ def main(argv=None):
             print(f"::error::journalctl exited {code}: {stderr.strip()[:300]}")
             journal_failed = True
     appended, trimmed = inbox_mod.append_events(args.inbox, events, args.retain_hours)
-    if last_cursor:  # only after the inbox write: a failed write re-reads, never skips
+    if last_cursor and not journal_failed:  # re-read (dedup makes it safe) after a partial journalctl failure
         inbox_mod.atomic_write(args.cursor_file, last_cursor + "\n")
     print(f"scanned={scanned} matched={len(events)} appended={appended} trimmed={trimmed}")
     return 1 if journal_failed else 0
