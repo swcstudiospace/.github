@@ -307,13 +307,15 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     naming `what`, so callers only ever see the exit-1 refusal.
     `limit` bounds the source size before parsing (OOM guard).
     """
-    # `limit` is in bytes; a str source would count characters, so measure
-    # its UTF-8 encoding (production callers pass bytes, tests may pass str).
-    size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
-    if limit is not None and size > limit:
-        raise Refused(f"{what}: larger than {limit} bytes")
     loader = None
     try:
+        # `limit` is in bytes; a str source would count characters, so measure
+        # its UTF-8 encoding (production callers pass bytes, tests may pass str).
+        # Inside the try (F-112): lone surrogates raise UnicodeEncodeError,
+        # which must become Refused like every other load failure.
+        size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
+        if limit is not None and size > limit:
+            raise Refused(f"{what}: larger than {limit} bytes")
         loader = loader_cls(source)
         return loader.get_single_data()
     except Refused:
@@ -359,6 +361,13 @@ _PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
 
 
+def _line_indent(line: bytes) -> int:
+    # Tabs count as indent bytes too (F-105): YAML forbids tab indentation,
+    # but this is a fail-closed scan of malformed files, where a tab-indented
+    # continuation must not truncate the span at the first line.
+    return len(line) - len(line.lstrip(b" \t"))
+
+
 def _block_span_end(text: bytes, start: int, indent: int) -> int:
     pos = start
     while pos < len(text):
@@ -366,8 +375,60 @@ def _block_span_end(text: bytes, start: int, indent: int) -> int:
         if line_end < 0:
             line_end = len(text)
         line = text[pos:line_end]
-        if line.strip() and len(line) - len(line.lstrip(b" ")) <= indent:
+        if line.strip() and _line_indent(line) <= indent:
             break
+        pos = line_end + 1
+    return pos
+
+
+def _in_flow_prefix(prefix: bytes) -> bool:
+    """True if `prefix` (bytes before an anchor on its line) opens a flow
+    collection that is still unclosed, ignoring quoted scalars."""
+    depth = 0
+    i = 0
+    while i < len(prefix):
+        ch = prefix[i:i + 1]
+        if ch in (b"'", b'"'):
+            quote = ch
+            i += 1
+            while i < len(prefix):
+                c = prefix[i:i + 1]
+                if quote == b'"' and c == b"\\" and i + 1 < len(prefix):
+                    i += 2
+                    continue
+                if c == quote:
+                    if quote == b"'" and prefix[i + 1:i + 2] == b"'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in (b"[", b"{"):
+            depth += 1
+        elif ch in (b"]", b"}"):
+            depth -= 1
+        i += 1
+    return depth > 0
+
+
+def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
+    """End of an indentless block sequence anchored on the previous line:
+    `- item` lines may sit at the key's own indent (F-115), but a
+    non-sequence line at that indent ends the sequence."""
+    pos = start
+    while pos < len(text):
+        line_end = text.find(b"\n", pos)
+        if line_end < 0:
+            line_end = len(text)
+        line = text[pos:line_end]
+        stripped = line.strip()
+        if stripped:
+            line_indent = _line_indent(line)
+            if line_indent < indent:
+                break
+            if line_indent == indent and not stripped.startswith(b"-"):
+                break
         pos = line_end + 1
     return pos
 
@@ -383,14 +444,17 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
     """
     line_start = text.rfind(b"\n", 0, anchor_start) + 1
     anchor_line = text[line_start:anchor_start]
-    indent = len(anchor_line) - len(anchor_line.lstrip(b" "))
+    indent = _line_indent(anchor_line)
     rest = text[anchor_end:]
     newline = rest.find(b"\n")
     first = rest if newline < 0 else rest[:newline]
     # A block scalar header is > or | alone (plus chomping/indent digits
     # and an optional comment); a plain scalar merely starting with >/|,
     # e.g. `&a >foo`, is a same-line value, not a block scalar (F-89).
-    if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
+    # Inside a flow collection a lone >/| is a plain scalar, not a block
+    # header, so following lines must not be borrowed (F-115).
+    if not _in_flow_prefix(anchor_line) and \
+            re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
         if newline < 0:
             return b""
         start = anchor_end + newline + 1
@@ -428,6 +492,13 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
         return first[:end]
     if newline >= 0:
         start = anchor_end + newline + 1
+        # An indentless block sequence under the anchor line (F-115) starts
+        # with `-` at the key indent; _block_span_end would stop there.
+        probe = start
+        while probe < len(text) and text[probe:probe + 1] in (b" ", b"\t", b"\r", b"\n"):
+            probe += 1
+        if text[probe:probe + 1] == b"-" and _line_indent(text[start:text.find(b"\n", start) if text.find(b"\n", start) >= 0 else len(text)]) == indent:
+            return text[start:_block_sequence_span_end(text, start, indent)]
         return text[start:_block_span_end(text, start, indent)]
     return b""
 
@@ -478,7 +549,10 @@ def _next_overlap(buffer: bytes) -> bytes:
     # overwrote earlier ones), so scan candidates backwards and stop at
     # the first that qualifies instead of fitting every suffix (F-78).
     for m in reversed(list(_CORPUS_ID_PREFIX_RE.finditer(buffer))):
-        if m.start() >= tail or m.start() < floor:
+        # F-114: retention cap is MAX+1 bytes (the first read is MAX+1), so
+        # an `id:` at offset 0 with ~1MiB of filler must not be skipped by
+        # a floor of len-MAX (=1 on the first buffer).
+        if m.start() >= tail or len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
             continue
         suffix = buffer[m.end():]
         if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
@@ -504,32 +578,57 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
         try:
             with path.open("rb") as handle:
+                # F-113: one handle, no reopen/seek (a file that grows or
+                # shrinks between reads cannot skip or rescan content);
+                # the scan stops at the size seen at open, so a concurrently
+                # growing file cannot loop the scan forever.
+                try:
+                    size_at_open = handle.seek(0, 2)
+                    handle.seek(0)
+                except OSError:
+                    size_at_open = None
                 text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
-        except OSError as exc:
-            raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
-                          "cannot verify rule-id uniqueness") from exc
-        if len(text) > MAX_CORPUS_RULE_BYTES:
-            print(f"warning: skipping oversized corpus rule {path} "
-                  f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
-            # Scan the whole file in bounded chunks (with overlap so an id
-            # straddling a chunk boundary is still seen): padding before
-            # the id must not push it past the first bounded read.
-            ids.update(_scan_corpus_ids(text))
-            overlap = _next_overlap(text)
-            try:
-                with path.open("rb") as handle:
-                    handle.seek(len(text))
-                    while True:
+                if len(text) > MAX_CORPUS_RULE_BYTES:
+                    print(f"warning: skipping oversized corpus rule {path} "
+                          f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+                    # Scan the whole file in bounded chunks (with overlap so an id
+                    # straddling a chunk boundary is still seen): padding before
+                    # the id must not push it past the first bounded read.
+                    ids.update(_scan_corpus_ids(text))
+                    overlap = _next_overlap(text)
+                    # F-105: an `id: *anchor` whose definition lands in a
+                    # different chunk (forward or backward) must still
+                    # resolve: collect refs and anchor UUIDs across chunks.
+                    pending_aliases: set[bytes] = set()
+                    anchor_uuids: dict[bytes, str] = {}
+
+                    def _collect(buf: bytes) -> None:
+                        for m in _CORPUS_ALIAS_RE.finditer(buf):
+                            pending_aliases.add(m.group(1))
+                        for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf):
+                            if am.group(1) not in anchor_uuids:
+                                um = _UUID_RE.search(_anchor_value_span(buf, am.start(), am.end()))
+                                if um:
+                                    anchor_uuids[am.group(1)] = um.group(1).decode("ascii").lower()
+
+                    _collect(text)
+                    read_total = len(text)
+                    while size_at_open is None or read_total < size_at_open:
                         chunk = handle.read(64 * 1024)
                         if not chunk:
                             break
+                        read_total += len(chunk)
                         buffer = overlap + chunk
                         ids.update(_scan_corpus_ids(buffer))
+                        _collect(buffer)
                         overlap = _next_overlap(buffer)
-            except OSError as exc:
-                raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
-                              "cannot verify rule-id uniqueness") from exc
-            continue
+                    for name in pending_aliases:
+                        if name in anchor_uuids:
+                            ids.add(anchor_uuids[name])
+                    continue
+        except OSError as exc:
+            raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                          "cannot verify rule-id uniqueness") from exc
         try:
             data = _load_yaml(text, _CorpusLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
@@ -586,7 +685,8 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
     # is enforced on the bytes actually parsed.
     try:
         raw = git_bytes(repo, "show", f"HEAD:{BINDINGS}")
-    except (ValueError, subprocess.CalledProcessError) as exc:
+    except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+        # F-118: a missing git binary (OSError) is a refusal, not a traceback.
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
@@ -641,6 +741,12 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     else:
         anchor, parts = Path("."), parent.parts
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if root is None:
+        # F-110: with no checkout root to anchor against, legitimately
+        # symlinked intermediates (e.g. /tmp, /home/... ancestors) must not
+        # refuse; broken symlinks still Refused via the lstat path above.
+        # Rooted callers keep O_NOFOLLOW on every component below root.
+        flags &= ~getattr(os, "O_NOFOLLOW", 0)
     # With `root`, the anchor is the checkout itself: open it without
     # O_NOFOLLOW so a symlinked root path does not refuse a legitimate
     # write (when parent == root there are no components below it to pin).
@@ -687,6 +793,21 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                 nxt = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
                 if not create:
+                    # F-106: distinguish genuinely missing from a broken
+                    # symlink (lstat sees it, open does not): symlink/not-dir
+                    # is Refused, never _ParentMissing. Covers the race where
+                    # the symlink is deleted between open and this lstat only
+                    # in that the lstat then legitimately reports missing.
+                    try:
+                        mode = os.stat(part, dir_fd=current, follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        mode = None
+                    except OSError as exc:
+                        raise Refused(f"{part}: could not stat parent directory ({exc})") from exc
+                    if mode is not None:
+                        if stat.S_ISLNK(mode):
+                            raise Refused(f"{part}: parent directory is a symlink")
+                        raise Refused(f"{part}: parent directory is not a directory")
                     raise _ParentMissing(f"{part}: parent directory does not exist") from None
                 # Distinguish a genuinely missing component from a broken
                 # symlink (present under lstat, absent under open): mkdir
@@ -779,7 +900,18 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
         handle = _open_new_file(parent_fd, dest.name)
         written.append(dest)
         with handle:
-            handle.write(data)
+            # F-119: write-all loop (a partial write must not silently
+            # truncate) plus flush/fsync before close, like the atomic path.
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                n = handle.write(view[offset:])
+                if not n:
+                    raise OSError("short write")
+                offset += n
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
     finally:
         with contextlib.suppress(OSError):
             os.close(parent_fd)
@@ -828,15 +960,36 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                      0o666, dir_fd=parent_fd)
         with os.fdopen(fd, "wb") as handle:
             # Preserve an existing destination's mode instead of widening
-            # it to the temp's umask-based 0o666 (F-94).
-            if dest_info is not None and hasattr(os, "fchmod"):
-                with contextlib.suppress(OSError):
-                    os.fchmod(handle.fileno(), stat.S_IMODE(dest_info.st_mode))
+            # it to the temp's umask-based 0o666 (F-94). F-111: restrict
+            # before writing content; an fchmod failure must not silently
+            # leave the temp world-readable -- warn and refuse (finally
+            # unlinks the temp, destination untouched).
+            desired_mode = stat.S_IMODE(dest_info.st_mode) if dest_info is not None else 0o600
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(handle.fileno(), desired_mode)
+                except OSError as exc:
+                    print(f"warning: could not set mode on {path.name} ({exc})")
+                    raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
             handle.write(data)
             handle.flush()
             with contextlib.suppress(OSError):
                 os.fsync(handle.fileno())
-        _check_dest(_dest_info())
+        second_info = _dest_info()
+        _check_dest(second_info)
+        if second_info is not None and hasattr(os, "fchmod") and \
+                stat.S_IMODE(second_info.st_mode) != desired_mode:
+            # F-111: destination mode changed concurrently; refresh the
+            # temp's mode from the fresh check instead of the stale one.
+            tmp_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            try:
+                os.fchmod(tmp_fd, stat.S_IMODE(second_info.st_mode))
+            except OSError as exc:
+                print(f"warning: could not set mode on {path.name} ({exc})")
+                raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(tmp_fd)
         os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         if replaced is not None:
             replaced.append(True)
@@ -1153,8 +1306,15 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     `items_path` is the fetch job's own output (the workflow checks its digest);
     `drops_path` is the model's.
     """
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+    # F-117: isinstance guard (non-str must Refused, not TypeError) and a
+    # real calendar date, not just digit shape (2026-99-99).
+    if not isinstance(today, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
         raise Refused(f"date must be YYYY-MM-DD, got: {today!r}")
+    try:
+        import datetime as _dt
+        _dt.date(int(today[0:4]), int(today[5:7]), int(today[8:10]))
+    except ValueError:
+        raise Refused(f"date must be a real YYYY-MM-DD date, got: {today!r}") from None
     known = {str(item["id"]): item for item in json.loads(items_path.read_text())}
     payload = untrusted_json(drops_path, drops_path.parent)
     drops = payload.get("drops") if isinstance(payload, dict) else None
@@ -1226,13 +1386,15 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     # exactly as before instead of breaking the report.
     def _count(entry: dict, field: str) -> Any:
         value = entry.get(field, 0)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        # F-108: booleans are ints in legacy producers; render/compare as
+        # before (True/False, True >= 0/1) instead of silently zeroing.
+        if not isinstance(value, (int, float)):
             return 0
         return value
 
     def _over_threshold(entry: dict) -> bool:
         false_positive = entry.get("false_positive")
-        if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
+        if not isinstance(false_positive, (int, float)):
             return False
         try:
             return bool(false_positive >= threshold)

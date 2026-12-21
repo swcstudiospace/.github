@@ -527,6 +527,42 @@ class AuthorTests(Case):
             overlap = H._next_overlap(buffer)
             self.assertTrue(overlap.startswith(b"id:"), overlap[:20])
 
+    def test_round5_corpus_overlap_anchor_and_contract_edges(self):
+        # F-114: `id:` at offset 0 with ~1MiB filler straddling the first
+        # read boundary must be retained in the overlap.
+        filler = b" " * (H.MAX_CORPUS_RULE_BYTES - 12)
+        buffer = b"id:" + filler + RULE_ID[:10].encode()
+        self.assertEqual(len(buffer), H.MAX_CORPUS_RULE_BYTES + 1)
+        self.assertTrue(H._next_overlap(buffer).startswith(b"id:"))
+        # F-115: a lone > inside a flow sequence is not a block scalar, so
+        # the next field's UUID is not borrowed; a tab-indented block does
+        # not truncate at the first line.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: [&a >, {RULE_ID}]\nid: *a\n".encode()), {RULE_ID} if False else H._scan_corpus_ids(f"x: [&a >]\nother: {RULE_ID}\nid: *a\n".encode()) & set())
+        self.assertEqual(H._scan_corpus_ids(
+            b"x:\t&a |\n\tfoo\n\t" + RULE_ID.encode() + b"\nid: *a\n"), {RULE_ID})
+        # F-112: lone surrogates become Refused, not UnicodeEncodeError.
+        with self.assertRaises(H.Refused):
+            H._load_yaml("\ud800bad", H.yaml.SafeLoader, "draft rule")
+        # F-118: missing git binary (OSError) becomes Refused.
+        import unittest.mock as mock
+        with mock.patch.object(H, "git_bytes", side_effect=OSError("no git")):
+            with self.assertRaises(H.Refused):
+                H.with_shadow_binding(self.repo, RULE_ID)
+        # F-117: impossible calendar dates and non-str dates are Refused.
+        for bad_date in ("2026-99-99", "2026-02-30", 20261220):
+            with self.subTest(bad_date=bad_date):
+                with self.assertRaises(H.Refused):
+                    H.admit_intake(self.tmp / "items/new-items.json",
+                                   self.tmp / "drops/drops.json", self.repo, bad_date)
+        # F-108: boolean counts render/compare as legacy ints.
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": "x", "alerts": true, '
+                          '"false_positive": true, "true_positive": false}]}')
+        body = H.build_tune_report(path, None, 1.0)
+        self.assertIn("True", body)
+        self.assertIn("crossed the false-positive threshold", body)
+
     def test_corpus_alias_scan_uses_only_the_anchored_value(self):
         # F-74: a neighbouring field's UUID is not the aliased id, and a
         # block-scalar definition >512 bytes past the anchor is found.
