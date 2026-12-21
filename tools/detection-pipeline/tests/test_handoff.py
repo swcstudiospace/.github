@@ -803,9 +803,11 @@ class AuthorTests(Case):
             f"x: &a {RULE_ID}\ndescription: \"id: *a\"\n".encode()), set())
         self.assertEqual(H._scan_corpus_ids(
             f"'id': {RULE_ID}\n".encode()), {RULE_ID})
-        # F-88: anchor-cap overflow warns and keeps directly-visible ids.
+        # F-100: anchor-cap overflow fails closed instead of keeping
+        # only directly-visible ids (an aliased duplicate could pass).
         text = f"id: {RULE_ID}\n".encode() + b"x: &a0 v\n" * 100_001
-        self.assertEqual(H._scan_corpus_ids(text), {RULE_ID})
+        with self.assertRaises(H.Refused):
+            H._scan_corpus_ids(text)
 
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
@@ -1062,14 +1064,18 @@ class AuthorTests(Case):
             H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
 
     def test_pre_modified_bindings_do_not_ride_into_admission(self):
-        # F-66: generation is from HEAD; an uncommitted extra binding
-        # planted in the working tree is discarded, not carried along.
+        # F-66/F-97: generation is from HEAD, and a working tree that
+        # differs from HEAD is refused rather than silently overwritten,
+        # so a planted extra binding can neither smuggle in nor be
+        # discarded without trace; the file is left exactly as planted.
         attacker = {**OLD_BINDING, "id": "99999999-8888-4777-8666-555555555555"}
         self.write("work/deploy/bindings.json", {"bindings": [OLD_BINDING, attacker]})
         code, out = self.admit()
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 1, out)
+        self.assertIn("working tree differs from HEAD", out)
         bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
-        self.assertEqual(bindings, {"bindings": [OLD_BINDING, NEW_BINDING]})
+        self.assertEqual(bindings, {"bindings": [OLD_BINDING, attacker]})
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
 
     def test_corpus_scan_finds_tagged_folded_and_aliased_ids(self):
         # F-67: filler between ':' and the UUID must not hide the id.

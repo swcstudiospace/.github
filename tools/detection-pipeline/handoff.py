@@ -896,27 +896,23 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # total span bytes inside the scan (the byte budgets between chunk
     # buffers never bounded work within one _scan_corpus_ids call).
     if len(anchor_matches) > 100_000:
-        # F-88/F-94: warn and keep directly-visible ids instead of refusing
-        # every draft on one legacy anchor-heavy file (the parseable-file
-        # contract before this scan); chunked scans already degrade so.
-        print("warning: skipping corpus anchor scan (anchor cap); "
-              "keeping directly-visible ids")
-        return ids
+        # F-100: fail closed. Returning only directly-visible ids would
+        # let an aliased duplicate id past the cap-check admit a draft.
+        raise Refused("corpus anchor scan exceeds the anchor cap; "
+                      "cannot verify rule-id uniqueness")
     _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
     _span_budget = max(len(text) * 20, 1024 * 1024)
     _span_work = 0
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
-            print("warning: skipping corpus anchor scan (anchor cap); "
-                  "keeping directly-visible ids")
-            return ids
+            raise Refused("corpus anchor scan exceeds the anchor cap; "
+                          "cannot verify rule-id uniqueness")
         _lo, _hi = _anchor_value_span_range(
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
         if _span_work > _span_budget:
-            print("warning: skipping corpus anchor scan (CPU budget); "
-                  "keeping directly-visible ids")
-            return ids
+            raise Refused("corpus anchor scan exceeds the CPU budget; "
+                          "cannot verify rule-id uniqueness")
         anchor_spans.setdefault(anchor.group(1), []).append((_lo, text[_lo:_hi]))
     cache: dict[bytes, set[str]] = {}
     _resolve_work = [0]
@@ -942,10 +938,8 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             for _off, span in anchor_spans.get(current, []):
                 _resolve_work[0] += len(span)
                 if _resolve_work[0] > _span_budget:
-                    print("warning: skipping corpus anchor scan (CPU budget); "
-                          "keeping directly-visible ids")
-                    cache[name] = found
-                    return found
+                    raise Refused("corpus anchor scan exceeds the CPU budget; "
+                                  "cannot verify rule-id uniqueness")
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
@@ -1195,7 +1189,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         # F-88: refuse directories/FIFOs/devices before opening -- a
         # plain open of a FIFO would block until a writer appears.
         try:
-            _mode = path.lstat().st_mode
+            _lst = path.lstat()
+            _mode = _lst.st_mode
+            _file_id = (_lst.st_dev, _lst.st_ino)  # F-102: compared with fstat at open
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
                           "cannot verify rule-id uniqueness") from exc
@@ -1210,11 +1206,18 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         except ValueError:
             _rel_parts = ()
         _cur = repo
+        _parent_ids = []  # F-102: (path, st_dev, st_ino) rechecked after open
         for _part in _rel_parts:
             _cur = _cur / _part
             if _cur.is_symlink():
                 raise Refused(f"corpus rule {path.name}: is a symlink; "
                               "cannot verify rule-id uniqueness")
+            try:
+                _pst = _cur.lstat()
+            except OSError as exc:
+                raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                              "cannot verify rule-id uniqueness") from exc
+            _parent_ids.append((_cur, _pst.st_dev, _pst.st_ino))
         if not stat.S_ISREG(_mode):
             raise Refused(f"corpus rule {path.name}: not a regular file; "
                           "cannot verify rule-id uniqueness")
@@ -1255,6 +1258,21 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 if _mode_at_open is not None and not stat.S_ISREG(_mode_at_open):
                     raise Refused(f"corpus rule {path.name}: not a regular file; "
                                   "cannot verify rule-id uniqueness")
+                # F-102: the opened file (and each parent component) must
+                # be the very inode the lstat checks above saw; a swap
+                # between check and open is refused, not scanned.
+                if stat_at_open is not None and stat_at_open[:2] != _file_id:
+                    raise Refused(f"corpus rule {path.name}: changed during scan; "
+                                  "cannot verify rule-id uniqueness")
+                for _pcur, _pdev, _pino in _parent_ids:
+                    try:
+                        _pnow = _pcur.lstat()
+                    except OSError as exc:
+                        raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                                      "cannot verify rule-id uniqueness") from exc
+                    if (_pnow.st_dev, _pnow.st_ino) != (_pdev, _pino) or stat.S_ISLNK(_pnow.st_mode):
+                        raise Refused(f"corpus rule {path.name}: changed during scan; "
+                                      "cannot verify rule-id uniqueness")
 
                 def _stat_now():
                     try:
@@ -1309,10 +1327,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                 buf, am.start(), am.end(), _cdepths.get(am.start()))
                             _collect_work[0] += _hi - _lo
                             if _collect_work[0] > _collect_budget:
-                                print(f"warning: skipping anchor scan of oversized corpus rule {path} "
-                                      "(CPU budget); keeping directly-visible ids")
-                                _collect_exceeded[0] = True
-                                return
+                                raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
+                                              "cannot verify rule-id uniqueness")
                             span = buf[_lo:_hi]
                             uuids = _UUID_RE.findall(span)
                             if uuids:
@@ -1342,11 +1358,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         buffer = overlap + chunk
                         scanned_total += len(buffer)
                         if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
-                            print(f"warning: skipping oversized corpus rule {path} "
-                                  "(scan CPU budget); keeping directly-visible ids")
-                            _scan_incomplete = True
-                            _collect_exceeded[0] = True
-                            break
+                            raise Refused(f"corpus rule {path.name}: scan exceeds the CPU budget; "
+                                          "cannot verify rule-id uniqueness")
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
@@ -1392,9 +1405,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         while stack:
                             work += 1
                             if work > _collect_budget:
-                                print(f"warning: skipping anchor resolution of oversized corpus rule {path} "
-                                      "(CPU budget); keeping ids resolved so far")
-                                return found
+                                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
+                                              "cannot verify rule-id uniqueness")
                             cur = stack.pop()
                             if cur in visited:
                                 continue
@@ -1403,9 +1415,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             edges = anchor_aliases.get(cur, [])
                             work += len(edges)
                             if work > _collect_budget:
-                                print(f"warning: skipping anchor resolution of oversized corpus rule {path} "
-                                      "(CPU budget); keeping ids resolved so far")
-                                return found
+                                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
+                                              "cannot verify rule-id uniqueness")
                             stack.extend(edges)
                         return found
 
@@ -1664,7 +1675,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                         raise Refused(f"{part}: parent directory is a symlink")
                     raise Refused(f"{part}: parent directory is not a directory")
                 try:
-                    os.mkdir(part, dir_fd=current)
+                    os.mkdir(part, 0o700, dir_fd=current)  # F-101: explicit mode, not umask-default 0o777
                 except FileExistsError:
                     pass  # a concurrent writer made it; do not record it as ours
                 except OSError as exc:
