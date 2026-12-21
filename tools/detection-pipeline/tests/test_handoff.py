@@ -606,6 +606,17 @@ class AuthorTests(Case):
             f"id: |2-\n  {RULE_ID}\n".encode()), {RULE_ID})
         self.assertEqual(H._scan_corpus_ids(
             f"id: >2+\n  {RULE_ID}\n".encode()), {RULE_ID})
+        # F-106/F-107: repeated tag tokens cannot backtrack exponentially.
+        self.assertEqual(H._scan_corpus_ids(
+            b"x: " + b"!!a " * 200 + b"y\n"), set())
+        self.assertEqual(H._scan_corpus_ids(
+            b"id: " + b"!a " * 200 + b"z\n"), set())
+        # F-108: |1 content starts one past the key/dash indent, so a
+        # sibling line at that indent is structural, not literal text.
+        self.assertEqual(H._scan_corpus_ids(
+            f"- |1\n x\n- id: {RULE_ID}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: |1\n {OLD_ID}\nid: {RULE_ID}\n".encode()), {RULE_ID})
 
     def test_next_overlap_retains_id_after_comment_and_partial_uuid(self):
         # F-73: comment filler + newline + partial UUID at the boundary,

@@ -617,7 +617,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # oversized/malformed legacy rule cannot hide its id from the scan. An
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|%[^\s,\[\]{}]+|![^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
+_FILLER = rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|%[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
 # F-110: valid YAML id forms beyond a literal ASCII key/value. A
 # double-quoted key may spell i/d with \x/\u/\U (or generic) escapes, and a
 # double-quoted UUID value may escape any hex digit or hyphen; the captured
@@ -644,7 +644,7 @@ _CORPUS_ID_PREFIX_RE = re.compile(
 _CORPUS_ALIAS_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
     rb"(?![0-9A-Za-z_-])\s*:\s*"
-    rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
+    rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _UUID_ESC_RE = re.compile(rb"(" + _UUID_PAYLOAD + rb")", re.I)
 _FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
@@ -682,7 +682,21 @@ def _effective_block_indent(header: bytes, bindent_len: int) -> int:
     _m = re.search(rb"[>|][+-]?(\d)[+-]?|[>|][+-]?(\d)", header)
     if _m:
         _digit = int(_m.group(1) or _m.group(2))
-        return bindent_len + _digit - 2
+        # Explicit indent is relative to the parent (mapping-key or
+        # sequence-dash column, which is bindent_len when they lead the
+        # line); a bare header's parent sits one below its own indent.
+        _prefix = header[:_m.start()]
+        _rest = _prefix[bindent_len:] if len(_prefix) >= bindent_len else _prefix
+        _parent = bindent_len - 1
+        _seq = re.match(rb"[ \t]*-[ \t]+", _rest)
+        if _seq:
+            if re.search(rb":(?:[ \t]|$)", _rest[_seq.end():]):
+                _parent = bindent_len + _seq.end()
+            else:
+                _parent = bindent_len
+        elif re.search(rb":(?:[ \t]|$)", _rest):
+            _parent = bindent_len
+        return _parent + _digit - 1
     if re.search(rb"(?:^|[ \t])-[ \t]+[>|]", header):
         # F-129: break at a sibling sequence entry sitting at bindent
         # indent (indent <= threshold), not run past it as content.
@@ -809,7 +823,7 @@ def _is_flow_opener_value_start(text: bytes, pos: int) -> bool:
 _FLOW_TOKEN_RE = re.compile(
     rb"(?m)^(?P<bindent>[ \t]*)"
     rb"(?:[^\s:\[\]{}#,][^:\n\[\]{}]*?:[ \t]+|[ \t]*-[ \t]+|[ \t]*\?[ \t]+)?"
-    rb"(?:(?:&[^\s\[\]{}#,]+|!!?[^\s\[\]{}#,]+)[ \t]+)*"
+    rb"(?:(?:&[^\s\[\]{}#,]+|!{1,2}[^\s\[\]{}#,!]+)[ \t]+)*"
     rb"[>|][+-]?\d*[+-]?"
     rb"[ \t]*(?:#[^\n]*)?(?=(?:\r?\n)|\Z)"
     rb'|(?<![A-Za-z0-9_])"(?:\\.|[^"\\])*"'
