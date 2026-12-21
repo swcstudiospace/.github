@@ -41,3 +41,10 @@ Linear: SPE-46252, 46253, 46254, 46255 and 46259 set Done with evidence comments
 Created (user-requested programming of the trackers; the ultrathink graph had no rows because kickoff never ran): Linear 11 node issues and 27 sub-issues under SPE-47662, Notion 1 Task, 11 Issue and 27 Sub-Issue rows, each Notion row carrying the Linear identifier and state. Read back from Notion by Graph ID: 39 rows, no duplicates.
 
 Queued (after merge): set PR State and the Linear states of the In Review nodes to match the merged PRs; close SPE-47677, SPE-47678 on the Z2 record; SPE-47689 and SPE-47662 wait for SPE-47685.
+
+
+## Sync pass 2026-12-21 (Run 9)
+
+Linear (graph ut-7310601d28-9807b5f6 nodes are the Run 8 graph; Run 9 nodes SPE-52903 to SPE-52912 under SPE-47662): 30 sub-issues and nodes C,D,E,G,H,I,J set Done with PR links (#67 org: C,D,E,F,I,J; #12 detections: G,H). F (SPE-52903) stays In Progress on SPE-52943. SPE-52916 (detections caller re-pin) and SPE-52927 (template re-sync) stay open. SPE-47677 and SPE-47678 closed Done on the Z2 superseded record with evidence comments.
+
+Notion: BLOCKED. Every read returns `restricted_resource` ("access limited because a payment failed; a workspace owner can pay the unpaid invoice"). R9 Issue/Sub-Issue rows were not created and existing rows were not updated in this pass. Retry the mirror after the invoice is paid; Linear is the current record.
