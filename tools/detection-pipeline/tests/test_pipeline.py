@@ -1111,7 +1111,7 @@ class Run9HardeningTests(PipelineCase):
     def test_out_of_int64_event_is_named_and_suppressed(self):
         bound = self.rule("bound")
         self.bind([{"id": bound["id"], "target": "t", "mode": "live"}])
-        rc, out, verdicts = self.evaluate(
+        rc, out, _verdicts = self.evaluate(
             '{"hit": true, "n": 99999999999999999999}\n{"hit": true, "n": 4}\n')
         self.assertEqual(rc, 1)
         self.assertIn("events.jsonl:1: invalid event", out)
