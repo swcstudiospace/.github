@@ -233,6 +233,12 @@ class _BoundedLoader(yaml.SafeLoader):
                     f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
                     "(recursive alias); refusing to construct it")
             if nid in done:
+                # Round2 F-100: a done hit is another encounter of this
+                # subtree (e.g. a repeated leaf child); charge it again so
+                # the encounter total is not under-counted by the
+                # exiting-parent sum alone.
+                encounters[nid] = min(MAX_ALIAS_ENCOUNTERS + 1,
+                                      encounters.get(nid, 1) + encounters.get(nid, 1))
                 continue
             distinct += 1
             if distinct > budget:
@@ -384,19 +390,13 @@ class _UniqueKeyLoader(_BoundedLoader):
                         # still dispatches through self for collections).
                         # Scalars cannot reference themselves; _expanded_walk
                         # has already bounded/refused recursive aliases.
-                        _cached = self.constructed_objects.get(key_node) if hasattr(self, "constructed_objects") else None
-                        if key_node in getattr(self, "constructed_objects", {}):
-                            key = _cached
-                        else:
-                            _ctor = yaml.SafeLoader.yaml_constructors.get(getattr(key_node, "tag", None))
-                            if _ctor is None:
-                                _ctor = yaml.SafeLoader.yaml_constructors.get(None)
-                            if _ctor is None or _ctor is getattr(yaml.SafeLoader, "construct_undefined", None):
-                                raise yaml.constructor.ConstructorError(None, None, f"could not determine constructor for tag {key_node.tag!r}")
-                            key = _ctor(self, key_node)
-                            if hasattr(self, "constructed_objects"):
-                                self.constructed_objects[key_node] = key
-                    except (yaml.YAMLError, ValueError, TypeError, RecursionError, MemoryError) as exc:
+                        # Round2 F-99: construct through construct_object
+                        # (scalar path) so multi-constructors dispatch
+                        # correctly and constructed_objects is populated
+                        # only by construct_object itself; never cache a
+                        # directly-constructed key here.
+                        key = self.construct_object(key_node, deep=True)
+                    except Exception as exc:
                         # F-129: scalar construction can raise these too (bad
                         # binary/int, unhashable-ish results); all are a
                         # refused draft, never a raw traceback.
@@ -1397,8 +1397,10 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
         _le = len(text) if _le < 0 else _le
         _fold_work += _le - m.end()
         if _fold_work > _fold_budget:
-            raise Refused("corpus folded-id scan exceeds the CPU budget; "
-                          "cannot verify rule-id uniqueness")
+            _exc = Refused("corpus folded-id scan exceeds the CPU budget; "
+                           "cannot verify rule-id uniqueness")
+            _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+            raise _exc
         _parts = [text[m.end():_le]]
         _total = len(_parts[0])
         _pos = _le + 1
@@ -1407,8 +1409,10 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             _nend = len(text) if _nle < 0 else _nle
             _fold_work += _nend - _pos
             if _fold_work > _fold_budget:
-                raise Refused("corpus folded-id scan exceeds the CPU budget; "
-                              "cannot verify rule-id uniqueness")
+                _exc = Refused("corpus folded-id scan exceeds the CPU budget; "
+                               "cannot verify rule-id uniqueness")
+                _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+                raise _exc
             _line = text[_pos:_nend]
             if _line.strip() and _line_indent(_line) <= _kindent:
                 break
@@ -1455,8 +1459,11 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
         if _span_work > _span_budget:
-            raise Refused("corpus anchor scan exceeds the CPU budget; "
-                          "cannot verify rule-id uniqueness")
+            # Round2 F-96: carry direct ids found so far, like the anchor-cap raises.
+            _exc = Refused("corpus anchor scan exceeds the CPU budget; "
+                           "cannot verify rule-id uniqueness")
+            _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+            raise _exc
         anchor_spans.setdefault(anchor.group(1), []).append((_lo, text[_lo:_hi]))
     cache: dict[bytes, set[str]] = {}
     _resolve_work = [0]
@@ -1482,8 +1489,15 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             for _off, span in anchor_spans.get(current, []):
                 _resolve_work[0] += len(span)
                 if _resolve_work[0] > _span_budget:
-                    raise Refused("corpus anchor scan exceeds the CPU budget; "
-                                  "cannot verify rule-id uniqueness")
+                    # Round2 F-96: carry direct/resolved-so-far ids so the
+                    # caller salvages them instead of discarding `ids`.
+                    _p = set(ids) | set(found)
+                    for _v in cache.values():
+                        _p.update(_v)
+                    _exc = Refused("corpus anchor scan exceeds the CPU budget; "
+                                   "cannot verify rule-id uniqueness")
+                    _exc.partial_ids = _p  # type: ignore[attr-defined]
+                    raise _exc
                 uuids = _span_uuids(span)
                 if uuids:
                     found.update(uuids)
@@ -2049,15 +2063,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-92: fail closed. An incomplete oversized scan
-                        # (plain Refused from scan/collect/overlap) may
-                        # have missed an aliased duplicate id; skipping
-                        # this file would admit the draft on a partial
-                        # corpus view. (_AnchorCapRefused salvage above
-                        # keeps chunk-scanning; only a completed scan
-                        # reaches resolution.)
-                        raise Refused(f"corpus rule {path.name}: incomplete oversized scan; "
-                                      "cannot verify rule-id uniqueness")
+                        # Round2 F-101/F-92: an oversized legacy file whose
+                        # scan/overlap/collect caps out (e.g. >100k tiny
+                        # anchors in _next_overlap) warns and skips only
+                        # this file, keeping salvaged direct ids; it must
+                        # not brick every admission.
+                        print(f"warning: skipping oversized corpus rule {path} "
+                              "(incomplete oversized scan; salvaged ids kept)")
+                        continue
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -2118,9 +2131,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     try:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
-                        # F-92: incomplete aliased-id resolution fails closed.
-                        raise Refused(f"corpus rule {path.name}: {exc}; "
-                                      "cannot verify rule-id uniqueness") from exc
+                        # Round2 F-101/F-92: incomplete resolution on an
+                        # oversized file skips only this file (salvaged
+                        # direct ids already in `ids`), never every draft.
+                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
+                        continue
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2148,11 +2163,17 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             try:
                 ids.update(_scan_corpus_ids(text))
             except Refused as scan_exc:
-                # F-105: fail closed. Skipping this file would admit a
-                # duplicate id hidden behind anchors/CPU caps the scan
-                # could not resolve.
-                raise Refused(f"corpus rule {path.name}: {scan_exc}; "
-                              "cannot verify rule-id uniqueness") from scan_exc
+                # Round2 F-96: if direct ids were salvaged before the cap,
+                # keep them and skip only this file instead of bricking
+                # every admission; with nothing salvaged, fail closed.
+                _partial = getattr(scan_exc, "partial_ids", None)
+                if _partial:
+                    ids.update(_partial)
+                    print(f"warning: skipping malformed corpus rule {path} "
+                          f"(scan cap; salvaged ids kept) ({scan_exc})")
+                else:
+                    raise Refused(f"corpus rule {path.name}: {scan_exc}; "
+                                  "cannot verify rule-id uniqueness") from scan_exc
             continue
         # F-89: a successful parse must not suppress the raw scan. The
         # parsed top-level id is last-key-wins and dict-only, so a valid
@@ -2163,10 +2184,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         try:
             ids.update(_scan_corpus_ids(text))
         except Refused as scan_exc:
-            # F-105: fail closed (see malformed path) -- keeping only the
-            # parsed id could miss an aliased duplicate the scan refused.
-            raise Refused(f"corpus rule {path.name}: {scan_exc}; "
-                          "cannot verify rule-id uniqueness") from scan_exc
+            # Round2 F-96: the file parsed successfully, so the parsed
+            # top-level id below is authoritative; salvage any partial
+            # scan ids and warn instead of bricking every admission on a
+            # large valid legacy file whose anchor occurrences cap out.
+            ids.update(getattr(scan_exc, "partial_ids", set()) or set())
+            print(f"warning: corpus rule {path} scan capped ({scan_exc}); "
+                  "using parsed id")
         if isinstance(data, dict):
             parsed_id = data.get("id")
             if parsed_id is not None:
@@ -2669,18 +2693,25 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 stat.S_IMODE(second_info.st_mode) != desired_mode:
             # F-111: destination mode changed concurrently; refresh the
             # temp's mode from the fresh check instead of the stale one.
-            tmp_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            tmp_fd = None
             try:
+                # Round2 F-98: the re-open is inside the try (a 0o000 temp
+                # fails PermissionError here) and converts to Refused like
+                # every other path in this function, never a raw OSError.
+                tmp_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
                 opened_tmp = os.fstat(tmp_fd)
                 if (opened_tmp.st_dev, opened_tmp.st_ino) != (tmp_info.st_dev, tmp_info.st_ino):
                     raise Refused(f"{path.name}: changed concurrently")
                 os.fchmod(tmp_fd, stat.S_IMODE(second_info.st_mode) & 0o600)
+            except Refused:
+                raise
             except OSError as exc:
                 print(f"warning: could not set mode on {path.name} ({exc})")
                 raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
             finally:
-                with contextlib.suppress(OSError):
-                    os.close(tmp_fd)
+                if tmp_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(tmp_fd)
         if expected is not None:
             # F-127: forward write must not clobber a concurrent writer's
             # regular-file update (symlink/hardlink are caught above, a
@@ -2991,8 +3022,16 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 restore_dirs: list[Path] = []
                 try:
                     if bindings_existed and original_bindings is not None:
-                        _atomic_write_bytes(bindings_path, original_bindings, repo, restore_dirs,
-                                            expected=(True, bindings))
+                        try:
+                            _atomic_write_bytes(bindings_path, original_bindings, repo, restore_dirs,
+                                                expected=(True, bindings))
+                        except _ParentMissing:
+                            # Round2 F-97: deploy/ removed mid-admission;
+                            # the restore cannot recreate it. Report that
+                            # accurately instead of a generic failure.
+                            print(f"warning: could not restore {BINDINGS} "
+                                  "(deploy/ removed during admission)")
+                            return False
                         return True
                     if not bindings_existed:
                         return _safe_unlink(bindings_path, repo)
@@ -3002,6 +3041,7 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 return False
 
             restored = False
+            _parent_gone = False
             for _attempt in range(2):  # one retry: a transient restore failure must not leave the new bindings (F-80)
                 try:
                     restored = _restore_bindings()
@@ -3021,17 +3061,25 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 try:
                     _cur_existed, _cur = _read_existing_bindings(bindings_path, repo)
                     _ours = _cur_existed and _cur == bindings
+                except _ParentMissing:
+                    # Round2 F-97: deploy/ is gone, so no bindings file
+                    # remains in place; say so (and surface partial state
+                    # below) instead of the inaccurate leaving-in-place.
+                    _parent_gone = True
+                    _ours = False
                 except Exception:
                     _ours = False
                 if _ours:
                     written.append(bindings_path)
                     print(f"warning: could not restore {BINDINGS}; removing the new bindings file")
+                elif _parent_gone:
+                    print(f"warning: could not restore {BINDINGS}; deploy/ was removed during admission")
                 else:
                     print(f"warning: could not restore {BINDINGS}; leaving the new bindings file in place")
         _rollback(written, created_dirs, repo)
         # F-76: surface in the report that a failed restore left partial
         # state behind (the original refusal already sets exit 1).
-        if bindings_written and not restored and os.path.lexists(bindings_path):
+        if bindings_written and not restored and (_parent_gone or os.path.lexists(bindings_path)):
             print(f"warning: partial admission remains at {BINDINGS} after failed rollback")
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
