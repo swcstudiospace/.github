@@ -43,10 +43,14 @@ MAX_BINDINGS_BYTES = 8 * 1024 * 1024
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
-# Expanded (alias-resolved) YAML node budget. Anchors/aliases can expand a
-# 64KiB draft exponentially at construction; counting every alias encounter
-# (not just distinct nodes) bounds that expansion before construction.
+# Expanded YAML node budget, charged per distinct node: PyYAML caches the
+# constructed object per node, so a legitimately shared alias DAG costs
+# distinct-node time, not encounter time. A separate, much larger encounter
+# ceiling (computed analytically with memoisation, never by traversal)
+# still refuses exponential blow-ups, and a node re-encountered on its own
+# DFS path is a recursive alias, refused outright.
 MAX_EXPANDED_NODES = 10_000
+MAX_ALIAS_ENCOUNTERS = 1_000_000
 MAX_CORPUS_EXPANDED_NODES = 200_000
 BINDINGS = "deploy/bindings.json"
 PLATFORMS = ("github", "linux", "stack")
@@ -178,37 +182,83 @@ class _BoundedLoader(yaml.SafeLoader):
         self._construct_depth = 0
         self._construction_pending: set[int] = set()
 
+    def _expanded_walk(self, root_node, budget: int):
+        # Distinct-node DFS (F-116): PyYAML caches constructed objects per
+        # node, so charge distinct nodes, not alias encounters -- a shared
+        # DAG ([*a, *a] levels) costs linear distinct time. Encounters are
+        # totalled analytically per distinct node (saturated at the
+        # ceiling) so exponential blow-ups still refuse without traversing
+        # them. A node re-encountered on its own DFS path is a recursive
+        # alias: refuse. Stages locally; callers commit only on success.
+        distinct = 0
+        pending: list[Any] = []
+        done: set[int] = set()
+        active: set[int] = set()
+        encounters: dict[int, int] = {}
+        stack: list[tuple[Any, bool]] = [(root_node, False)]
+
+        def _children(node) -> list[Any]:
+            if isinstance(node, yaml.MappingNode):
+                out: list[Any] = []
+                for key_node, value_node in node.value:
+                    out.append(key_node)
+                    out.append(value_node)
+                return out
+            if isinstance(node, yaml.SequenceNode):
+                return list(node.value)
+            return []
+
+        while stack:
+            node, exiting = stack.pop()
+            nid = id(node)
+            if exiting:
+                active.discard(nid)
+                done.add(nid)
+                total = 1
+                for child in _children(node):
+                    total += encounters[id(child)]
+                    if total > MAX_ALIAS_ENCOUNTERS:
+                        total = MAX_ALIAS_ENCOUNTERS + 1
+                        break
+                encounters[nid] = total
+                continue
+            if nid in active:
+                raise _ExpansionRefused(
+                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                    "(alias expansion); refusing to construct it")
+            if nid in done:
+                continue
+            distinct += 1
+            if distinct > budget:
+                raise _ExpansionRefused(
+                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                    "(alias expansion); refusing to construct it")
+            if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
+                pending.append(node)
+            active.add(nid)
+            stack.append((node, True))
+            for child in _children(node):
+                stack.append((child, False))
+        if encounters[id(root_node)] > MAX_ALIAS_ENCOUNTERS:
+            raise _ExpansionRefused(
+                f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                "(alias expansion); refusing to construct it")
+        return distinct, pending
+
     def _check_expanded_size(self, root_node) -> None:
         if id(root_node) in self._expanded_checked_roots:
             return
-        count = 0
-        stack = [root_node]
         budget = self._max_expanded_nodes - self._expanded_budget_used
         # F-88: stage collection nodes locally and commit them (and the
         # budget charge) only after the whole walk is within budget. A
         # walk that raises must leave no node marked checked and no
         # budget charged, or a retry/disjoint root sharing a node would
         # skip the count that was never actually charged.
-        pending: list[Any] = []
-        while stack:
-            node = stack.pop()
-            count += 1
-            if count > budget:
-                raise _ExpansionRefused(
-                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
-                    "(alias expansion); refusing to construct it")
-            # F-124/F-135/F-68: record only collection nodes (the only
-            # possible _check_tree roots) so nested calls skip recounting;
-            # scalar leaves need no strong ref / root entry. The cap stays
-            # per-document: disjoint roots charged cumulatively above.
-            if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
-                pending.append(node)
-            if isinstance(node, yaml.MappingNode):
-                for key_node, value_node in node.value:
-                    stack.append(key_node)
-                    stack.append(value_node)
-            elif isinstance(node, yaml.SequenceNode):
-                stack.extend(node.value)
+        count, pending = self._expanded_walk(root_node, budget)
+        # F-124/F-135/F-68: record only collection nodes (the only
+        # possible _check_tree roots) so nested calls skip recounting;
+        # scalar leaves need no strong ref / root entry. The cap stays
+        # per-document: disjoint roots charged cumulatively above.
         for node in pending:
             self._expanded_checked_roots[id(node)] = node
         self._expanded_budget_used += count
@@ -225,28 +275,11 @@ class _BoundedLoader(yaml.SafeLoader):
 
     def _charge_expanded_again(self, root_node) -> None:
         # F-100: a disjoint re-construction of an already-checked subtree
-        # expands it again, so charge its full encounter count again
-        # against the cumulative budget (direct _check_expanded_size
-        # stays idempotent for the same pending construction).
-        count = 0
-        stack = [root_node]
+        # expands it again, so charge its distinct count again against the
+        # cumulative budget (direct _check_expanded_size stays idempotent
+        # for the same pending construction).
         budget = self._max_expanded_nodes - self._expanded_budget_used
-        pending: list[Any] = []
-        while stack:
-            node = stack.pop()
-            count += 1
-            if count > budget:
-                raise _ExpansionRefused(
-                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
-                    "(alias expansion); refusing to construct it")
-            if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
-                pending.append(node)
-            if isinstance(node, yaml.MappingNode):
-                for key_node, value_node in node.value:
-                    stack.append(key_node)
-                    stack.append(value_node)
-            elif isinstance(node, yaml.SequenceNode):
-                stack.extend(node.value)
+        count, pending = self._expanded_walk(root_node, budget)
         self._expanded_budget_used += count
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
@@ -348,7 +381,21 @@ class _UniqueKeyLoader(_BoundedLoader):
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
 
-    def _discard_pending_subtree(self, root_node) -> None:
+    def _budget_snapshot(self):
+        return (getattr(self, "_expanded_budget_used", 0),
+                set(getattr(self, "_construction_pending", set())))
+
+    def _restore_after_failure(self, root_node, snapshot) -> None:
+        # F-117: roll back only this call's budget charge and discard only
+        # pending credits this call added. Pre-existing pending from an
+        # earlier disjoint walk must survive a failed check here, or the
+        # next construction of that subtree is re-charged and one logical
+        # construction is double-counted against the cumulative budget.
+        used, pending_before = snapshot
+        self._expanded_budget_used = used
+        self._discard_pending_subtree(root_node, keep=pending_before)
+
+    def _discard_pending_subtree(self, root_node, keep=frozenset()) -> None:
         pending = getattr(self, "_construction_pending", None)
         if pending is None:
             return
@@ -359,7 +406,8 @@ class _UniqueKeyLoader(_BoundedLoader):
             if id(node) in seen:
                 continue
             seen.add(id(node))
-            pending.discard(id(node))
+            if id(node) not in keep:
+                pending.discard(id(node))
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     stack.append(key_node)
@@ -382,12 +430,15 @@ class _UniqueKeyLoader(_BoundedLoader):
             _was_cached = node in getattr(self, "constructed_objects", {})
             _top_level = getattr(self, "_construct_depth", 0) == 0
             _budget_before = getattr(self, "_expanded_budget_used", 0)
+            _snapshot = self._budget_snapshot()
             try:
                 self._check_tree(node)
             except Exception:
                 # F-97: a failed check/construction must not leave stale
                 # pending credits for descendants never actually built.
-                self._discard_pending_subtree(node)
+                # F-117: discard only credits this call added (see
+                # _restore_after_failure).
+                self._restore_after_failure(node, _snapshot)
                 raise
             _cache_delivery = _was_cached and _top_level
             if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
@@ -400,7 +451,7 @@ class _UniqueKeyLoader(_BoundedLoader):
             try:
                 return super().construct_object(node, deep=deep)
             except Exception:
-                self._discard_pending_subtree(node)
+                self._restore_after_failure(node, _snapshot)
                 raise
             finally:
                 if _cache_delivery:
@@ -408,10 +459,11 @@ class _UniqueKeyLoader(_BoundedLoader):
         return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
+        _snapshot = self._budget_snapshot()
         try:
             self._check_tree(node)
         except Exception:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise
         # Consume pending at any depth: a nested collection first built
         # deep inside its parent (depth>0) leaked its pending entry, so a
@@ -421,10 +473,10 @@ class _UniqueKeyLoader(_BoundedLoader):
         try:
             return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
         except yaml.YAMLError as exc:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
         except Exception:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise
         finally:
             self._construct_depth -= 1
@@ -432,20 +484,21 @@ class _UniqueKeyLoader(_BoundedLoader):
     def construct_sequence(self, node, deep=False):
         # A sequence-rooted document never passes through construct_mapping
         # first; check its subtree (merges/duplicates/expansion) up front.
+        _snapshot = self._budget_snapshot()
         try:
             self._check_tree(node)
         except Exception:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise
         getattr(self, "_construction_pending", set()).discard(id(node))
         self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_sequence(cast(yaml.SequenceNode, node), deep=deep)
         except yaml.YAMLError as exc:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
         except Exception:
-            self._discard_pending_subtree(node)
+            self._restore_after_failure(node, _snapshot)
             raise
         finally:
             self._construct_depth -= 1
@@ -1650,7 +1703,20 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     except (OSError, AttributeError, ValueError):
                         return None
 
-                text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
+                # Loop-read until EOF or the cap: a single read() may legally
+                # return short (slow/pipe-like boundaries), and treating a
+                # short read as the whole file would spuriously refuse on
+                # the size check below. Bounded by size_at_open when known
+                # so a growing file cannot loop the read forever.
+                text = b""
+                _read_target = MAX_CORPUS_RULE_BYTES + 1
+                if size_at_open is not None:
+                    _read_target = min(_read_target, size_at_open)
+                while len(text) < _read_target:
+                    _chunk = handle.read(min(64 * 1024, _read_target - len(text)))
+                    if not _chunk:
+                        break
+                    text += _chunk
                 if stat_at_open is not None and _stat_now() not in (None, stat_at_open):
                     raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                   "cannot verify rule-id uniqueness")
@@ -1981,6 +2047,19 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
 
 
 def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = None,
+                   create: bool = True) -> int:
+    # F-114: normalize every non-OSError path failure (UnicodeEncodeError
+    # from abspath on lone surrogates, ValueError from an embedded NUL in
+    # a component) to the Refused contract instead of leaking a traceback.
+    try:
+        return _parent_dir_fd_impl(parent, created_dirs, root, create)
+    except Refused:
+        raise
+    except (ValueError, UnicodeError) as exc:
+        raise Refused(f"{parent.name or parent}: could not open parent directory ({exc})") from exc
+
+
+def _parent_dir_fd_impl(parent: Path, created_dirs: list[Path], root: Path | None = None,
                    create: bool = True) -> int:
     """Fd for `parent`, created component-by-component below `root` (or `/`).
 
@@ -2385,13 +2464,25 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                         raise Refused(f"{path.name}: changed concurrently")
                     cur = b""
                     _want_len = len(want)
-                    while len(cur) < _want_len:
+                    # Read want+1 (<= lets the want-length-matching read be
+                    # followed by an EOF/extra-byte probe, including for
+                    # want=b""): track EOF explicitly so a short-at-EOF
+                    # file mismatches on length, and confirm EOF with one
+                    # more read so an append landing just after the first
+                    # EOF read is seen instead of clobbered by replace.
+                    _eof = False
+                    while len(cur) <= _want_len:
                         chunk = os.read(cur_fd, min(64 * 1024, _want_len - len(cur) + 1))
                         if not chunk:
+                            _eof = True
                             break
                         cur += chunk
                         if len(cur) > _want_len:
                             break  # oversize already proves mismatch; never read a growing file to EOF
+                    if cur == want and _eof:
+                        _extra = os.read(cur_fd, 1)
+                        if _extra:
+                            cur += _extra
                 finally:
                     with contextlib.suppress(OSError):
                         os.close(cur_fd)
@@ -2513,7 +2604,7 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
         # _atomic_write_bytes recreate) a deliberately removed deploy/
         # tree; refuse instead, so creation/rollback never guess.
         raise
-    except OSError as exc:  # F-99: never leak raw OSError past the snapshot
+    except (OSError, ValueError) as exc:  # F-99/F-114: never leak raw errors past the snapshot
         raise Refused(f"{path.name}: cannot read ({exc})") from exc
     try:
         try:

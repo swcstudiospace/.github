@@ -1774,6 +1774,90 @@ class AuthorTests(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("differs from the admitted paths", out)
 
+    def test_round15_f114_f115_f116_f117_f118(self):
+        import os
+        import unittest.mock as mock
+
+        # F-114: non-OSError path failures become Refused, never a traceback.
+        with mock.patch.object(H, "_parent_dir_fd",
+                               side_effect=UnicodeEncodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.assertRaises(H.Refused):
+                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        with self.assertRaises(H.Refused):  # embedded NUL component
+            H._parent_dir_fd(self.repo / "a\x00b", [], self.repo, create=False)
+        # F-115: want=b"" but the file gains a byte just after the first EOF
+        # read (snapshot) is seen by the confirming probe and not clobbered.
+        target = self.repo / "deploy/empty15.json"
+        target.write_bytes(b"")
+        real_read = os.read
+        appended = []
+
+        def appending_read(fd, n):
+            data = real_read(fd, n)
+            if data == b"" and not appended:
+                appended.append(1)
+                with open(target, "ab") as fh:
+                    fh.write(b"x")
+            return data
+
+        with mock.patch.object(os, "read", appending_read):
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, b""))
+        self.assertEqual(target.read_bytes(), b"x")
+        # F-116: a 14-level shared DAG (distinct nodes tiny) admits; a
+        # recursive alias still refuses.
+        lines = ["a0: &a0 [x, x]"]
+        for i in range(1, 14):
+            lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+        lines.append("top: *a13")
+        data = H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule")
+        self.assertIs(data["top"], data["a13"])
+        with self.assertRaises(H.Refused):
+            H._load_yaml("a: &x [*x]\n", H._UniqueKeyLoader, "draft rule")
+        # F-117: a failed duplicate-key check preserves pending credits and
+        # budget from the earlier expanded-size walk (no double-count).
+        loader = H._UniqueKeyLoader("a: &s [1, 2]\nb: {k: 1, k: 2}\n")
+        try:
+            node = loader.get_single_node()
+            pending_before = set(loader._construction_pending)
+            used_before = loader._expanded_budget_used
+            with self.assertRaises(H.Refused):
+                loader.construct_mapping(node)
+            self.assertEqual(loader._expanded_budget_used, used_before)
+            self.assertTrue(pending_before <= loader._construction_pending)
+        finally:
+            loader.dispose()
+        # F-118: short reads are looped until EOF/size, not treated as EOF.
+        raw = (self.repo / "rules/linux/old_rule.yml").read_bytes()
+
+        class _ShortHandle:
+            def __init__(self):
+                self.pos = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def seek(self, offset=0, whence=0):
+                if whence == 2:
+                    return len(raw)
+                self.pos = offset
+                return self.pos
+
+            def fileno(self):
+                raise OSError("no fileno")
+
+            def read(self, size=-1):
+                n = 3 if size is None or size < 0 else min(size, 3)
+                chunk = raw[self.pos:self.pos + n]
+                self.pos += len(chunk)
+                return chunk
+
+        with mock.patch.object(Path, "open", lambda self, *a, **k: _ShortHandle()):
+            self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+
 
 class IntakeTests(Case):
     ITEMS: ClassVar = [
