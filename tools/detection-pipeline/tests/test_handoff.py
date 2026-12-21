@@ -537,8 +537,10 @@ class AuthorTests(Case):
         # F-115: a lone > inside a flow sequence is not a block scalar, so
         # the next field's UUID is not borrowed; a tab-indented block does
         # not truncate at the first line.
+        # F-130: direct expectation -- a lone > in flow is a plain scalar,
+        # so the following UUID is NOT the aliased id (empty set, exactly).
         self.assertEqual(H._scan_corpus_ids(
-            f"x: [&a >, {RULE_ID}]\nid: *a\n".encode()), {RULE_ID} if False else H._scan_corpus_ids(f"x: [&a >]\nother: {RULE_ID}\nid: *a\n".encode()) & set())
+            f"x: [&a >, {RULE_ID}]\nid: *a\n".encode()), set())
         self.assertEqual(H._scan_corpus_ids(
             b"x:\t&a |\n\tfoo\n\t" + RULE_ID.encode() + b"\nid: *a\n"), {RULE_ID})
         # F-112: lone surrogates become Refused, not UnicodeEncodeError.
@@ -562,6 +564,83 @@ class AuthorTests(Case):
         body = H.build_tune_report(path, None, 1.0)
         self.assertIn("True", body)
         self.assertIn("crossed the false-positive threshold", body)
+
+    def test_round6_fail_closed_modes_and_exact_expansion(self):
+        import os
+        import stat as stat_mod
+        import unittest.mock as mock
+        # F-121: expansion-cap refusal in a corpus rule fails closed.
+        self.write("work/rules/linux/aliasbomb.yml",
+                   "a0: &a0 [x, x]\na1: &a1 [*a0, *a0]\nid: *a1\n")
+        with mock.patch.object(H._CorpusLoader, "_max_expanded_nodes", 5):
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
+        self.assertIn("cannot verify rule-id uniqueness", str(caught.exception))
+        (self.repo / "rules/linux/aliasbomb.yml").unlink()
+        # F-122: new files are 0o600 even under a permissive umask.
+        dest = self.repo / "mode600.txt"
+        old_umask = os.umask(0o000)
+        try:
+            H._write_new_file(dest, b"x", self.repo, [], [])
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat_mod.S_IMODE(dest.stat().st_mode), 0o600)
+        # F-123: no-root _ensure_parent refuses a symlinked intermediate.
+        outside = self.tmp / "outside6"
+        outside.mkdir(exist_ok=True)
+        link = self.tmp / "link6"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(H.Refused):
+            H._ensure_parent(link / "sub", [])
+        self.assertFalse((outside / "sub").exists())
+        # F-124: a document at exactly the expanded-node cap is admitted.
+        doc = "a: {b: 1, c: [2, 3]}\nd: 4\n"
+        loader = H._UniqueKeyLoader(doc)
+        try:
+            node = loader.get_single_node()
+        finally:
+            loader.dispose()
+        count, stack = 0, [node]
+        while stack:
+            cur = stack.pop()
+            count += 1
+            if isinstance(cur, H.yaml.MappingNode):
+                for k, v in cur.value:
+                    stack += [k, v]
+            elif isinstance(cur, H.yaml.SequenceNode):
+                stack += list(cur.value)
+        with mock.patch.object(H._UniqueKeyLoader, "_max_expanded_nodes", count):
+            self.assertIsInstance(H._load_yaml(doc, H._UniqueKeyLoader, "draft rule"), dict)
+        with mock.patch.object(H._UniqueKeyLoader, "_max_expanded_nodes", count - 1):
+            with self.assertRaises(H.Refused):
+                H._load_yaml(doc, H._UniqueKeyLoader, "draft rule")
+        # F-127: atomic write refuses to clobber a changed destination.
+        target = self.repo / "deploy/bindings.json"
+        original = target.read_bytes()
+        with self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, b"different"))
+        self.assertEqual(target.read_bytes(), original)
+        H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, original))
+        self.assertEqual(target.read_bytes(), b"{}")
+        # F-129: bad scalar construction surfaces as Refused via _check_tree.
+        loader = H._UniqueKeyLoader('? !!int "x"\n: v\n')
+        try:
+            node = loader.get_single_node()
+            with self.assertRaises(H.Refused):
+                loader._check_tree(node)
+        finally:
+            loader.dispose()
+
+    def test_round6_oversized_block_scalar_anchor_spans_chunks(self):
+        # F-126: anchored block scalar whose UUID lands chunks after &a.
+        pad = "# " + "x" * (H.MAX_CORPUS_RULE_BYTES - 2000) + "\n"
+        block = "".join("  " + "y" * 100 + "\n" for _ in range(1200))
+        content = pad + f"id: *a\nx: &a |\n{block}  {RULE_ID}\n"
+        self.write("work/rules/linux/huge6.yml", content)
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        # Alias-to-alias in the plain (non-chunked) scan resolves transitively.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &b {RULE_ID}\ny: &a [*b]\nid: *a\n".encode()), {RULE_ID})
 
     def test_corpus_alias_scan_uses_only_the_anchored_value(self):
         # F-74: a neighbouring field's UUID is not the aliased id, and a
@@ -1144,6 +1223,7 @@ class IntakeTests(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("could not write", out)
         self.assertEqual(self.changed(), [], "a failed second write must roll back the first")
+        self.assertFalse((self.repo / "intel").exists(), "created intel/ must not survive rollback (F-128)")
 
     def test_refuses_to_overwrite_an_existing_drop_file(self):
         self.write("work/intel/2026-12-20-cve-2026-0001.json", {"id": "kept"})

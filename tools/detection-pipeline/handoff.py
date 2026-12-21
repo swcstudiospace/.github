@@ -175,20 +175,14 @@ class _BoundedLoader(yaml.SafeLoader):
                 raise Refused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
+            # F-124: exact count only -- the former count+len(stack)+pending
+            # lookahead double-counted nodes already queued, refusing
+            # legitimate documents near (but under) the cap.
             if isinstance(node, yaml.MappingNode):
-                pending = 2 * len(node.value)
-                if count + len(stack) + pending > self._max_expanded_nodes:
-                    raise Refused(
-                        f"YAML expands to more than {self._max_expanded_nodes} nodes "
-                        "(alias expansion); refusing to construct it")
                 for key_node, value_node in node.value:
                     stack.append(key_node)
                     stack.append(value_node)
             elif isinstance(node, yaml.SequenceNode):
-                if count + len(stack) + len(node.value) > self._max_expanded_nodes:
-                    raise Refused(
-                        f"YAML expands to more than {self._max_expanded_nodes} nodes "
-                        "(alias expansion); refusing to construct it")
                 stack.extend(node.value)
         self._expanded_checked = True
         self._expanded_checked_roots[id(root_node)] = root_node
@@ -267,7 +261,10 @@ class _UniqueKeyLoader(_BoundedLoader):
                             f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
                     try:
                         key = self.construct_object(key_node, deep=True)
-                    except yaml.YAMLError as exc:
+                    except (yaml.YAMLError, ValueError, TypeError, RecursionError, MemoryError) as exc:
+                        # F-129: scalar construction can raise these too (bad
+                        # binary/int, unhashable-ish results); all are a
+                        # refused draft, never a raw traceback.
                         raise Refused(f"draft rule is not valid YAML ({exc})") from exc
                     try:
                         if key in seen:
@@ -328,7 +325,9 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
         if loader is not None:
-            with contextlib.suppress(Exception):
+            # F-129: MemoryError (an Exception subclass) from dispose must
+            # not mask a successful/Refused load either.
+            with contextlib.suppress(Exception, MemoryError):
                 loader.dispose()
 
 
@@ -433,14 +432,16 @@ def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
     return pos
 
 
-def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes:
-    """Bytes of the anchored value only (F-74), not a fixed 512-byte window.
+def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) -> tuple[int, int]:
+    """(start, end) offsets of the anchored value only (F-74/F-126).
 
     A same-line scalar/flow value ends at a flow delimiter or comment; a
     block scalar or a value on following indented lines runs to the first
     dedented line, however far away. Searching one fixed window after `&a`
     both borrowed a neighbouring field's UUID and missed a definition more
-    than 512 bytes past the anchor token.
+    than 512 bytes past the anchor token. The end offset lets the chunked
+    oversized scan tell a span truncated by the buffer end from a complete
+    one (and retain the anchor token for the next chunk).
     """
     line_start = text.rfind(b"\n", 0, anchor_start) + 1
     anchor_line = text[line_start:anchor_start]
@@ -456,9 +457,9 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
     if not _in_flow_prefix(anchor_line) and \
             re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
         if newline < 0:
-            return b""
+            return anchor_end, anchor_end
         start = anchor_end + newline + 1
-        return text[start:_block_span_end(text, start, indent)]
+        return start, _block_span_end(text, start, indent)
     if first.strip():
         # End at a flow delimiter/comment outside any quoted scalar, so a
         # comma/brace inside quotes does not truncate a borrowed UUID in.
@@ -489,7 +490,7 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
                 end = i
                 break
             i += 1
-        return first[:end]
+        return anchor_end, anchor_end + end
     if newline >= 0:
         start = anchor_end + newline + 1
         # An indentless block sequence under the anchor line (F-115) starts
@@ -498,20 +499,41 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
         while probe < len(text) and text[probe:probe + 1] in (b" ", b"\t", b"\r", b"\n"):
             probe += 1
         if text[probe:probe + 1] == b"-" and _line_indent(text[start:text.find(b"\n", start) if text.find(b"\n", start) >= 0 else len(text)]) == indent:
-            return text[start:_block_sequence_span_end(text, start, indent)]
-        return text[start:_block_span_end(text, start, indent)]
-    return b""
+            return start, _block_sequence_span_end(text, start, indent)
+        return start, _block_span_end(text, start, indent)
+    return anchor_end, anchor_end
+
+
+def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes:
+    lo, hi = _anchor_value_span_range(text, anchor_start, anchor_end)
+    return text[lo:hi]
 
 
 def _scan_corpus_ids(text: bytes) -> set[str]:
     """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
     ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
-    for m in _CORPUS_ALIAS_RE.finditer(text):
-        for anchor in re.finditer(rb"&" + re.escape(m.group(1)) + rb"(?![0-9A-Za-z_-])", text):
-            uuid_match = _UUID_RE.search(_anchor_value_span(text, anchor.start(), anchor.end()))
+
+    def _resolve(name: bytes, seen: frozenset[bytes]) -> str | None:
+        # F-121/F-126: follow alias-to-alias chains (&a [*b], &b <uuid>)
+        # transitively instead of only a direct UUID in &a's own span.
+        if name in seen:
+            return None
+        seen = seen | {name}
+        for anchor in re.finditer(rb"&" + re.escape(name) + rb"(?![0-9A-Za-z_-])", text):
+            span = _anchor_value_span(text, anchor.start(), anchor.end())
+            uuid_match = _UUID_RE.search(span)
             if uuid_match:
-                ids.add(uuid_match.group(1).decode("ascii").lower())
-                break
+                return uuid_match.group(1).decode("ascii").lower()
+            for target in re.findall(rb"\*([A-Za-z0-9_-]+)", span):
+                found = _resolve(target, seen)
+                if found:
+                    return found
+        return None
+
+    for m in _CORPUS_ALIAS_RE.finditer(text):
+        found = _resolve(m.group(1), frozenset())
+        if found:
+            ids.add(found)
     return ids
 
 
@@ -558,6 +580,16 @@ def _next_overlap(buffer: bytes) -> bytes:
         if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
             start = m.start()
             break
+    # F-126: also retain from an anchor whose value span runs to the buffer
+    # end (block scalar / following-line value split across chunks), so the
+    # next chunk rescans the whole span instead of only continuation lines
+    # with no `&anchor` token to attach them to. Earliest such anchor wins.
+    for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer):
+        if am.start() >= start or len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
+            continue
+        if _anchor_value_span_range(buffer, am.start(), am.end())[1] >= len(buffer):
+            start = am.start()
+            break
     return buffer[start:]
 
 
@@ -601,15 +633,21 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # resolve: collect refs and anchor UUIDs across chunks.
                     pending_aliases: set[bytes] = set()
                     anchor_uuids: dict[bytes, str] = {}
+                    anchor_aliases: dict[bytes, list[bytes]] = {}
 
                     def _collect(buf: bytes) -> None:
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             pending_aliases.add(m.group(1))
                         for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf):
                             if am.group(1) not in anchor_uuids:
-                                um = _UUID_RE.search(_anchor_value_span(buf, am.start(), am.end()))
+                                span = _anchor_value_span(buf, am.start(), am.end())
+                                um = _UUID_RE.search(span)
                                 if um:
                                     anchor_uuids[am.group(1)] = um.group(1).decode("ascii").lower()
+                                else:
+                                    # F-126: alias-to-alias (&a [*b]) edges,
+                                    # resolved transitively after all chunks.
+                                    anchor_aliases[am.group(1)] = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
 
                     _collect(text)
                     read_total = len(text)
@@ -622,9 +660,22 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
-                    for name in pending_aliases:
+                    def _resolve_chunked(name: bytes, seen: frozenset[bytes]) -> str | None:
                         if name in anchor_uuids:
-                            ids.add(anchor_uuids[name])
+                            return anchor_uuids[name]
+                        if name in seen:
+                            return None
+                        seen = seen | {name}
+                        for target in anchor_aliases.get(name, []):
+                            found = _resolve_chunked(target, seen)
+                            if found:
+                                return found
+                        return None
+
+                    for name in pending_aliases:
+                        found = _resolve_chunked(name, frozenset())
+                        if found:
+                            ids.add(found)
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -633,6 +684,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             data = _load_yaml(text, _CorpusLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
         except Refused as exc:
+            if "alias expansion" in str(exc):
+                # F-121: fail closed. The raw scan only resolves directly
+                # visible / single-anchor UUIDs, so a nested-anchor legacy
+                # id over the expansion cap could be missed and a duplicate
+                # draft id admitted; refuse instead of skipping like malformed.
+                raise Refused(f"corpus rule {path.name}: {exc}; "
+                              "cannot verify rule-id uniqueness") from exc
             print(f"warning: skipping malformed corpus rule {path} ({exc})")
             ids.update(_scan_corpus_ids(text))
             continue
@@ -741,12 +799,10 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     else:
         anchor, parts = Path("."), parent.parts
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    if root is None:
-        # F-110: with no checkout root to anchor against, legitimately
-        # symlinked intermediates (e.g. /tmp, /home/... ancestors) must not
-        # refuse; broken symlinks still Refused via the lstat path above.
-        # Rooted callers keep O_NOFOLLOW on every component below root.
-        flags &= ~getattr(os, "O_NOFOLLOW", 0)
+    # F-123: even without a root, every component below the anchor (`/` or
+    # `.`) opens O_NOFOLLOW, so a direct caller cannot be redirected through
+    # a symlinked intermediate outside the tree it named. Only the anchor
+    # itself is exempt (rooted case below).
     # With `root`, the anchor is the checkout itself: open it without
     # O_NOFOLLOW so a symlinked root path does not refuse a legitimate
     # write (when parent == root there are no components below it to pin).
@@ -872,9 +928,13 @@ def _open_new_file(parent_fd: int, name: str):
     if not name or name in (".", "..") or "/" in name or (os.sep != "/" and os.sep in name) \
             or (os.altsep and os.altsep in name):
         raise Refused(f"{name!r}: not a plain file name")
+    # F-122: staged content is model-influenced; 0o600 + fchmod so a
+    # permissive umask (000) cannot create world-readable 0o666 files.
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                 0o666, dir_fd=parent_fd)
+                 0o600, dir_fd=parent_fd)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         return os.fdopen(fd, "wb")
     except BaseException:
         os.close(fd)
@@ -918,7 +978,8 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
 
 
 def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path],
-                        replaced: list[bool] | None = None) -> None:
+                        replaced: list[bool] | None = None,
+                        expected: tuple[bool, bytes | None] | None = None) -> None:
     """Write `path` via a same-directory temp file + replace, under a pinned fd.
 
     A failure partway leaves the previous file intact (the temp is dropped);
@@ -957,7 +1018,7 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         dest_info = _dest_info()
         _check_dest(dest_info)
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                     0o666, dir_fd=parent_fd)
+                     0o600, dir_fd=parent_fd)
         with os.fdopen(fd, "wb") as handle:
             # Preserve an existing destination's mode instead of widening
             # it to the temp's umask-based 0o666 (F-94). F-111: restrict
@@ -990,6 +1051,33 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             finally:
                 with contextlib.suppress(OSError):
                     os.close(tmp_fd)
+        if expected is not None:
+            # F-127: forward write must not clobber a concurrent writer's
+            # regular-file update (symlink/hardlink are caught above, a
+            # content change is not): dest must still hold the snapshot.
+            want_existed, want = expected
+            if not want_existed:
+                if second_info is not None:
+                    raise Refused(f"{path.name}: changed concurrently")
+            elif second_info is None:
+                raise Refused(f"{path.name}: changed concurrently")
+            else:
+                cur_fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                try:
+                    opened = os.fstat(cur_fd)
+                    if (opened.st_dev, opened.st_ino) != (second_info.st_dev, second_info.st_ino):
+                        raise Refused(f"{path.name}: changed concurrently")
+                    cur = b""
+                    while len(cur) <= len(want or b""):
+                        chunk = os.read(cur_fd, 64 * 1024)
+                        if not chunk:
+                            break
+                        cur += chunk
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(cur_fd)
+                if cur != want:
+                    raise Refused(f"{path.name}: changed concurrently")
         os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         if replaced is not None:
             replaced.append(True)
@@ -1173,7 +1261,8 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
         try:
-            _atomic_write_bytes(bindings_path, bindings, repo, created_dirs, bindings_replaced)
+            _atomic_write_bytes(bindings_path, bindings, repo, created_dirs, bindings_replaced,
+                                expected=(bindings_existed, original_bindings))
         except Refused:
             raise
         except OSError as exc:
@@ -1202,7 +1291,8 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 restore_dirs: list[Path] = []
                 try:
                     if bindings_existed and original_bindings is not None:
-                        _atomic_write_bytes(bindings_path, original_bindings, repo, restore_dirs)
+                        _atomic_write_bytes(bindings_path, original_bindings, repo, restore_dirs,
+                                            expected=(True, bindings))
                         return True
                     if not bindings_existed:
                         return _safe_unlink(bindings_path, repo)
@@ -1348,6 +1438,7 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     written: list[str] = []
     written_paths: list[Path] = []
     created_dirs: list[Path] = []
+    intel_preexisted = os.path.lexists(repo / "intel")
     try:
         for dest, rel, payload in staged:
             try:
@@ -1362,6 +1453,10 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
         require_exact_changes(repo, written)
     except BaseException:
         _rollback(written_paths, created_dirs, repo)
+        if not intel_preexisted:
+            # F-128: an intel/ created by this run must not survive as an
+            # (git-invisible) empty dir even if not recorded in created_dirs.
+            _rollback([], [repo / "intel"], repo)
         raise
     return written
 
