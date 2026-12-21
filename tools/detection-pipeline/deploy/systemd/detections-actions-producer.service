@@ -3,9 +3,9 @@ Description=Detection-as-Code GitHub Actions producer (estate-signal events)
 
 [Service]
 Type=oneshot
-# GH_TOKEN: a read-only token (Actions: read, Metadata: read) for the repos below.
-# Put it in this file as `GH_TOKEN=...`, mode 0600 root; never in the unit.
-EnvironmentFile=/etc/detections-evaluator/gh.env
+# Optional GH_TOKEN file (a read-only token: Actions: read, Metadata: read).
+# When absent, root's stored `gh` login is used. Never put the token in the unit.
+EnvironmentFile=-/etc/detections-evaluator/gh.env
 # gh reads its config under the invoking user's home, and systemd sets no HOME
 # for a unit without User=.
 Environment=HOME=/root

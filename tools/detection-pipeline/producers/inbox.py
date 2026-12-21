@@ -11,8 +11,9 @@ character escaped, and terminated by a line feed. No field value can
 therefore carry a character that some reader takes for a line break.
 
 Privacy: the inbox holds sudo command lines and sshd logs. The inbox, its
-lock and the temp copy of a rewrite are created 0600 and are never opened
-through a symlink.
+lock and the temp copy of a rewrite are created 0660, owned by the root
+producers with group `detections` (the unprivileged evaluator) read/write,
+and are never opened through a symlink.
 """
 
 import contextlib
@@ -29,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-PRIVATE_MODE = 0o600
+PRIVATE_MODE = 0o660
 LOCK_TIMEOUT_SECONDS = 30.0
 LOCK_RETRY_SECONDS = 0.1
 OVERFLOW_TYPE = "producer_overflow"
@@ -144,7 +145,7 @@ def _lines(lines: Iterable[bytes]) -> bytes:
 
 
 def _open_private(path: Path, flags: int) -> int:
-    """Open `path` itself, never a symlink's target, and leave it usable by its owner only."""
+    """Open `path` itself, never a symlink's target, at the shared state mode (0660)."""
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, PRIVATE_MODE)
     try:
         if stat.S_IMODE(os.fstat(fd).st_mode) != PRIVATE_MODE:
@@ -197,8 +198,9 @@ def _remove_stale_temps(path: Path) -> None:
 
 
 def _replace_private(path: Path, data: bytes) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=_temp_prefix(path))  # 0600, exclusive, no symlink
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=_temp_prefix(path))  # mkstemp mode; set below
     try:
+        os.fchmod(fd, PRIVATE_MODE)
         with os.fdopen(fd, "wb") as out:
             out.write(data)
             out.flush()
