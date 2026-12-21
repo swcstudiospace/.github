@@ -1171,27 +1171,50 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # scalar) splits the UUID across lines/indented continuations, so the
     # contiguous payload regex misses it; join the id line plus its
     # more-indented continuation lines and search the compacted bytes.
+    # F-111: line starts are precomputed once (bisect, not a per-match
+    # rfind/slice) and every byte sliced or scanned for a folded join is
+    # charged against a total budget (like the anchor-span budget
+    # below); many `id:` tokens on one long line otherwise copy and
+    # scan the remainder of the line once per token.
+    _fold_budget = max(len(text) * 20, 1024 * 1024)
+    _fold_work = 0
+    _fold_nl = [mm.start() for mm in re.finditer(rb"\n", text)]
+    _fold_indents: dict[int, int] = {}
     for m in _CORPUS_ID_PREFIX_RE.finditer(text):
         if _in_literal_ranges(m.start(), _lit, _lit_starts):
             continue
-        _ls = text.rfind(b"\n", 0, m.start()) + 1
-        _kindent = _line_indent(text[_ls:m.start()])
+        _nl_idx = bisect.bisect_left(_fold_nl, m.start())
+        _ls = _fold_nl[_nl_idx - 1] + 1 if _nl_idx else 0
+        _kindent = _fold_indents.get(_ls)
+        if _kindent is None:
+            _kindent = 0
+            while _ls + _kindent < m.start() and text[_ls + _kindent] in b" \t":
+                _kindent += 1
+            _fold_indents[_ls] = _kindent
         _le = text.find(b"\n", m.end())
         _le = len(text) if _le < 0 else _le
+        _fold_work += _le - m.end()
+        if _fold_work > _fold_budget:
+            raise Refused("corpus folded-id scan exceeds the CPU budget; "
+                          "cannot verify rule-id uniqueness")
         _parts = [text[m.end():_le]]
         _total = len(_parts[0])
         _pos = _le + 1
         while _pos < len(text) and _total <= 2048:
             _nle = text.find(b"\n", _pos)
             _nend = len(text) if _nle < 0 else _nle
+            _fold_work += _nend - _pos
+            if _fold_work > _fold_budget:
+                raise Refused("corpus folded-id scan exceeds the CPU budget; "
+                              "cannot verify rule-id uniqueness")
             _line = text[_pos:_nend]
             if _line.strip() and _line_indent(_line) <= _kindent:
                 break
             _parts.append(_line)
             _total += len(_line)
             _pos = _nend + 1
-        _joined = b"".join((p.strip()[:-1] if p.strip().endswith(b"\\") else p.strip())
-                            for p in _parts)
+        _stripped = [p.strip() for p in _parts]
+        _joined = b"".join(p[:-1] if p.endswith(b"\\") else p for p in _stripped)
         _compact = re.sub(rb"\s+", b"", _joined)
         for _um in _UUID_ESC_RE.finditer(_compact):
             _v = _uuid_text(_um.group(1))
@@ -1272,9 +1295,6 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     return ids
 
 
-_TRAIL_WS_RE = re.compile(rb"[ \t\r\n]*\Z")
-
-
 def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
     """True if `suffix` is only filler, or filler ending in a partial UUID.
 
@@ -1285,10 +1305,15 @@ def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
     """
     if _FILLER_ONLY_RE.fullmatch(suffix) or _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix):
         return True
-    # Trailing-ws trim by regex search (no copy; F-121: suffix may be a
+    # Trailing-ws trim by backward scan (no copy; F-121: suffix may be a
     # memoryview over the whole buffer, copied per id: candidate).
-    _trim = _TRAIL_WS_RE.search(suffix)
-    if _trim and _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix[:_trim.start()]):
+    # F-112: a `[ \t\r\n]*\Z` regex search retries a long whitespace run
+    # at every offset when the suffix ends in non-ws (O(run^2)); scanning
+    # back over only the trailing run is linear and finds the same cut.
+    _trim_end = len(suffix)
+    while _trim_end > 0 and suffix[_trim_end - 1] in b" \t\r\n":
+        _trim_end -= 1
+    if _trim_end < len(suffix) and _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix[:_trim_end]):
         return True
     # Bound the partial-UUID search to the tail window (a partial UUID
     # is <=36 chars; a longer trailing-ws run is handled above), so a

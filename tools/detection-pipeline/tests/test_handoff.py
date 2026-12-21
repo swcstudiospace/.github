@@ -829,6 +829,24 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._next_overlap(buf)
 
+    def test_round14_f111_f112_bounded_corpus_scans(self):
+        # F-111: many `id:` tokens on one long line refuse on the total
+        # folded-work budget instead of copying/scanning the remainder
+        # of the line once per token.
+        with self.assertRaises(H.Refused):
+            H._scan_corpus_ids(b"id: x " * 30_000)
+        # A legitimately folded id still resolves within budget.
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: {RULE_ID[:16]}\n  {RULE_ID[16:]}\n".encode()), {RULE_ID})
+        # F-112: `id:` + long space run + `id:` (no UUID) must not retry
+        # the whitespace run at every offset in the trailing-ws trim.
+        self.assertFalse(H._suffix_is_filler_or_partial(b" " * 200_000 + b"id:"))
+        buf = b"id:" + b" " * H.MAX_CORPUS_RULE_BYTES + b"id:"
+        self.assertEqual(H._next_overlap(buf), buf[-H._SCAN_OVERLAP:])
+        # Positive control: filler + partial UUID + trailing ws still holds.
+        self.assertTrue(H._suffix_is_filler_or_partial(
+            b" " * 1000 + RULE_ID[:10].encode() + b" \n"))
+
     def test_round6_f121_f122_f123(self):
         import base64
         # F-123: uppercase \X hex escapes decode in a quoted payload/key.
