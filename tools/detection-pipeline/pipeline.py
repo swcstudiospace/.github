@@ -173,7 +173,7 @@ def load_events_file(path: Path):
         return []
     try:
         if path.suffix == ".jsonl":
-            return [json.loads(line) for line in text.splitlines() if line.strip()]
+            return [json.loads(line) for line in text.split("\n") if line.strip()]
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         # A malformed fixture/baseline/event file is a data verdict with the
@@ -311,17 +311,19 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
         elif op == _re_parser.POSSESSIVE_REPEAT:
             if _sequence_is_catastrophic(arg[2]):
                 return True
-        elif op in (_re_parser.LITERAL, _re_parser.AT):
+        elif op in (_re_parser.LITERAL, _re_parser.AT, _re_parser.IN):
             run = 0
         elif op == _re_parser.BRANCH:
             run = 0
             for alternative in arg[1]:
                 if _sequence_is_catastrophic(alternative):
                     return True
-        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP) and _sequence_is_catastrophic(
-            _wrapped_subpattern(arg)
-        ):
-            return True
+        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
+            wrapped = _wrapped_subpattern(arg)
+            if len(wrapped) == 1 and wrapped[0][0] == _re_parser.IN:
+                run = 0  # a one-character class separator bounds neighbours like a literal
+            if _sequence_is_catastrophic(wrapped):
+                return True
     return False
 
 
@@ -1007,7 +1009,12 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         return 2
     events: list[dict[str, Any]] = []
     bad_events: set[int] = set()
-    for lineno, line in enumerate(events_text.splitlines(), 1):
+    # Split on LF only: str.splitlines() also breaks on U+2028/U+2029, which
+    # are legitimate data inside a JSON string value (legacy raw lines).
+    event_lines = events_text.split("\n")
+    if event_lines and not event_lines[-1]:
+        event_lines.pop()
+    for lineno, line in enumerate(event_lines, 1):
         if not line.strip():
             continue
         index = len(events)
@@ -1019,6 +1026,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 for value in parsed.values():
                     if isinstance(value, str):
                         value.encode("utf-8")
+                    elif isinstance(value, int) and not isinstance(value, bool) \
+                            and not -(2 ** 63) <= value <= 2 ** 63 - 1:
+                        # SQLite INTEGER is signed 64-bit; binding a wider int
+                        # raises OverflowError at INSERT and would kill the batch.
+                        raise ValueError(f"integer {value} is outside the int64 range")
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback

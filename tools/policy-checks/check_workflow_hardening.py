@@ -57,8 +57,8 @@ REPO_RE = re.compile(r"github\.event\.pull_request\.head\.repo\.full_name\s*(==|
 EVENT_RE = re.compile(r"github\.event_name\s*(==|!=)\s*'([A-Za-z_]+)'")
 INPUT_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 DECIMAL_RE = re.compile(r"[0-9]{1,9}")
-SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))", re.I)
-FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo)\b", re.I)
+SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))|\bgh_token\b|\bgithub_token\b", re.I)
+FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth)\b", re.I)
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
 # What a job-level `if:` means for one pull_request* event.
@@ -248,18 +248,24 @@ def _strings(value: Any, seen: set[int]) -> Iterator[str]:
             yield from _strings(item, seen)
 
 
-def is_inert(job: dict[Any, Any]) -> bool:
-    """True when a fork-only job runs no action, reads no secret or token and fetches no code."""
+def is_inert(job: dict[Any, Any], extra_text: str = "") -> bool:
+    """True when a fork-only job runs no action, reads no secret or token and fetches no code.
+
+    `extra_text` is the workflow-level env block: a token bound there
+    (`GH_TOKEN: ${{ github.token }}`) reaches a fork-only job's `run:` steps
+    without ever appearing in the job dict the old scan saw.
+    """
     steps = job.get("steps")
     if "uses" in job or not isinstance(steps, list):
         return False
     if any(not isinstance(step, dict) or "uses" in step for step in steps):
         return False
-    text = "\n".join(_strings(job, set()))
+    text = "\n".join(_strings(job, set())) + "\n" + extra_text
     return not SECRET_RE.search(text) and not FETCH_RE.search(text)
 
 
-def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str]) -> list[str]:
+def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str],
+                     workflow_env: dict[Any, Any] | None = None) -> list[str]:
     """Rule 3 for one job of a pull_request*-triggered workflow."""
     condition = job.get("if")
     verdicts = {classify(condition, event) for event in pr_events} if isinstance(condition, str) else {OPEN}
@@ -267,7 +273,8 @@ def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str]) -> 
         return [f"job '{job_id}' in a pull_request-triggered workflow "
                 f"carries no same-repo fork guard in its if: "
                 f"('{FORK_GUARD}')"]
-    if FORK in verdicts and not is_inert(job):
+    env_text = "\n".join(_strings(workflow_env or {}, set()))
+    if FORK in verdicts and not is_inert(job, env_text):
         return [f"job '{job_id}' runs for fork PRs but uses an action, a secret, a token or a checkout; "
                 f"it needs the same-repo fork guard ('{FORK_GUARD}')"]
     return []
@@ -329,7 +336,7 @@ def check_file(path: Path) -> list[str]:
         # F-2: the guard must be a job-level if:. A caller job is exempt
         # only while it passes no secrets.
         if pr_events and (not is_caller or "secrets" in job):
-            violations += check_fork_guard(job_id, job, pr_events)
+            violations += check_fork_guard(job_id, job, pr_events, workflow.get("env"))
     return violations
 
 

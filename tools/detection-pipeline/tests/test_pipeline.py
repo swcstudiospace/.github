@@ -1108,6 +1108,31 @@ class Run9HardeningTests(PipelineCase):
         (verdict,) = [json.loads(line) for line in verdicts.read_text().splitlines()]
         self.assertEqual(verdict["event"]["n"], 4)
 
+    def test_out_of_int64_event_is_named_and_suppressed(self):
+        bound = self.rule("bound")
+        self.bind([{"id": bound["id"], "target": "t", "mode": "live"}])
+        rc, out, verdicts = self.evaluate(
+            '{"hit": true, "n": 99999999999999999999}\n{"hit": true, "n": 4}\n')
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:1: invalid event", out)
+        self.assertIn("int64", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+
+    def test_unicode_line_separator_inside_a_string_is_data_not_a_split(self):
+        bound = self.rule("bound")
+        self.bind([{"id": bound["id"], "target": "t", "mode": "live"}])
+        rc, out, verdicts = self.evaluate('{"hit": true, "x": "a\u2028b"}\n')
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdicts_written=1", out)
+        (verdict,) = [json.loads(line) for line in verdicts.read_text().splitlines()]
+        self.assertEqual(verdict["event"]["x"], "a\u2028b")
+
+    def test_in_separator_resets_the_adjacent_repeat_run(self):
+        self.assertIsNone(P.regex_problem(r"\d+[ ]\d+[ ]\d+[ ]\d+$"))
+        self.assertIsNone(P.regex_problem(r"\d+(?:[ ])\d+(?:[ ])\d+(?:[ ])\d+$"))
+        # ANY (.) matches a digit too, so it bounds nothing and must not reset.
+        self.assertIsNotNone(P.regex_problem(r"\d+.\d+.\d+.\d+$"))
+
     def test_zero_rules_bound_is_an_error_not_a_clean_evaluation(self):
         (self.corpus / "events.jsonl").write_text("")
         for body in ("{}", '{"bindings": []}', '{"bindings": null}'):
