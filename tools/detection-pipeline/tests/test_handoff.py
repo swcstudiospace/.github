@@ -228,25 +228,49 @@ class AuthorTests(Case):
         self.assertFalse((self.repo / "tests/evil_shell/positive/001.json").exists())
 
     def test_a_bindings_mid_write_failure_restores_the_original(self):
+        import os
         import unittest.mock as mock
 
-        real_write = Path.write_bytes
+        real_replace = os.replace
         calls = []
 
-        def flaky(self_path, data=b"", *args, **kwargs):
-            if self_path.name == "bindings.json" and not calls:
+        def flaky(src, dst, *args, **kwargs):
+            if not calls and str(dst) == "bindings.json":
                 calls.append(1)
-                real_write(self_path, data[:2])
                 raise OSError("disk full")
-            return real_write(self_path, data, *args, **kwargs)
+            return real_replace(src, dst, *args, **kwargs)
 
         original = (self.repo / "deploy/bindings.json").read_bytes()
-        with mock.patch.object(Path, "write_bytes", flaky):
+        with mock.patch.object(os, "replace", flaky):
             code, out = self.admit()
         self.assertEqual(code, 1, out)
         self.assertIn("could not write", out)
         self.assertEqual(self.changed(), [])
         self.assertEqual((self.repo / "deploy/bindings.json").read_bytes(), original)
+
+    def test_refuses_a_symlinked_bindings_file(self):
+        outside = self.write("outside-bindings.json", {"bindings": [OLD_BINDING]})
+        target = self.repo / "deploy/bindings.json"
+        target.unlink()
+        target.symlink_to(outside)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "symlinked bindings")
+        self.assertRefused("bindings.json: is a symlink")
+        self.assertEqual(json.loads(outside.read_text()), {"bindings": [OLD_BINDING]})
+
+    def test_refuses_a_merge_key_nested_in_a_sequence_of_maps(self):
+        self.stage(rule=RULE + "extra:\n- {status: live}\n- <<: {id: x}\n")
+        self.assertRefused("merge keys")
+
+    def test_refuses_an_oversized_corpus_rule(self):
+        self.write("work/rules/linux/huge.yml", f"id: {OLD_ID}\n# " + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "huge corpus rule")
+        self.assertRefused("larger than")
+
+    def test_ensure_parent_refuses_a_parent_outside_root(self):
+        with self.assertRaises(H.Refused):
+            H._ensure_parent(self.tmp / "elsewhere" / "sub", [], self.repo)
 
     def test_refuses_an_intermediate_symlink_parent(self):
         outside = self.tmp / "outside"
@@ -513,6 +537,13 @@ class TuneTests(Case):
         for entry in ({"rule_id": "x", "alerts": 5},  # missing false_positive
                       {"rule_id": "x", "alerts": 5, "false_positive": 4, "true_positive": "many"}):
             self.write("clusters/clusters.json", {"clusters": [entry]})
+            with self.assertRaises(H.Refused):
+                H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+
+    def test_refuses_non_finite_cluster_counts(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            self.write("clusters/clusters.json",
+                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": 1}]}' % bad)
             with self.assertRaises(H.Refused):
                 H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
 

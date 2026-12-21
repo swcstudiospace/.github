@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +33,7 @@ import yaml
 
 MAX_JSON_BYTES = 256 * 1024
 MAX_RULE_BYTES = 64 * 1024
+MAX_CORPUS_RULE_BYTES = 1024 * 1024
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
@@ -131,35 +134,65 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     than the one that was admitted (review finding, PR #82 round 3).
     """
 
+    def _check_tree(self, root_node) -> None:
+        """Refuse merge keys, duplicate keys and complex keys anywhere in the tree.
+
+        Walks the composed node graph (not constructed objects) with a
+        visited set, so merges nested in values/sequences are caught even
+        when construction is deferred (deep=False), and recursive/aliased
+        anchors terminate instead of recursing through construct_object.
+        Only scalar keys are constructed (always deep=True: a scalar cannot
+        reference itself), preserving constructed-key duplicate semantics.
+        """
+        visited: set[int] = set()
+        stack = [root_node]
+        while stack:
+            node = stack.pop()
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            if isinstance(node, yaml.MappingNode):
+                seen: set[Any] = set()
+                for key_node, value_node in node.value:
+                    if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                        # A merge key can smuggle a second definition of
+                        # id/status; drafted rules simply do not use merges.
+                        raise Refused("merge keys (<<) are not allowed in drafted rules")
+                    if not isinstance(key_node, yaml.ScalarNode):
+                        # Sequence/mapping keys are unhashable and, via an
+                        # anchor, may be recursive; never construct them here.
+                        raise Refused(
+                            f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
+                    key = self.construct_object(key_node, deep=True)
+                    try:
+                        if key in seen:
+                            raise Refused(f"duplicate YAML key {key!r}")
+                        seen.add(key)
+                    except TypeError:
+                        raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
+                    stack.append(key_node)
+                    stack.append(value_node)
+            elif isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+
     def construct_mapping(self, node, deep=False):
-        seen: set[Any] = set()
-        for key_node, _value_node in node.value:
-            if getattr(key_node, "value", None) == "<<" and getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
-                # A merge key can smuggle a second definition of id/status past
-                # this pre-pass; drafted rules simply do not use merges.
-                raise Refused("merge keys (<<) are not allowed in drafted rules")
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                if key in seen:
-                    raise Refused(f"duplicate YAML key {key!r}")
-                seen.add(key)
-            except TypeError:
-                # Unhashable (sequence/mapping) keys cannot be tracked in
-                # `seen`; refuse them cleanly instead of letting the base
-                # constructor fail later with a raw ConstructorError.
-                raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
+        self._check_tree(node)
         try:
             return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
         except yaml.YAMLError as exc:
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
 
 
-def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str) -> Any:
+def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str,
+               limit: int | None = None) -> Any:
     """Parse YAML through `loader_cls`, always disposing the loader.
 
     One error contract for every call site: Refused raised by the loader
     passes through, yaml.YAMLError becomes a Refused naming `what`.
+    `limit` bounds the source size before parsing (OOM guard).
     """
+    if limit is not None and len(source) > limit:
+        raise Refused(f"{what}: larger than {limit} bytes")
     loader = loader_cls(source)
     try:
         return loader.get_single_data()
@@ -183,10 +216,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
         try:
+            if path.stat().st_size > MAX_CORPUS_RULE_BYTES:
+                raise Refused(f"corpus rule {path.name}: larger than {MAX_CORPUS_RULE_BYTES} bytes")
             text = path.read_bytes()
+        except Refused:
+            raise
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc})") from exc
-        data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}")
+        data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}", limit=MAX_CORPUS_RULE_BYTES)
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
     return ids
@@ -194,7 +231,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
 def check_rule(raw: bytes, existing_ids: set[str]) -> str:
     """The drafted rule's id, once the rule meets the org's shape for a draft and its id is new."""
-    rule = _load_yaml(raw, _UniqueKeyLoader, "draft rule")
+    rule = _load_yaml(raw, _UniqueKeyLoader, "draft rule", limit=MAX_RULE_BYTES)
     if not isinstance(rule, dict):
         raise Refused("draft rule is not a YAML mapping")
     for field in REQUIRED_RULE_FIELDS:
@@ -230,63 +267,164 @@ def with_shadow_binding(repo: Path, rule_id: str) -> bytes:
     return (json.dumps(doc, indent=2) + "\n").encode()
 
 
-def _ensure_parent(parent: Path, created_dirs: list[Path], root: Path | None = None) -> None:
-    """mkdir `parent`, recording directories that did not exist for rollback."""
-    # Walk every existing component before creating anything under it: an
-    # intermediate symlink would redirect the writes outside the checkout.
-    # With `root`, only components at or below it are checked, so a symlinked
-    # ancestor above the checkout itself does not refuse a legitimate write.
+def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = None,
+                   create: bool = True) -> int:
+    """Fd for `parent`, created component-by-component below `root` (or `/`).
+
+    Each component is opened O_NOFOLLOW relative to the previous dir_fd and
+    missing ones are mkdir'ed the same way, so a symlink swap between check
+    and use cannot redirect writes: the returned fd pins the real directory.
+    With `root`, a parent outside it is refused and only components at or
+    below it are checked, so a symlinked ancestor above the checkout itself
+    does not refuse a legitimate write. Caller closes the fd.
+    """
     if root is not None:
         try:
             relative = parent.relative_to(root)
         except ValueError:
-            relative = Path(parent.name)
-            chain = [parent]
-        else:
-            chain = []
-            cursor = root
-            for part in relative.parts:
-                cursor = cursor / part
-                chain.append(cursor)
-            if not chain:
-                chain = [parent]
+            raise Refused(f"{parent.name or parent}: parent directory is outside the checkout") from None
+        anchor, parts = root, relative.parts
+    elif parent.is_absolute():
+        anchor, parts = Path(parent.anchor), parent.parts[1:]
     else:
-        chain = []
-        cursor = parent
-        while True:
-            chain.append(cursor)
-            if cursor.parent == cursor:
-                break
-            cursor = cursor.parent
-    for prefix in chain:
-        if prefix.is_symlink():
-            raise Refused(f"{prefix.name or prefix}: parent directory is a symlink")
-    missing = []
-    cursor = parent
-    while not cursor.exists():
-        missing.append(cursor)
-        if cursor.parent == cursor:
-            break
-        cursor = cursor.parent
+        anchor, parts = Path("."), parent.parts
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        parent.mkdir(parents=True, exist_ok=True)
+        current = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError as exc:
-        raise Refused(f"{parent.name}: could not create parent directory ({exc})") from exc
-    created_dirs.extend(missing)
+        raise Refused(f"{anchor.name or anchor}: could not open parent directory ({exc})") from exc
+    cursor = anchor
+    try:
+        for part in parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise Refused(f"{part}: parent directory is a symlink")
+            cursor = cursor / part
+            try:
+                nxt = os.open(part, flags, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise Refused(f"{part}: parent directory is a symlink") from None
+                try:
+                    os.mkdir(part, dir_fd=current)
+                except FileExistsError:
+                    pass  # a concurrent writer made it; do not record it as ours
+                else:
+                    created_dirs.append(cursor)
+                try:
+                    nxt = os.open(part, flags, dir_fd=current)
+                except OSError as exc:
+                    raise Refused(f"{part}: parent directory is a symlink ({exc})") from exc
+            except OSError as exc:
+                raise Refused(f"{part}: parent directory is a symlink ({exc})") from exc
+            os.close(current)
+            current = nxt
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(current)
+        raise
+    return current
+
+
+def _ensure_parent(parent: Path, created_dirs: list[Path], root: Path | None = None) -> None:
+    """mkdir `parent`, recording directories that did not exist for rollback."""
+    os.close(_parent_dir_fd(parent, created_dirs, root))
+
+
+def _open_new_file(parent_fd: int, name: str):
+    """Exclusive ('xb'-equivalent) new file in a held-open directory.
+
+    Through /proc/self/fd where available so the create resolves against the
+    pinned dir_fd, never a re-walked path; dir_fd os.open otherwise. O_EXCL
+    (plus O_NOFOLLOW where offered) refuses a pre-existing or symlinked name.
+    """
+    proc_fd = Path("/proc/self/fd")
+    if proc_fd.is_dir():
+        return (proc_fd / str(parent_fd) / name).open("xb")
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o666, dir_fd=parent_fd)
+    return os.fdopen(fd, "wb")
+
+
+def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path],
+                    written: list[Path]) -> None:
+    """Create `dest` exclusively under a pinned parent fd and write `data`.
+
+    `dest` joins `written` only after we created it and before writing, so a
+    partial write is rolled back while a winner's pre-existing file (open
+    raises FileExistsError) is never recorded -- and thus never unlinked.
+    """
+    parent_fd = _parent_dir_fd(dest.parent, created_dirs, root)
+    try:
+        handle = _open_new_file(parent_fd, dest.name)
+        written.append(dest)
+        with handle:
+            handle.write(data)
+    finally:
+        os.close(parent_fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path]) -> None:
+    """Write `path` via a same-directory temp file + replace, under a pinned fd.
+
+    A failure partway leaves the previous file intact (the temp is dropped);
+    the destination itself must not be a symlink.
+    """
+    if path.is_symlink():
+        raise Refused(f"{path.name}: is a symlink")
+    parent_fd = _parent_dir_fd(path.parent, created_dirs, root)
+    tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o666, dir_fd=parent_fd)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        os.close(parent_fd)
+
+
+def _safe_unlink(path: Path) -> None:
+    """Unlink `path` by name under an O_NOFOLLOW parent fd (never through a swapped symlink)."""
+    try:
+        parent_fd = _parent_dir_fd(path.parent, [], None, create=False)
+    except (Refused, OSError):
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.unlink(path.name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _rollback(written: list[Path], created_dirs: list[Path]) -> None:
     """Undo a partial multi-file write: remove files we wrote, then dirs we made.
 
     Files another writer created meanwhile are never in `written`, so a
-    concurrent winner's file survives; only our own writes are removed.
+    concurrent winner's file survives; only our own writes are removed, and
+    removal is by dir_fd so a parent swapped for a symlink cannot redirect
+    the unlink outside the checkout.
     """
     for path in written:
-        with contextlib.suppress(FileNotFoundError, IsADirectoryError, OSError):
-            path.unlink(missing_ok=True)
+        _safe_unlink(path)
     for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
-        with contextlib.suppress(OSError):
-            directory.rmdir()
+        if not directory.name:
+            continue
+        try:
+            parent_fd = _parent_dir_fd(directory.parent, [], None, create=False)
+        except (Refused, OSError):
+            continue
+        try:
+            with contextlib.suppress(OSError):
+                os.rmdir(directory.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
 
 
 def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
@@ -336,6 +474,8 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     written: list[Path] = []
     created_dirs: list[Path] = []
     bindings_path = repo / BINDINGS
+    if bindings_path.is_symlink():
+        raise Refused(f"{BINDINGS}: is a symlink")
     try:
         original_bindings = bindings_path.read_bytes()
     except OSError:
@@ -343,20 +483,19 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     bindings_written = False
     try:
         for rel, data in staged.items():
-            dest = repo / rel
-            _ensure_parent(dest.parent, created_dirs, repo)
-            written.append(dest)
             try:
-                with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
-                    handle.write(data)
+                _write_new_file(repo / rel, data, repo, created_dirs, written)
             except FileExistsError:
-                written.remove(dest)
                 raise Refused(f"{rel} already exists: a draft adds a detection, it never replaces one") from None
+            except Refused:
+                raise
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
         bindings_written = True
         try:
-            bindings_path.write_bytes(bindings)
+            _atomic_write_bytes(bindings_path, bindings, repo, created_dirs)
+        except Refused:
+            raise
         except OSError as exc:
             raise Refused(f"could not write {BINDINGS} ({exc})") from exc
         require_exact_changes(repo, paths)
@@ -364,11 +503,13 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
         # A failure halfway must not leave a partial admission behind.
         _rollback(written, created_dirs)
         if bindings_written:
-            with contextlib.suppress(OSError):
+            try:
                 if original_bindings is not None:
-                    bindings_path.write_bytes(original_bindings)
+                    _atomic_write_bytes(bindings_path, original_bindings, repo, [])
                 else:
-                    bindings_path.unlink(missing_ok=True)
+                    _safe_unlink(bindings_path)
+            except Exception as exc:  # atomic restore leaves the old file intact on failure
+                print(f"warning: could not restore {BINDINGS} ({exc})")
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
             "summary": clean(verdict.get("summary"))}
@@ -486,14 +627,12 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     created_dirs: list[Path] = []
     try:
         for dest, rel, payload in staged:
-            _ensure_parent(dest.parent, created_dirs, repo)
-            written_paths.append(dest)
             try:
-                with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
-                    handle.write(payload)
+                _write_new_file(dest, payload, repo, created_dirs, written_paths)
             except FileExistsError:
-                written_paths.remove(dest)
                 raise Refused(f"{rel} already exists") from None
+            except Refused:
+                raise
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
             written.append(rel)
@@ -513,9 +652,11 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+        raise Refused("threshold must be a finite number")
     def _numeric(entry: dict, field: str) -> bool:
         value = entry.get(field)
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
     for entry in clusters:
         # alerts/false_positive drive eligibility and must be present. The
