@@ -7,6 +7,6 @@
 #     --output-file=requirements.txt requirements.in      (Python 3.12)
 #
 # types-PyYAML gives mypy the stubs for the one third-party import the tools make.
-ruff==0.15.18
-mypy==2.4.1
+ruff==0.17.8
+mypy==2.5.0
 types-PyYAML==6.0.12.20261220
