@@ -158,3 +158,42 @@ Not done, not claimed: VPS installs of producers/evaluator/dead-man/soak/canary/
 evaluated in production; promotion of any binding out of shadow (needs soak evidence from
 the publisher once installed); Muse 5/5 re-review (G10/O6); Sandchest GitHub App click
 (SPE-47685); automation App identity (U10 design only); milestone complete/cleanup held.
+
+
+## Run 10 (2026-12-21): VPS installs live
+
+Owner authorised the installs this run ("install the VPS units and keep everything green
+on main"). Installed and proven against the real host, in order:
+
+- Checkouts re-pinned: `/opt/org-github` to `9ee9558`, `/opt/detections` to `57f2ffe`
+  (both clean-tree resets with read-back). Rollback copies at
+  `/root/detections-evaluator-rollback/`.
+- Evaluator: repo-managed runner + sandboxed unit as user `detections`. First run:
+  `pack_hash=7f59521d...` (the R9-2 recorded break, now live), 18 rules + 21 packs bound,
+  legacy verdicts deduped by recomputed keys (0 written, 3 deduped). Steady state on
+  rerun: 0 written, 117 deduped.
+- Journal producer (5 min): first run scanned 7,608 journal entries, appended 8 matched
+  events; inbox grows from real journald traffic.
+- Actions producer (10 min): first run 165 runs seen, 148 appended from both repos
+  (after #72 dropped the `attempt` gh field this `gh` rejects).
+- Canary (daily 02:30 UTC): 164 positive-fixture events appended on first run; the next
+  evaluator cycle fired 51 Sigma + 58 pack verdicts, proving detections fire live.
+- Dead-man (15 min): first run all checks OK (evaluator, both producers, inbox freshness,
+  verdicts baseline 249 lines, Sandchest health 200, disk 96% recorded).
+- Soak publisher (daily 04:30 UTC): report published to detections#14 (single upsert
+  issue). Every binding correctly WAIT: real-event volume and producer-health windows
+  are still accruing from a cold start.
+
+Integration fixes merged first: #71 (shared 0660 state mode `root:detections` so
+capability-dropped root producers and the unprivileged evaluator can share the inbox;
+rewrite path now applies the mode; token env files optional), #72 (gh `attempt` field),
+#73 (soak unit gh-config visibility), detections #13 (install ownership corrected).
+
+Not installed: the webhook receiver. Missing owner decisions: the public TLS hostname
+(and DNS + certificate) for the nginx include in `deploy/nginx/detections-webhook.conf`,
+and creating the org webhook (secret file + GitHub settings) once that hostname exists.
+Unit and nginx conf are merged and ready; nothing was installed half-configured.
+
+Production now evaluates real journald + GitHub Actions events hourly in shadow mode.
+Nothing is promoted out of shadow: `promote-check` consumes detections#14, which shows
+WAIT until volume/health windows fill.

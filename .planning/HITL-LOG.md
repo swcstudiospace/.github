@@ -133,3 +133,13 @@ O6 now lists: .github #60 to #65 and detections #8 to #11.
 | R9-2 | `pack_hash` now covers `packs/**/*.json` (except schema) and `deploy/pack-bindings.json`, sorted by repo-relative POSIX path | One recorded hash break at deploy; G13 closed |
 | R9-3 | ReDoS guard counts only unbroken runs of multi-repeats: literals between repeats bound each one. The first pass flagged the corpus rule `linux_ssh_accepted_login_unlisted_source` ([^ ]+ ... [^ ]+); adjacent-run counting passes it and still rejects \d+\d+\d+\d+ and .*.*.*.* | Guard matches the finding's polynomial shapes without false-positiving ordinary patterns |
 | R9-4 | VPS installs remain owner-gated (G12): units and runbooks merged, nothing installed by this run | Production still evaluates the frozen sample inbox until the owner installs |
+
+
+## Run 10 (2026-12-21)
+
+| # | Decision / record | Effect |
+| --- | --- | --- |
+| R10-1 | Owner authorised the VPS installs ("install the VPS units and keep everything green on main"), lifting the deploy pause for these units only | Run 10 installs proceeded as above; no other deploy authority implied |
+| R10-2 | State ownership resolved as `root:detections` (2770 dir, 0660 files): capability-dropped root producers need root-owned files; the evaluator shares via group + setgid | Supersedes the detections README's detections-owned install text (#13) |
+| R10-3 | No new credential files created: producers/publisher use root's stored gh login (token env files stay optional for a future scoped token) | The host's gh PAT scopes are unchanged; rotating to scoped tokens remains available |
+| R10-4 | Webhook receiver deferred: needs an owner-chosen TLS hostname + DNS + cert, then org webhook creation | Receiver stays uninstalled rather than half-configured; exact prerequisites in STATE Run 10 |
