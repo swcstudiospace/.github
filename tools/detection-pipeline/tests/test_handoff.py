@@ -197,6 +197,18 @@ class AuthorTests(Case):
         self.stage(summary="leaked " + "AKIA" + "IOSFODNN7EXAMPLE" + " in the draft")
         self.assertRefused("credential-shaped")
 
+    def test_refuses_a_non_string_or_credential_assignment_summary(self):
+        self.stage(summary={"leaked": "AKIA" + "IOSFODNN7EXAMPLE"})
+        self.assertRefused("must be a string")
+        self.stage(summary="see https://user:hunter2@example.invalid/x")
+        self.assertRefused("credential-shaped")
+        self.stage(summary="the password: hunter2 in the log")
+        self.assertRefused("credential-shaped")
+
+    def test_refuses_a_readme_stem_summary(self):
+        self.stage(summary="SSHD password spraying observed")
+        self.assertEqual(self.admit()[0], 0)
+
     def test_refuses_a_symlinked_draft_file(self):
         secret = self.write("secret.yml", RULE)
         link = self.draft / "files/rules/linux/evil_shell.yml"
@@ -303,6 +315,16 @@ class IntakeTests(Case):
 
     def test_a_bad_drop_after_a_good_one_files_neither(self):
         self.assertRefused({"drops": [self.drop(), self.drop(id="CVE-1999-9999")]}, "is not a fetched item")
+
+    def test_refuses_a_symlinked_drop_destination(self):
+        outside = self.write("outside.json", {"id": "untouched"})
+        dest = self.repo / "intel" / "2026-12-20-cve-2026-0001.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(outside)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "symlinked destination")
+        self.assertRefused({"drops": [self.drop()]}, "already exists")
+        self.assertEqual(json.loads(outside.read_text()), {"id": "untouched"})
 
     def test_refuses_to_overwrite_an_existing_drop_file(self):
         self.write("work/intel/2026-12-20-cve-2026-0001.json", {"id": "kept"})

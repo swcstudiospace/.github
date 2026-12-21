@@ -48,8 +48,15 @@ SECRET_SHAPES = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{20,}"
     r"|\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"
 )
+# Summary/free text also refuses credential *assignments* shapes the binary
+# SECRET_SHAPES set does not cover: URL userinfo passwords and `password:` lines.
+# Both are prose-only contexts (never applied to rule/fixture bytes, where the
+# word "password" is legitimate detection content).
+CREDENTIAL_TEXT_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@|\bpassword\s*[:=]\s*\S+", re.I)
+
+
 def refuse_credential_text(text: str, what: str) -> None:
-    if SECRET_SHAPES.search(text):
+    if SECRET_SHAPES.search(text) or CREDENTIAL_TEXT_RE.search(text):
         raise Refused(f"{what} carries a credential-shaped value; use a documentation example")
 
 
@@ -184,6 +191,9 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     if not re.fullmatch(rf"rules/({'|'.join(PLATFORMS)})/{stem}\.yml", rule_rel):
         raise Refused(f"verdict rule_path must be rules/<{'|'.join(PLATFORMS)}>/{stem}.yml, got: {rule_rel!r}")
     summary_value = verdict.get("summary")
+    if summary_value is not None and not isinstance(summary_value, str):
+        # clean() would str() this into the PR body, credentials included.
+        raise Refused("verdict summary must be a string")
     if isinstance(summary_value, str):
         refuse_credential_text(summary_value, "verdict summary")
     fixtures = [f"tests/{stem}/positive/001.json", f"tests/{stem}/negative/001.json"]
@@ -316,7 +326,11 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
         if dest.exists() or dest.is_symlink():
             raise Refused(f"{rel} already exists")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(drop, indent=2) + "\n")
+        try:
+            with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
+                handle.write((json.dumps(drop, indent=2) + "\n").encode())
+        except FileExistsError:
+            raise Refused(f"{rel} already exists") from None
         written.append(rel)
     require_exact_changes(repo, written)
     return written
