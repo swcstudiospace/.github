@@ -829,6 +829,28 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._next_overlap(buf)
 
+    def test_round5_f120_f121_f122_corpus_scan_fallbacks(self):
+        import base64
+        # F-122: `#` inside a flow plain scalar is not a comment, so a
+        # real id key later on the line is not literal text.
+        self.assertEqual(H._scan_corpus_ids(
+            b"{a: b#c, id: " + RULE_ID.encode() + b"}\n"), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"# id: {OLD_ID}\nid: {RULE_ID}\n".encode()), {RULE_ID})
+        # F-121: inline !!binary payload folded over indented lines.
+        _b64 = base64.b64encode(RULE_ID.encode()).decode()
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: !!binary {_b64[:24]}\n  {_b64[24:]}\ntitle: x\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: !!binary {_b64[:24]}\n  {_b64[24:40]}\n  {_b64[40:]}\n".encode()), {RULE_ID})
+        # F-120: oversized file whose first chunk trips the anchor cap
+        # still contributes its directly-visible id.
+        content = (f"id: {RULE_ID}\n".encode() + b"x: &a0 v\n" * 100_001
+                   + b"# " + b"x" * 400_000 + b"\n")
+        self.assertGreater(len(content), H.MAX_CORPUS_RULE_BYTES)
+        self.write("work/rules/linux/huge120.yml", content.decode())
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+
     def test_round14_f111_f112_bounded_corpus_scans(self):
         # F-111: many `id:` tokens on one long line refuse on the total
         # folded-work budget instead of copying/scanning the remainder

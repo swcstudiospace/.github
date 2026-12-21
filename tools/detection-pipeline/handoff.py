@@ -102,6 +102,10 @@ class _ExpansionRefused(Refused):
     """YAML alias expansion exceeded its budget (typed, so callers never match on message text)."""
 
 
+class _AnchorCapRefused(Refused):
+    """Corpus anchor cap exceeded; carries direct ids found before the cap."""
+
+
 def clean(value: object, limit: int = 600) -> str:
     """Model text made inert for an issue or PR body.
 
@@ -729,7 +733,7 @@ _FLOW_TOKEN_RE = re.compile(
     rb'|(?<![A-Za-z0-9_])"(?:\\.|[^"\\]*)'
     rb"|(?<![A-Za-z0-9_])'(?:[^']|'')*'"
     rb"|(?<![A-Za-z0-9_])'(?:[^']|'')*"
-    rb"|#[^\n]*"
+    rb"|(?<![^\s\[\]{},])#[^\n]*"
     rb"|[\[\]{}]",
     re.S,
 )
@@ -861,6 +865,34 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                 if not re.fullmatch(rb"[A-Za-z0-9+/=]+", tok):
                     break
                 tokens.append(tok)
+            # F-121: a plain-scalar payload may fold over indented
+            # continuation lines; join following more-indented lines
+            # that are wholly base64 tokens (a following key at or
+            # below the tag line's indent ends the scalar).
+            _tag_ls = data.rfind(b"\n", 0, m.start()) + 1
+            _tag_indent = _line_indent(data[_tag_ls:line_end])
+            _p = line_end + 1
+            while _p < len(data):
+                _nxt = data.find(b"\n", _p)
+                _end = len(data) if _nxt < 0 else _nxt
+                _line = data[_p:_end]
+                if not _line.strip():
+                    _p = _end + 1
+                    continue
+                if _line_indent(_line) <= _tag_indent:
+                    break
+                _cont: list[bytes] = []
+                _bad = False
+                for _raw in _line.split(b" #", 1)[0].split():
+                    _tok = _raw.strip(b"\"',")
+                    if not re.fullmatch(rb"[A-Za-z0-9+/=]+", _tok):
+                        _bad = True
+                        break
+                    _cont.append(_tok)
+                if _bad or not _cont:
+                    break
+                tokens.extend(_cont)
+                _p = _end + 1
         if not tokens:
             continue
         payload = b"".join(tokens)
@@ -1287,15 +1319,21 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     if len(anchor_matches) > 100_000:
         # F-100: fail closed. Returning only directly-visible ids would
         # let an aliased duplicate id past the cap-check admit a draft.
-        raise Refused("corpus anchor scan exceeds the anchor cap; "
-                      "cannot verify rule-id uniqueness")
+        # F-120: carry the direct ids already found so the oversized
+        # chunked fallback can salvage them instead of discarding them.
+        _exc = _AnchorCapRefused("corpus anchor scan exceeds the anchor cap; "
+                                  "cannot verify rule-id uniqueness")
+        _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+        raise _exc
     _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
     _span_budget = max(len(text) * 20, 1024 * 1024)
     _span_work = 0
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
-            raise Refused("corpus anchor scan exceeds the anchor cap; "
-                          "cannot verify rule-id uniqueness")
+            _exc = _AnchorCapRefused("corpus anchor scan exceeds the anchor cap; "
+                                      "cannot verify rule-id uniqueness")
+            _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+            raise _exc
         _lo, _hi = _anchor_value_span_range(
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
@@ -1750,7 +1788,15 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             return
                         try:
                             ids.update(_scan_corpus_ids(buf))
+                        except _AnchorCapRefused as exc:
+                            # F-120: salvage direct ids found before the
+                            # cap and keep chunk-scanning; the chunked
+                            # collect/resolve path may still find aliased
+                            # ids, and later chunks may be under the cap.
+                            ids.update(getattr(exc, "partial_ids", set()) or set())
+                            print(f"warning: skipping oversized corpus rule {path} ({exc})")
                         except Refused as exc:
+                            ids.update(getattr(exc, "partial_ids", set()) or set())
                             _scan_failed_warn(exc)
 
                     def _try_overlap(buf: bytes) -> bytes:
