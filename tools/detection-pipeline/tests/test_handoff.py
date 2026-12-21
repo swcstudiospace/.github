@@ -610,6 +610,97 @@ class AuthorTests(Case):
             with self.assertRaises(H.Refused):
                 H.build_tune_report(path, None, bad)
 
+    def test_round9_f108_f109_f110_f111_f114_f115_f117(self):
+        import os
+        import types
+        import unittest.mock as mock
+
+        # F-108: missing deploy/ parent refuses; nothing is resurrected.
+        bindings = self.repo / "deploy/bindings.json"
+        original = bindings.read_bytes()
+        bindings.unlink()
+        (self.repo / "deploy").rmdir()
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.repo / "deploy").exists())
+        (self.repo / "deploy").mkdir()
+        bindings.write_bytes(original)
+        # F-109: disjoint construct_object on a nested subtree re-charges.
+        loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
+        try:
+            node = loader.get_single_node()
+            seq = node.value[0][1]
+            loader._max_expanded_nodes = loader._expanded_budget_used + 4
+            loader.construct_object(seq)
+            with self.assertRaises(H.Refused):
+                loader.construct_object(seq)
+        finally:
+            loader.dispose()
+        # F-110: >1MiB of comment filler after id: compresses, no refusal.
+        buf = b"id:#" + b"x" * (H.MAX_CORPUS_RULE_BYTES + 1000)
+        overlap = H._next_overlap(buf)
+        self.assertTrue(overlap.startswith(b"id:#"), overlap[:20])
+        self.assertLess(len(overlap), 1000)
+        # F-111: mtime/ctime instability during the corpus read refuses.
+        real_fstat = os.fstat
+        calls = {"n": 0}
+
+        def flaky_fstat(fd):
+            calls["n"] += 1
+            info = real_fstat(fd)
+            if calls["n"] == 1:
+                return info
+            return types.SimpleNamespace(
+                st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns + 1, st_ctime_ns=info.st_ctime_ns)
+
+        with mock.patch.object(os, "fstat", flaky_fstat):
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
+        self.assertIn("changed size during scan", str(caught.exception))
+        # F-117: oversized pre-existing destination fails closed.
+        with mock.patch.object(H, "MAX_BINDINGS_BYTES", 10):
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(bindings, b"{}", self.repo, [])
+        self.assertEqual(bindings.read_bytes(), original)
+        # F-115: size and bytes come from the one pinned OID.
+        seen = []
+
+        def fake_git(repo, *args):
+            seen.append(args)
+            if args[0] == "rev-parse":
+                return b"a" * 40 + b"\n"
+            if args[0] == "cat-file" and args[1] == "-s":
+                self.assertEqual(args[2], "a" * 40)
+                return str(len(original)).encode()
+            if args[0] == "cat-file" and args[1] == "-p":
+                self.assertEqual(args[2], "a" * 40)
+                return original
+            raise AssertionError(args)
+
+        with mock.patch.object(H, "git_bytes", fake_git):
+            generated = H.with_shadow_binding(self.repo, RULE_ID)
+        self.assertIn(NEW_BINDING, json.loads(generated)["bindings"])
+        self.assertTrue(all("HEAD:" not in a for call in seen[1:] for a in call))
+        # F-114: both restore attempts fail -> generated bindings removed.
+        self.write("work/.gitignore", "tests/\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "ignore tests")
+        real_replace = os.replace
+        replace_calls = []
+
+        def flaky_replace(src, dst, *args, **kwargs):
+            if str(dst) == "bindings.json":
+                replace_calls.append(1)
+                if len(replace_calls) >= 2:
+                    raise OSError("disk full")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", flaky_replace):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertFalse(bindings.exists())
+
     def test_round5_corpus_overlap_anchor_and_contract_edges(self):
         # F-114: `id:` at offset 0 with ~1MiB filler straddling the first
         # read boundary must be retained in the overlap.
@@ -1006,7 +1097,9 @@ class AuthorTests(Case):
         # F-95: blob size is checked before `show` loads the contents.
         shown = []
         def fake_git_size(repo, *args):
-            if args and args[0] == "cat-file":
+            if args and args[0] == "rev-parse":  # F-115: OID pinned first
+                return b"a" * 40 + b"\n"
+            if args and args[0] == "cat-file" and args[1] == "-s":
                 return str(H.MAX_BINDINGS_BYTES + 1).encode()
             shown.append(args)
             return b"{}"
@@ -1016,7 +1109,9 @@ class AuthorTests(Case):
         self.assertEqual(shown, [])
         # F-97: deeply nested bindings JSON refuses, not RecursionError.
         def fake_git_deep(repo, *args):
-            return b"10" if args and args[0] == "cat-file" else b"[" * 10000 + b"]" * 10000
+            if args and args[0] == "rev-parse":
+                return b"a" * 40 + b"\n"
+            return b"10" if args and args[0] == "cat-file" and args[1] == "-s" else b"[" * 10000 + b"]" * 10000
         with mock.patch.object(H, "git_bytes", fake_git_deep):
             with self.assertRaises(H.Refused):
                 H.with_shadow_binding(self.repo, RULE_ID)
@@ -1103,9 +1198,12 @@ class AuthorTests(Case):
         missing = self.repo / "deploy/bindings.json"
         (self.repo / "deploy/bindings.json").unlink()
         (self.repo / "deploy").rmdir()
-        self.assertEqual(H._read_existing_bindings(missing, self.repo), (False, None))
+        # F-108: missing parent is distinct from a missing file.
+        with self.assertRaises(H._ParentMissing):
+            H._read_existing_bindings(missing, self.repo)
         with mock.patch.object(H, "_parent_dir_fd", side_effect=H._ParentMissing("any wording")):
-            self.assertEqual(H._read_existing_bindings(missing, self.repo), (False, None))
+            with self.assertRaises(H._ParentMissing):
+                H._read_existing_bindings(missing, self.repo)
         with mock.patch.object(H, "_parent_dir_fd",
                                side_effect=H.Refused("x: parent directory does not exist")):
             with self.assertRaises(H.Refused):  # substring no longer flips semantics
@@ -1537,6 +1635,31 @@ class TuneTests(Case):
 
     def proposal(self, rule_id, **over):
         return {"rule_id": rule_id, "mechanism": "m", "change": "c", "risk": "r", **over}
+
+    def test_round9_f112_f113_f116(self):
+        # F-112: float count vs huge-int threshold must not cross.
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": "x", "alerts": 1, "false_positive": 5.0}]}')
+        self.assertIn("No rule crossed", H.build_tune_report(path, None, 10 ** 400))
+        # Huge-int count vs float threshold still crosses (F-98).
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": "x", "alerts": 1, "false_positive": ' + "9" * 400 + '}]}')
+        self.assertIn("crossed the false-positive threshold", H.build_tune_report(path, None, 3.0))
+        # F-113: deeply nested clusters JSON is a Refused, not a traceback.
+        path = self.tmp / "clusters/clusters.json"
+        path.write_text("[" * 10000 + "]" * 10000)
+        with self.assertRaises(H.Refused):
+            H.build_tune_report(path, None, 3.0)
+        # F-116: newline in a proposal rule_id cannot break the heading.
+        rid = "x\n## injected"
+        self.write("clusters/clusters.json", {"clusters": [
+            {"rule_id": rid, "alerts": 5, "false_positive": 4, "true_positive": 1}]})
+        self.write("proposals/proposals.json", {"proposals": [
+            {"rule_id": rid, "mechanism": "m", "change": "c", "risk": "r"}]})
+        body = H.build_tune_report(self.tmp / "clusters/clusters.json",
+                                   self.tmp / "proposals/proposals.json", 3.0)
+        self.assertIn("### `x ## injected`", body)
+        self.assertNotIn("\n## injected", body)
 
     def test_counts_are_reported_without_a_model_run(self):
         body = self.report(threshold="10")

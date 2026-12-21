@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -328,6 +329,21 @@ class _UniqueKeyLoader(_BoundedLoader):
                     stack.append(value_node)  # scalar keys have no subtree to walk
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
+
+    def construct_object(self, node, deep=False):
+        # F-109: every collection entry point is checked here, not only
+        # direct construct_mapping/construct_sequence calls. A subtree
+        # first reached as a value (deep=False construction can build it
+        # before any construct_mapping entry) is walked by _check_tree
+        # before construction, and a disjoint top-level construct_object
+        # on an already-visited subtree re-charges via _check_tree's
+        # depth-0 early return (pending is consumed/discarded by the
+        # construct_mapping/construct_sequence entry that follows, so a
+        # single dispatch is charged once). Scalars skip: they cannot
+        # reference themselves, and _check_tree itself constructs keys.
+        if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
+            self._check_tree(node)
+        return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
         self._check_tree(node)
@@ -696,6 +712,46 @@ def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
     return False
 
 
+def _compressed_filler_tail(suffix: bytes) -> bytes:
+    """Bounded retention for an over-long filler run after `id:` (F-110).
+
+    The filler between `id:` and its UUID can be arbitrarily long
+    (comments/whitespace), so retaining it verbatim can exceed
+    MAX_CORPUS_RULE_BYTES on a later chunk (retained overlap + 64KiB)
+    even though the UUID is only a chunk away. Keep just the last
+    _SCAN_OVERLAP bytes, prefixed by `id:` plus a synthetic restart
+    of whatever filler token the cut lands in (a comment `#`, a tag
+    `!!`, an anchor `&`, a block header, or whitespace), so the next
+    chunk's filler/UUID continuation still matches the `id:` regex
+    exactly as the untruncated run would. The length of the filler
+    alone therefore never refuses; only a UUID genuinely outside
+    every retained buffer (handled by the anchor branch / chunk
+    scans) can be missed, which the per-chunk scans cover.
+    """
+    cut = max(0, len(suffix) - _SCAN_OVERLAP)
+    synth = b""
+    for tok in re.finditer(_FILLER, suffix):
+        if tok.end() <= cut:
+            continue
+        if tok.start() > cut:
+            break  # cut is in the partial-UUID tail after the filler
+        token = tok.group()
+        if token.startswith(b"#"):
+            synth = b"#"
+        elif token.startswith(b"!!"):
+            synth = b"!!"
+        elif token.startswith(b"!"):
+            synth = b"!"
+        elif token.startswith(b"&"):
+            synth = b"&"
+        elif token[:1] in (b">", b"|"):
+            synth = token[:1]
+        else:
+            synth = b" "
+        break
+    return b"id:" + synth + suffix[cut:]
+
+
 def _next_overlap(buffer: bytes) -> bytes:
     """Tail to carry into the next chunk: the last _SCAN_OVERLAP bytes,
     extended back to an unmatched `id:` whose filler (whitespace/comments/
@@ -705,6 +761,8 @@ def _next_overlap(buffer: bytes) -> bytes:
     is capped at MAX_CORPUS_RULE_BYTES."""
     tail = max(0, len(buffer) - _SCAN_OVERLAP)
     start = tail
+    compressed_filler: bytes | None = None
+    compressed_start: int | None = None
     floor = max(0, len(buffer) - MAX_CORPUS_RULE_BYTES)
     # The retained prefix is the last qualifying `id:` (later matches
     # overwrote earlier ones), so scan candidates backwards and stop at
@@ -718,10 +776,12 @@ def _next_overlap(buffer: bytes) -> bytes:
         suffix = buffer[m.end():]
         if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
             if len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
-                # F-71: filler runs past the retention cap; the UUID in the
-                # next chunk would be silently missed -- fail closed.
-                raise Refused("corpus rule: id filler exceeds scan retention; "
-                              "cannot verify rule-id uniqueness")
+                # F-110: long filler alone must not refuse (buffer here is
+                # retained overlap + a 64KiB chunk, so this length is not
+                # the gap to the UUID). Retain a compressed filler tail
+                # instead; the next chunk is then scanned against `id:`.
+                compressed_filler = _compressed_filler_tail(suffix)
+                compressed_start = m.start()
             start = m.start()
             break
     # F-126: also retain from an anchor whose value span runs to the buffer
@@ -741,6 +801,8 @@ def _next_overlap(buffer: bytes) -> bytes:
                               "cannot verify rule-id uniqueness")
             start = am.start()
             break
+    if compressed_filler is not None and start == compressed_start:
+        return compressed_filler
     return buffer[start:]
 
 
@@ -770,7 +832,30 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     handle.seek(0)
                 except OSError:
                     size_at_open = None
+                # F-111: size equality alone is not a snapshot (grow then
+                # shrink back to the same size, mtime reset). Pin the
+                # open-time identity/mtime/ctime tuple (ctime cannot be
+                # reset by utime) and refuse if any of it moved by EOF.
+                stat_at_open = None
+                try:
+                    _info0 = os.fstat(handle.fileno())
+                    stat_at_open = (_info0.st_dev, _info0.st_ino, _info0.st_size,
+                                    _info0.st_mtime_ns, _info0.st_ctime_ns)
+                except (OSError, AttributeError, ValueError):
+                    stat_at_open = None
+
+                def _stat_now():
+                    try:
+                        _i = os.fstat(handle.fileno())
+                        return (_i.st_dev, _i.st_ino, _i.st_size,
+                                _i.st_mtime_ns, _i.st_ctime_ns)
+                    except (OSError, AttributeError, ValueError):
+                        return None
+
                 text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
+                if stat_at_open is not None and _stat_now() not in (None, stat_at_open):
+                    raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                  "cannot verify rule-id uniqueness")
                 if len(text) > MAX_CORPUS_RULE_BYTES:
                     print(f"warning: skipping oversized corpus rule {path} "
                           f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
@@ -844,6 +929,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             with contextlib.suppress(Exception):
                                 current_size = os.fstat(handle.fileno()).st_size
                         if isinstance(current_size, int) and current_size != size_at_open:
+                            raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                          "cannot verify rule-id uniqueness")
+                        if stat_at_open is not None and _stat_now() not in (None, stat_at_open):
                             raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                           "cannot verify rule-id uniqueness")
 
@@ -943,20 +1031,29 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
     bindings into the admission.
     """
     del existing
-    # One raw-bytes read (F-91): no cat-file/show TOCTOU window and no text
-    # decoding/newline translation normalizing the HEAD blob. The size bound
-    # is enforced on the bytes actually parsed.
+    # One raw-bytes read (F-91), pinned by OID (F-115): resolve
+    # HEAD:BINDINGS to its blob OID first, then size-check and read that
+    # OID, so a concurrent HEAD move cannot make the checked size and
+    # the parsed bytes different blobs (no cat-file/show TOCTOU).
     try:
+        # F-115: pin the blob OID, then size-check that exact blob.
+        oid_raw = git_bytes(repo, "rev-parse", f"HEAD:{BINDINGS}")
+        try:
+            oid = oid_raw.decode("ascii").strip()
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
+        if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+            raise Refused(f"{BINDINGS}: cannot read HEAD version (bad blob id)")
         # F-95: check the blob size first so a huge HEAD blob is refused
         # before its contents are loaded into memory.
-        size_raw = git_bytes(repo, "cat-file", "-s", f"HEAD:{BINDINGS}")
+        size_raw = git_bytes(repo, "cat-file", "-s", oid)
         try:
             blob_size = int(size_raw.decode("ascii").strip())
         except (ValueError, UnicodeDecodeError) as exc:
             raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes") from exc
         if blob_size > MAX_BINDINGS_BYTES:
             raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-        raw = git_bytes(repo, "show", f"HEAD:{BINDINGS}")
+        raw = git_bytes(repo, "cat-file", "-p", oid)
     except Refused:
         raise
     except (ValueError, subprocess.CalledProcessError, OSError) as exc:
@@ -1281,9 +1378,16 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         # F-104: snapshot content so a same-size/mtime-preserving in-place
         # edit before replace is seen by content, not just metadata.
         _snapshot_taken, _snapshot = False, None
-        if dest_info is not None and dest_info.st_size <= MAX_BINDINGS_BYTES:
+        if dest_info is not None:
+            # F-117: a pre-existing destination that cannot be snapshotted
+            # within the bound fails closed, never proceeds unverified
+            # (metadata-only re-verification misses same-size edits).
+            if dest_info.st_size > MAX_BINDINGS_BYTES:
+                raise Refused(f"{path.name}: larger than {MAX_BINDINGS_BYTES} bytes")
             _snapshot = _read_dest_bytes(dest_info, MAX_BINDINGS_BYTES)
-            _snapshot_taken = _snapshot is not None
+            if _snapshot is None:
+                raise Refused(f"{path.name}: larger than {MAX_BINDINGS_BYTES} bytes")
+            _snapshot_taken = True
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o600, dir_fd=parent_fd)
         tmp_info = os.fstat(fd)  # F-74: pin temp inode for the mode-refresh re-open
@@ -1458,8 +1562,8 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
 def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]:
     """Snapshot the pre-existing bindings file under its pinned parent fd.
 
-    Returns (False, None) only when the file (or its parent) is genuinely
-    missing, (True, data) for a plain regular file read without following
+    Returns (False, None) only when the file itself is genuinely missing
+    (parent present), (True, data) for a plain regular file read without following
     symlinks and bounded by MAX_BINDINGS_BYTES. A symlink, a non-regular
     file, an oversized file or any other read error on an existing file
     is a Refused raised before any write, so rollback never has to guess
@@ -1468,7 +1572,11 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
     try:
         parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
     except _ParentMissing:
-        return False, None
+        # F-108: a missing parent is a distinct state from a missing
+        # file. Conflating them lets admit_author regenerate (and
+        # _atomic_write_bytes recreate) a deliberately removed deploy/
+        # tree; refuse instead, so creation/rollback never guess.
+        raise
     except OSError as exc:  # F-99: never leak raw OSError past the snapshot
         raise Refused(f"{path.name}: cannot read ({exc})") from exc
     try:
@@ -1626,14 +1734,25 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                     print(f"warning: could not restore {BINDINGS} ({exc})")
                 if restored:
                     break
-            if not restored and not bindings_existed:
-                # F-144: only unlink-to-remove when bindings were originally
-                # absent; deleting a pre-existing bindings file would lose
-                # the original content -- leave the new file visible instead.
-                written.append(bindings_path)
-                print(f"warning: could not restore {BINDINGS}; removing the new bindings file")
-            elif not restored:
-                print(f"warning: could not restore {BINDINGS}; leaving the new bindings file in place")
+            if not restored:
+                # F-114: never leave our generated bindings silently in
+                # place (a retry would treat them as pre-modified
+                # working-tree state). Roll the path back too -- but
+                # only when the bytes on disk are still ours; a
+                # concurrent writer's different content is never
+                # clobbered (F-96/F-97), and is surfaced by the
+                # partial-admission warning below instead.
+                _ours = False
+                try:
+                    _cur_existed, _cur = _read_existing_bindings(bindings_path, repo)
+                    _ours = _cur_existed and _cur == bindings
+                except Exception:
+                    _ours = False
+                if _ours:
+                    written.append(bindings_path)
+                    print(f"warning: could not restore {BINDINGS}; removing the new bindings file")
+                else:
+                    print(f"warning: could not restore {BINDINGS}; leaving the new bindings file in place")
         _rollback(written, created_dirs, repo)
         # F-76: surface in the report that a failed restore left partial
         # state behind (the original refusal already sets exit 1).
@@ -1795,7 +1914,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         raise Refused(f"threshold must be a number, got: {threshold!r}")
     try:
         data = json.loads(clusters_path.read_text())
-    except (OSError, ValueError) as exc:  # unreadable, bad JSON/encoding, huge-int digit limit
+    except (OSError, ValueError, RecursionError, MemoryError) as exc:  # F-113: deeply nested JSON, unreadable, bad JSON/encoding, huge-int digit limit
         raise Refused(f"clusters file is not valid JSON ({exc})") from exc
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
@@ -1825,15 +1944,22 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         try:
             return bool(false_positive >= threshold)
         except OverflowError:
-            # Huge int vs float threshold: int too large to convert (F-98).
-            # Its magnitude exceeds any finite float, so sign decides;
-            # nan never qualifies and an infinite threshold is not crossed
-            # by a finite int (and is crossed by any int from -inf).
+            # F-112: OverflowError also occurs for a huge-int threshold
+            # against a float count (not only huge-int count vs float
+            # threshold), so sign alone is wrong (5.0 vs 10**400 must
+            # not cross). Compare exactly with Fraction, handling
+            # nan/inf on either side first.
+            if isinstance(false_positive, float) and math.isnan(false_positive):
+                return False
             if isinstance(threshold, float) and math.isnan(threshold):
                 return False
             if isinstance(threshold, float) and math.isinf(threshold):
+                if isinstance(false_positive, float) and math.isinf(false_positive):
+                    return false_positive == threshold or false_positive > 0
                 return threshold < 0
-            return false_positive > 0
+            if isinstance(false_positive, float) and math.isinf(false_positive):
+                return false_positive > 0
+            return Fraction(false_positive) >= Fraction(threshold)
         except TypeError as exc:
             raise Refused(f"threshold must be a number, got: {threshold!r}") from exc
 
@@ -1884,7 +2010,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         ]
         for p in proposals:
             lines += [
-                f"### `{str(p['rule_id']).replace(chr(96), chr(39))}`", "",
+                f"### `{clean(p['rule_id']).replace(chr(96), chr(39))}`", "",  # F-116: same clean() as the table cell
                 f"- Mechanism: {p['mechanism']}",
                 f"- Proposed change: {p['change']}",
                 f"- Blinding risk: {p['risk']}", "",
