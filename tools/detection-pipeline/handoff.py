@@ -377,12 +377,25 @@ class _UniqueKeyLoader(_BoundedLoader):
                         raise Refused(
                             f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
                     try:
-                        # F-113: construct scalar keys via SafeLoader
-                        # directly, bypassing this class's construct_object
-                        # (which re-enters _check_tree) so a recursive
-                        # aliased key cannot recurse here; _expanded_walk
+                        # F-90/F-113: construct scalar keys by calling the
+                        # SafeLoader scalar constructor for the tag
+                        # directly, truly bypassing this class's
+                        # construct_object override (SafeLoader.construct_object(self,...)
+                        # still dispatches through self for collections).
+                        # Scalars cannot reference themselves; _expanded_walk
                         # has already bounded/refused recursive aliases.
-                        key = yaml.SafeLoader.construct_object(self, key_node, deep=True)
+                        _cached = self.constructed_objects.get(key_node) if hasattr(self, "constructed_objects") else None
+                        if key_node in getattr(self, "constructed_objects", {}):
+                            key = _cached
+                        else:
+                            _ctor = yaml.SafeLoader.yaml_constructors.get(getattr(key_node, "tag", None))
+                            if _ctor is None:
+                                _ctor = yaml.SafeLoader.yaml_constructors.get(None)
+                            if _ctor is None or _ctor is getattr(yaml.SafeLoader, "construct_undefined", None):
+                                raise yaml.constructor.ConstructorError(None, None, f"could not determine constructor for tag {key_node.tag!r}")
+                            key = _ctor(self, key_node)
+                            if hasattr(self, "constructed_objects"):
+                                self.constructed_objects[key_node] = key
                     except (yaml.YAMLError, ValueError, TypeError, RecursionError, MemoryError) as exc:
                         # F-129: scalar construction can raise these too (bad
                         # binary/int, unhashable-ish results); all are a
@@ -1358,6 +1371,7 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # scan the remainder of the line once per token.
     _fold_budget = max(len(text) * 20, 1024 * 1024)
     _fold_work = 0
+    _fold_line: int | None = None
     _fold_nl = [mm.start() for mm in re.finditer(rb"\n", text)]
     _fold_indents: dict[int, int] = {}
     for m in _CORPUS_ID_PREFIX_RE.finditer(text):
@@ -1365,6 +1379,14 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             continue
         _nl_idx = bisect.bisect_left(_fold_nl, m.start())
         _ls = _fold_nl[_nl_idx - 1] + 1 if _nl_idx else 0
+        # F-88: charge folded work per distinct line containing an `id:`
+        # prefix, resetting on a new line. Charging across all matches
+        # bricked every admission for a legacy file with many harmless
+        # `id:` mentions on separate lines; scoping per line still
+        # bounds the many-prefixes-on-one-long-line quadratic (F-111).
+        if _ls != _fold_line:
+            _fold_line = _ls
+            _fold_work = 0
         _kindent = _fold_indents.get(_ls)
         if _kindent is None:
             _kindent = 0
@@ -1935,11 +1957,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         try:
                             return _next_overlap(buf)
                         except Refused as exc:
-                            # F-135: fall back to the plain tail so later
-                            # chunks are still scanned for direct/aliased ids
-                            # instead of abandoning the oversized file.
-                            print(f"warning: oversized corpus rule {path} overlap cap ({exc}); continuing scan")
-                            return buf[-_SCAN_OVERLAP:]
+                            # F-89: fail closed (_scan_failed -> post-loop
+                            # Refused, F-92). Falling back to buf[-256:]
+                            # drops an unmatched `id:`/partial UUID and the
+                            # enclosing anchor span straddling the boundary,
+                            # silently losing a duplicate id.
+                            _scan_failed_warn(exc)
+                            return b""
 
                     def _try_collect(buf: bytes) -> None:
                         if _scan_failed[0]:
@@ -2025,13 +2049,15 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-120: skip this oversized legacy file with a
-                        # warning (docstring contract: one legacy file
-                        # must not brick every draft), keeping any
-                        # salvaged direct ids already in `ids`.
-                        print(f"warning: skipping oversized corpus rule {path} "
-                              "(incomplete scan)")
-                        continue
+                        # F-92: fail closed. An incomplete oversized scan
+                        # (plain Refused from scan/collect/overlap) may
+                        # have missed an aliased duplicate id; skipping
+                        # this file would admit the draft on a partial
+                        # corpus view. (_AnchorCapRefused salvage above
+                        # keeps chunk-scanning; only a completed scan
+                        # reaches resolution.)
+                        raise Refused(f"corpus rule {path.name}: incomplete oversized scan; "
+                                      "cannot verify rule-id uniqueness")
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -2092,8 +2118,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     try:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
-                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
-                        continue
+                        # F-92: incomplete aliased-id resolution fails closed.
+                        raise Refused(f"corpus rule {path.name}: {exc}; "
+                                      "cannot verify rule-id uniqueness") from exc
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2601,7 +2628,10 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # before writing content; an fchmod failure must not silently
             # leave the temp world-readable -- warn and refuse (finally
             # unlinks the temp, destination untouched).
-            desired_mode = ((stat.S_IMODE(dest_info.st_mode) & 0o600) or 0o600) \
+            # F-91: never widen: preserve exactly the owner read/write
+            # bits present (0o000/0o040 stay restricted, not `or 0o600`);
+            # world/group/execute bits are stripped, new files get 0o600.
+            desired_mode = (stat.S_IMODE(dest_info.st_mode) & 0o600) \
                 if dest_info is not None else 0o600  # F-92: never keep world bits
             if hasattr(os, "fchmod"):
                 try:
@@ -2644,7 +2674,7 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 opened_tmp = os.fstat(tmp_fd)
                 if (opened_tmp.st_dev, opened_tmp.st_ino) != (tmp_info.st_dev, tmp_info.st_ino):
                     raise Refused(f"{path.name}: changed concurrently")
-                os.fchmod(tmp_fd, (stat.S_IMODE(second_info.st_mode) & 0o600) or 0o600)
+                os.fchmod(tmp_fd, stat.S_IMODE(second_info.st_mode) & 0o600)
             except OSError as exc:
                 print(f"warning: could not set mode on {path.name} ({exc})")
                 raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
@@ -3228,10 +3258,13 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     def _rule_cell(entry: dict) -> str:
-        # A rule_id is table/code-span content: collapse whitespace and
-        # escape backtick/pipe so it cannot break the row or inject
-        # markdown, for string and non-string/missing values alike (F-77).
-        return clean(str(entry.get("rule_id"))).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
+        # F-93: only a string rule_id is rendered (clean() bounds it);
+        # non-string/missing values render empty instead of str()-ifying
+        # unbounded model-controlled dict/list content into the body.
+        value = entry.get("rule_id")
+        if not isinstance(value, str):
+            return ""
+        return clean(value).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
 
     lines += [
         f"| `{_rule_cell(c)}` | {_count(c, 'alerts')} | {_count(c, 'false_positive')} | {_count(c, 'true_positive')} |"
