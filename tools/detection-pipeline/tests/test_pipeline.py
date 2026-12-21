@@ -1239,5 +1239,98 @@ class Round5HardeningTests(PipelineCase):
         self.assertEqual(rc, 1)
 
 
+class Round6HardeningTests(PipelineCase):
+    def lint_problems(self):
+        rc, _ = run(P.cmd_lint, self.corpus, str(self.corpus / "lint.json"))
+        return rc, "\n".join(self.report("lint.json")["problems"])
+
+    def test_lint_refuses_symlinked_intel_and_bindings_outside_corpus(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / "secret.json"
+        secret.write_text(json.dumps({"source": "s", "summary": "x", "techniques": []}))
+        (self.corpus / "intel").mkdir()
+        os.symlink(secret, self.corpus / "intel" / "drop.json")
+        if Path("/dev/zero").exists():
+            os.symlink("/dev/zero", self.corpus / "intel" / "zero.json")
+        (self.corpus / "deploy").mkdir()
+        os.symlink(secret, self.corpus / "deploy" / "bindings.json")
+        rc, problems = self.lint_problems()
+        self.assertEqual(rc, 1)
+        self.assertIn("resolves outside the corpus (symlink)", problems)
+        self.assertIn("bindings.json: resolves outside the corpus (symlink)", problems)
+
+    def test_lint_refuses_oversized_intel_and_bindings(self):
+        self.write("intel/big.json", {"source": "s", "summary": "x", "techniques": [], "pad": "x" * 64})
+        self.write("deploy/bindings.json", {"bindings": [], "pad": "x" * 64})
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
+            rc, problems = self.lint_problems()
+        self.assertEqual(rc, 1)
+        self.assertIn("larger than 8 bytes", problems)
+
+    def test_broken_symlink_event_file_is_value_error(self):
+        link_dir = self.corpus / "e"
+        link_dir.mkdir()
+        link = link_dir / "broken.json"
+        os.symlink(link_dir / "missing.json", link)
+        with self.assertRaises(ValueError):
+            P.load_events_file(link)
+        with self.assertRaises(ValueError):
+            P.baseline_events(self.corpus, "linux") if False else P.load_events_file(link)
+
+    def test_broken_symlink_baseline_scores_coverage_one(self):
+        self.patch_matcher()
+        self.rule("r")
+        self.fixture("r", "positive", "p.json", {"hit": True})
+        self.fixture("r", "negative", "n.json", {"hit": False})
+        base = self.corpus / "baselines" / "linux"
+        base.mkdir(parents=True)
+        os.symlink(base / "missing.json", base / "broken.json")
+        rc, _ = run(P.cmd_coverage, self.corpus, str(self.corpus / "cov.json"), False)
+        report = self.report("cov.json")
+        self.assertEqual(rc, 1)
+        self.assertTrue(report["errors"])
+        self.assertEqual(report["techniques"], {"T1059.004": 1})
+
+    def test_broken_symlink_single_file_baseline_is_value_error(self):
+        base = self.corpus / "baselines"
+        base.mkdir(parents=True, exist_ok=True)
+        os.symlink(base / "missing.json", base / "linux.json")
+        with self.assertRaises(ValueError):
+            P.baseline_events(self.corpus, "linux")
+
+    def test_aggregation_fields_become_columns(self):
+        data = {"detection": {"s": {"CommandLine": "evil"}, "condition": "s | count(TargetUser) >= 3"}}
+        self.assertIn("TargetUser", P.rule_fields(data))
+        data2 = {"detection": {"s": {"CommandLine": "evil"}, "condition": "s | count() by User, Computer > 2"}}
+        self.assertIn("User", P.rule_fields(data2))
+        self.assertIn("Computer", P.rule_fields(data2))
+        data3 = {"detection": {"s": {"CommandLine": "evil"}, "condition": ["s | count() by User > 2"]}}
+        self.assertIn("User", P.rule_fields(data3))
+
+    @requires_sigma
+    def test_aggregation_rule_with_absent_field_is_no_match_not_error(self):
+        data = self.rule("agg", detection={"s": {"CommandLine": "evil"}, "condition": "s | count(TargetUser) >= 3"})
+        self.assertEqual(P.matched_indices(data, [{"CommandLine": "evil"}, {"CommandLine": "evil"}]), set())
+
+    def test_type_strict_ordering_preserves_multi_char_ops_and_rejects_adjacent(self):
+        self.assertIn("||", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" || "b" = \'x\')'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" || "b" >= 5)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" << "b" >= 5)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE (~"a" >= 5)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" >= "b" >= 5)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" >= "b" COLLATE NOCASE)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" >= "b" || "c")'))
+        self.assertIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("EventID" >= 4625) AND ("a" || "b" = \'x\')'))
+
+    def test_regex_overflow_and_deep_nesting_are_compile_failures(self):
+        self.assertIsNotNone(P.regex_problem("a{10000000000}"))
+        self.assertIsNotNone(P.regex_problem("(" * 300 + "a" + ")" * 300))
+        self.rule("boomre", detection={"s": {"CommandLine|re": "a{10000000000}"}, "condition": "s"})
+        rc, out = run(P.cmd_compile, self.corpus, None)
+        self.assertEqual(rc, 1)
+        self.assertIn("a{10000000000}", out)
+
+
 if __name__ == "__main__":
     unittest.main()

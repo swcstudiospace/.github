@@ -244,12 +244,18 @@ def load_rules(corpus: Path):
 
 
 def load_events_file(path: Path):
-    if path.stat().st_size > MAX_FILE_BYTES:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if size > MAX_FILE_BYTES:
         raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
     try:
         text = path.read_text(encoding="utf-8").strip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"{path}: not UTF-8: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
     if not text:
         return []
     try:
@@ -324,6 +330,29 @@ def _selection_items(rule_data):
         yield from walk(body)
 
 
+def _aggregation_fields(rule_data):
+    """Field names an aggregation condition references (`count(TargetUser)`,
+    `count() by User`, ...). Those become columns too: the generated query
+    groups/having on them, and an absent column is an error, not NULL."""
+    detection = rule_data.get("detection") if isinstance(rule_data, dict) else None
+    if not isinstance(detection, dict):
+        return set()
+    condition = detection.get("condition")
+    conditions = condition if isinstance(condition, list) else [condition]
+    fields = set()
+    keywords = {"and", "or", "not", "in", "by", "near", "count", "min", "max", "avg", "sum", "distinct"}
+    for text in conditions:
+        if not isinstance(text, str) or "|" not in text:
+            continue
+        aggregation = text.split("|", 1)[1]
+        aggregation = re.sub(r"'[^']*'|\"[^\"]*\"", " ", aggregation)
+        for identifier in re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", aggregation):
+            if identifier.lower() in keywords:
+                continue
+            fields.add(identifier)
+    return fields
+
+
 def rule_fields(rule_data):
     """Field names the rule references (modifiers stripped). They become
     columns even when no event carries them: SQLite fails a query on an absent
@@ -336,7 +365,7 @@ def rule_fields(rule_data):
             fields.add(name)
         if "fieldref" in modifiers and isinstance(value, str):
             fields.add(value)
-    return fields
+    return fields | _aggregation_fields(rule_data)
 
 
 def rule_regexes(rule_data):
@@ -439,7 +468,14 @@ def _has_nested_repeat(pattern):
         # heuristic only, so valid flat patterns are not false-flagged.
         return bool(_NESTED_QUANTIFIER.search(pattern))
 
-    def walk(node, inside_repeat):
+    budget = [10000]
+
+    def walk(node, inside_repeat, depth=0):
+        # Bounded: a hostile deeply-nested pattern must be reported, not
+        # crash the walk with RecursionError.
+        if depth > 200 or budget[0] <= 0:
+            return True
+        budget[0] -= 1
         # A repeat token is (op, (min, max, subpattern)); a variable-width
         # repeat (max > min) nested in one is the dangerous shape. Fixed
         # repeats such as {2} or {3} cannot vary their iteration count.
@@ -460,23 +496,23 @@ def _has_nested_repeat(pattern):
                 # backtracks catastrophically without nesting quantifiers.
                 if variable and _branch_overlap(subpattern):
                     return True
-                return walk(subpattern, inside_repeat or variable)
-            return walk(arg, inside_repeat)
+                return walk(subpattern, inside_repeat or variable, depth + 1)
+            return walk(arg, inside_repeat, depth + 1)
         if isinstance(node, tuple) and len(node) == 2:
-            return walk(node[1], inside_repeat)
+            return walk(node[1], inside_repeat, depth + 1)
         if isinstance(node, (list, tuple)):
-            return any(walk(item, inside_repeat) for item in node)
+            return any(walk(item, inside_repeat, depth + 1) for item in node)
         if isinstance(node, (str, bytes)):
             return False
         # SubPattern and friends iterate as (op, arg) tokens.
         data = getattr(node, "data", None)
         if isinstance(data, list):
-            return any(walk(item, inside_repeat) for item in data)
+            return any(walk(item, inside_repeat, depth + 1) for item in data)
         try:
             iterator = iter(node)
         except TypeError:
             return False
-        return any(walk(item, inside_repeat) for item in iterator)
+        return any(walk(item, inside_repeat, depth + 1) for item in iterator)
 
     return walk(parsed, False)
 
@@ -486,9 +522,13 @@ def regex_problem(pattern):
     """Why `pattern` must not run in the matcher, or None."""
     try:
         re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         return f"invalid regular expression {pattern!r}: {exc}"
-    if _has_nested_repeat(pattern):
+    try:
+        nested = _has_nested_repeat(pattern)
+    except (OverflowError, RecursionError) as exc:
+        return f"invalid regular expression {pattern!r}: {exc}"
+    if nested:
         return f"regular expression {pattern!r} nests an unbounded quantifier (ReDoS risk)"
     return None
 
@@ -604,7 +644,10 @@ def _sql_tokens(sql):
             match = _SQL_IDENT.match(sql, index)
             tokens.append(("ident", match.group()))
             index = match.end()
-        elif sql[index : index + 2] in (">=", "<=", "<>", "!=", "=="):
+        elif sql[index : index + 3] == "->>":
+            tokens.append(("op", "->>"))
+            index += 3
+        elif sql[index : index + 2] in (">=", "<=", "<>", "!=", "==", "||", "<<", ">>", "->"):
             tokens.append(("op", sql[index : index + 2]))
             index += 2
         else:
@@ -741,11 +784,19 @@ def _type_strict_ordering(sql):
             after = tokens[stop] if stop < len(tokens) else None
             lhs_suffix = before is not None and (
                 (before[0] in ("string", "number") or before[1] == ")")
-                or (before[0] in ("ident", "qident") and before[1].upper() not in ("AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "SELECT", "WHERE", "AS"))
+                or (before[0] in ("ident", "qident") and before[1].upper() not in ("AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "SELECT", "WHERE", "AS", "HAVING", "ON"))
                 or before[1] in ("+", "-", "*", "/", "%", ".")
             )
             rhs_continues = after is not None and (after[1] in ("+", "-", "*", "/", "%", ".", "("))
-            if lhs_suffix or rhs_continues or not _is_simple_primary(left) or not _is_simple_primary(right):
+            adjacent_op = (
+                (before is not None and before[0] == "op" and before[1] not in ("(", ","))
+                or (after is not None and after[0] == "op" and after[1] not in (")", ","))
+            )
+            collate_adjacent = (
+                (before is not None and before[0] == "ident" and before[1].upper() == "COLLATE")
+                or (after is not None and after[0] == "ident" and after[1].upper() in ("COLLATE", "IS", "IN", "LIKE", "GLOB", "BETWEEN", "REGEXP", "MATCH"))
+            )
+            if adjacent_op or collate_adjacent or lhs_suffix or rhs_continues or not _is_simple_primary(left) or not _is_simple_primary(right):
                 out.append(tokens[index]); index += 1; continue
             out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + left + [("op", ",")] + right + [("op", ")")]
             index = stop
@@ -865,9 +916,19 @@ def cmd_lint(corpus: Path, report):
     intel_dir = corpus / "intel"
     if intel_dir.is_dir():
         for path in sorted(intel_dir.glob("*.json")):
+            if not inside(path, corpus):
+                problems.append(f"{path}: resolves outside the corpus (symlink)")
+                continue
             try:
-                drop = json.loads(path.read_text())
-            except json.JSONDecodeError as exc:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    problems.append(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+                    continue
+                raw = _read_bytes_inside(path, corpus)
+                if len(raw) > MAX_FILE_BYTES:
+                    problems.append(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+                    continue
+                drop = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError) as exc:
                 problems.append(f"{path}: intel JSON parse failed: {exc}")
                 continue
             if not isinstance(drop, dict):
@@ -877,12 +938,23 @@ def cmd_lint(corpus: Path, report):
                 if key not in drop:
                     problems.append(f"{path}: intel drop missing required key '{key}'")
     bindings_path = corpus / "deploy" / "bindings.json"
-    if bindings_path.is_file():
-        try:
-            bindings = json.loads(bindings_path.read_text())
-        except json.JSONDecodeError as exc:
-            problems.append(f"bindings.json: parse failed: {exc}")
-            bindings = None
+    if bindings_path.is_file() or bindings_path.is_symlink():
+        bindings = None
+        if not inside(bindings_path, corpus):
+            problems.append("bindings.json: resolves outside the corpus (symlink)")
+        else:
+            try:
+                if bindings_path.stat().st_size > MAX_FILE_BYTES:
+                    problems.append(f"bindings.json: larger than {MAX_FILE_BYTES} bytes")
+                else:
+                    raw = _read_bytes_inside(bindings_path, corpus)
+                    if len(raw) > MAX_FILE_BYTES:
+                        problems.append(f"bindings.json: larger than {MAX_FILE_BYTES} bytes")
+                    else:
+                        bindings = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError) as exc:
+                problems.append(f"bindings.json: parse failed: {exc}")
+                bindings = None
         if bindings is not None:
             if not isinstance(bindings, dict):
                 problems.append("bindings.json: top level must be an object")
@@ -1050,7 +1122,7 @@ def baseline_events(corpus: Path, product: str):
     # the directory form is for larger corpora. Both are the same baseline.
     for suffix in (".json", ".jsonl"):
         single = corpus / "baselines" / f"{product}{suffix}"
-        if single.is_file():
+        if single.is_file() or single.is_symlink():
             if not inside(single, corpus):
                 raise ValueError(f"{single}: resolves outside the corpus (symlink)")
             events.extend(load_events_file(single))
