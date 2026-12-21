@@ -206,12 +206,21 @@ def _selection_items(rule_data):
     detection = rule_data.get("detection")
     if not isinstance(detection, dict):
         return
+    # A selection may be a mapping, a list of mappings (OR), or a list of
+    # lists of mappings (OR of AND groups); keyword selections are lists of
+    # scalars and contribute no fields. Walk any nesting depth so fields
+    # and |re patterns in nested groups are not skipped.
+    def walk(node):
+        if isinstance(node, dict):
+            yield from node.items()
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                yield from walk(item)
+
     for name, body in detection.items():
         if name in ("condition", "timeframe"):
             continue
-        for item in body if isinstance(body, list) else [body]:
-            if isinstance(item, dict):
-                yield from item.items()
+        yield from walk(body)
 
 
 def rule_fields(rule_data):
@@ -238,12 +247,85 @@ def rule_regexes(rule_data):
                     yield pattern
 
 
-# Nested unbounded quantifier, e.g. (a+)+ or (\w+\s?)*: the shape behind
+# Nested quantifier, e.g. (a+)+, (\w+\s?)* or ((a)+)+: the shape behind
 # catastrophic backtracking. Python's `re` cannot be interrupted, so a rule
-# carrying one is refused up front. A heuristic guard, not a proof of safety.
+# carrying one is refused up front. A flat scan cannot see quantifiers
+# nested through redundant groups (((a)+)+, (a(b+)+)+), so detection walks
+# the `re` parse tree looking for a variable-width repeat node inside
+# another variable-width repeat node (transitively, through groups and
+# branches). A heuristic guard, not a proof of safety.
 _NESTED_QUANTIFIER = re.compile(
     r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\d*\})"
 )
+
+
+def _repeat_ops():
+    """The repeat opcodes of the stdlib regex parser, across versions."""
+    ops = set()
+    for module_name in ("re._constants", "sre_constants", "re._parser", "sre_parse"):
+        try:
+            module = __import__(module_name, fromlist=["x"])
+        except ImportError:
+            continue
+        for attr in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            if hasattr(module, attr):
+                ops.add(getattr(module, attr))
+    return ops
+
+
+def _has_nested_repeat(pattern):
+    """True when a variable-width repeat contains another such repeat."""
+    try:
+        from re import _parser as _re_parser
+    except ImportError:
+        try:
+            import sre_parse as _re_parser
+        except ImportError:
+            return bool(_NESTED_QUANTIFIER.search(pattern))
+    repeat_ops = _repeat_ops()
+    if not repeat_ops:
+        return bool(_NESTED_QUANTIFIER.search(pattern))
+    try:
+        parsed = _re_parser.parse(pattern)
+    except Exception:
+        return False
+
+    def walk(node, inside_repeat):
+        # A repeat token is (op, (min, max, subpattern)); a variable-width
+        # repeat (max > min) nested in one is the dangerous shape. Fixed
+        # repeats such as {2} or {3} cannot vary their iteration count.
+        is_repeat = False
+        if isinstance(node, tuple) and len(node) == 2:
+            try:
+                is_repeat = node[0] in repeat_ops
+            except TypeError:
+                is_repeat = False
+        if is_repeat:
+            arg = node[1]
+            if isinstance(arg, tuple) and len(arg) == 3:
+                lo, hi, subpattern = arg
+                variable = isinstance(lo, int) and isinstance(hi, int) and hi > lo
+                if inside_repeat and variable:
+                    return True
+                return walk(subpattern, inside_repeat or variable)
+            return walk(arg, inside_repeat)
+        if isinstance(node, tuple) and len(node) == 2:
+            return walk(node[1], inside_repeat)
+        if isinstance(node, (list, tuple)):
+            return any(walk(item, inside_repeat) for item in node)
+        if isinstance(node, (str, bytes)):
+            return False
+        # SubPattern and friends iterate as (op, arg) tokens.
+        data = getattr(node, "data", None)
+        if isinstance(data, list):
+            return any(walk(item, inside_repeat) for item in data)
+        try:
+            iterator = iter(node)
+        except TypeError:
+            return False
+        return any(walk(item, inside_repeat) for item in iterator)
+
+    return walk(parsed, False)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -253,7 +335,7 @@ def regex_problem(pattern):
         re.compile(pattern)
     except re.error as exc:
         return f"invalid regular expression {pattern!r}: {exc}"
-    if _NESTED_QUANTIFIER.search(pattern):
+    if _has_nested_repeat(pattern):
         return f"regular expression {pattern!r} nests an unbounded quantifier (ReDoS risk)"
     return None
 

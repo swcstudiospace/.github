@@ -906,12 +906,47 @@ class HardeningTests(PipelineCase):
         self.assertEqual(json.loads(report.read_text()), {"stage": "lint", "error": "RuntimeError: kaput"})
 
     def test_regex_guard_flags_nested_quantifiers_and_invalid_patterns(self):
-        for bad in (r"(a+)+$", r"(\w+\s?)*x", r"(?:a*)*", r"(a{1,})+", "[unclosed"):
+        for bad in (
+            r"(a+)+$",
+            r"(\w+\s?)*x",
+            r"(?:a*)*",
+            r"(a{1,})+",
+            r"((a)+)+$",
+            r"((a|b)+)+$",
+            r"(((a)+)+)+$",
+            r"(a(b+)+)+$",
+            r"((ab)+)+$",
+            "[unclosed",
+        ):
             with self.subTest(pattern=bad):
                 self.assertIsNotNone(P.regex_problem(bad))
-        for good in (r"evil[0-9]$", r"^(abc|def)\d+$", r"a+b", r"(?:ab)+c"):
+        for good in (
+            r"evil[0-9]$",
+            r"^(abc|def)\d+$",
+            r"a+b",
+            r"(?:ab)+c",
+            r"((abc)+)$",
+            r"(a(b)c)+d",
+            r"(\d{4}-){3}\d{4}",
+        ):
             with self.subTest(pattern=good):
                 self.assertIsNone(P.regex_problem(good))
+
+    def test_selection_items_walks_list_of_lists(self):
+        data = {
+            "detection": {
+                "s": [
+                    [{"CommandLine": "evil"}, {"User|re": "((a)+)+$"}],
+                    [{"Image|fieldref": "ParentImage"}],
+                ],
+                "keywords": ["evil"],
+                "condition": "1 of s",
+            }
+        }
+        self.assertIn("User", P.rule_fields(data))
+        self.assertIn("ParentImage", P.rule_fields(data))
+        self.assertEqual(list(P.rule_regexes(data)), ["((a)+)+$"])
+        self.assertIsNotNone(P.regex_problem("((a)+)+$"))
 
     def test_single_file_baseline_is_swept_like_the_directory_form(self):
         self.rule("r", status="stable")
@@ -986,6 +1021,19 @@ class RealHardeningTests(PipelineCase):
         self.assertIn("nests an unbounded quantifier", out)
         with self.assertRaises(sqlite3.OperationalError):
             P.matched_indices(data, [{"CommandLine": "a" * 40 + "!"}])
+
+    def test_list_of_lists_selection_absent_field_is_non_match_and_re_is_checked(self):
+        detection = {"s": [[{"MissingField": "x"}], [{"CommandLine": "evil"}]], "condition": "s"}
+        data = self.rule("nested", detection=detection)
+        self.assertEqual(P.matched_indices(data, [{"CommandLine": "benign"}]), set())
+        self.assertEqual(P.matched_indices(data, [{"CommandLine": "evil"}]), {0})
+        self.rule(
+            "nested_re",
+            detection={"s": [[{"CommandLine|re": "((a)+)+$"}]], "condition": "s"},
+        )
+        rc, out = run(P.cmd_compile, self.corpus, None)
+        self.assertEqual(rc, 1)
+        self.assertIn("nests an unbounded quantifier", out)
 
     def test_evaluate_exits_one_when_a_batch_cannot_be_evaluated(self):
         rule = self.rule("r")
