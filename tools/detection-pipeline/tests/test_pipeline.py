@@ -1118,6 +1118,15 @@ class Run9HardeningTests(PipelineCase):
         self.assertIn("int64", out)
         self.assertIn("verdicts_written=1 errors=1", out)
 
+    def test_nested_out_of_int64_event_is_named_and_suppressed(self):
+        bound = self.rule("bound")
+        self.bind([{"id": bound["id"], "target": "t", "mode": "live"}])
+        rc, out, _verdicts = self.evaluate(
+            '{"hit": true, "x": [{"n": 99999999999999999999}]}\n{"hit": true, "n": 4}\n')
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:1: invalid event", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+
     def test_unicode_line_separator_inside_a_string_is_data_not_a_split(self):
         bound = self.rule("bound")
         self.bind([{"id": bound["id"], "target": "t", "mode": "live"}])
@@ -1127,9 +1136,12 @@ class Run9HardeningTests(PipelineCase):
         (verdict,) = [json.loads(line) for line in verdicts.read_text().splitlines()]
         self.assertEqual(verdict["event"]["x"], "a\u2028b")
 
-    def test_in_separator_resets_the_adjacent_repeat_run(self):
+    def test_in_separator_does_not_reset_the_adjacent_repeat_run(self):
+        # A single-character class folds to a LITERAL op in the parse tree, so
+        # [ ] resets exactly like the space literal itself would.
         self.assertIsNone(P.regex_problem(r"\d+[ ]\d+[ ]\d+[ ]\d+$"))
         self.assertIsNone(P.regex_problem(r"\d+(?:[ ])\d+(?:[ ])\d+(?:[ ])\d+$"))
+        # Multi-member classes stay IN nodes and never reset (see below).
         # ANY (.) matches a digit too, so it bounds nothing and must not reset.
         self.assertIsNotNone(P.regex_problem(r"\d+.\d+.\d+.\d+$"))
         # Overlapping category/range classes between repeats bound nothing either.

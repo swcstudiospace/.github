@@ -173,7 +173,7 @@ def load_events_file(path: Path):
         return []
     try:
         if path.suffix == ".jsonl":
-            return [json.loads(line) for line in text.split("\n") if line.strip()]
+            return [json.loads(line.removesuffix("\r")) for line in text.split("\n") if line.strip()]
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         # A malformed fixture/baseline/event file is a data verdict with the
@@ -311,9 +311,7 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
         elif op == _re_parser.POSSESSIVE_REPEAT:
             if _sequence_is_catastrophic(arg[2]):
                 return True
-        elif op in (_re_parser.LITERAL, _re_parser.AT) or (
-            op == _re_parser.IN and _in_is_literal_only(arg)
-        ):
+        elif op in (_re_parser.LITERAL, _re_parser.AT):
             run = 0
         elif op == _re_parser.BRANCH:
             run = 0
@@ -322,21 +320,9 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
                     return True
         elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
             wrapped = _wrapped_subpattern(arg)
-            if len(wrapped) == 1 and wrapped[0][0] == _re_parser.IN and _in_is_literal_only(wrapped[0][1]):
-                run = 0  # a literal-only class separator bounds neighbours like a literal
             if _sequence_is_catastrophic(wrapped):
                 return True
     return False
-
-
-def _in_is_literal_only(arg: Any) -> bool:
-    r"""True when a charset node holds only literal characters.
-
-    A category or range separator (`[\d]`, `[0-9]`, `[\w]`) can match the same
-    characters as the neighbouring repeats, so it bounds nothing and must not
-    reset the run; a negated class is likewise not a literal separator.
-    """
-    return bool(arg) and all(member_op == _re_parser.LITERAL for member_op, _ in arg)
 
 
 def _pattern_is_catastrophic(pattern: str) -> bool:
@@ -381,6 +367,26 @@ def _cell(value):
     if isinstance(value, (list, dict)):
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
     return str(value)
+
+
+def _int64_out_of_range(value: object) -> int | None:
+    """The first int outside SQLite's signed 64-bit range anywhere in `value`, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if not -(2 ** 63) <= value <= 2 ** 63 - 1 else None
+    iterable: Any
+    if isinstance(value, dict):
+        iterable = value.values()
+    elif isinstance(value, list):
+        iterable = value
+    else:
+        return None
+    for child in iterable:
+        found = _int64_out_of_range(child)
+        if found is not None:
+            return found
+    return None
 
 
 def _columns(events, extra):
@@ -1023,7 +1029,8 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     bad_events: set[int] = set()
     # Split on LF only: str.splitlines() also breaks on U+2028/U+2029, which
     # are legitimate data inside a JSON string value (legacy raw lines).
-    event_lines = events_text.split("\n")
+    # CRLF inputs: the trailing CR is not part of the JSON text either.
+    event_lines = [text.removesuffix("\r") for text in events_text.split("\n")]
     if event_lines and not event_lines[-1]:
         event_lines.pop()
     for lineno, line in enumerate(event_lines, 1):
@@ -1035,14 +1042,13 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             parsed = json.loads(line)
             _columns([parsed], set())
             if isinstance(parsed, dict):
+                if (offender := _int64_out_of_range(parsed)) is not None:
+                    raise ValueError(f"integer {offender} is outside the int64 range")
                 for value in parsed.values():
                     if isinstance(value, str):
                         value.encode("utf-8")
-                    elif isinstance(value, int) and not isinstance(value, bool) \
-                            and not -(2 ** 63) <= value <= 2 ** 63 - 1:
-                        # SQLite INTEGER is signed 64-bit; binding a wider int
-                        # raises OverflowError at INSERT and would kill the batch.
-                        raise ValueError(f"integer {value} is outside the int64 range")
+                    elif (offender := _int64_out_of_range(value)) is not None:
+                        raise ValueError(f"integer {offender} is outside the int64 range")
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback

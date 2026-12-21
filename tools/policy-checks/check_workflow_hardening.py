@@ -57,7 +57,13 @@ REPO_RE = re.compile(r"github\.event\.pull_request\.head\.repo\.full_name\s*(==|
 EVENT_RE = re.compile(r"github\.event_name\s*(==|!=)\s*'([A-Za-z_]+)'")
 INPUT_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 DECIMAL_RE = re.compile(r"[0-9]{1,9}")
-SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))|\bgh_token\b|\bgithub_token\b", re.I)
+SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))", re.I)
+# Token *expansion* in a run script, or a token-named env key with a value: the two
+# scoped shapes a fork-only job must not carry. Bare mentions of the words in
+# prose (echo "GH_TOKEN is required") are not flagged.
+TOKEN_ENV_KEY_RE = re.compile(r"gh_token|github_token", re.I)
+RUN_TOKEN_RE = re.compile(
+    r"\$[{]?(?:GH_TOKEN|GITHUB_TOKEN)\b|\$\{\{\s*(?:secrets\.|github\.token)|\bgh\s+auth\s+token\b", re.I)
 FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth)\b", re.I)
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
@@ -248,19 +254,31 @@ def _strings(value: Any, seen: set[int]) -> Iterator[str]:
             yield from _strings(item, seen)
 
 
-def is_inert(job: dict[Any, Any], extra_text: str = "") -> bool:
+def is_inert(job: dict[Any, Any], workflow_env: dict[Any, Any] | None = None) -> bool:
     """True when a fork-only job runs no action, reads no secret or token and fetches no code.
 
-    `extra_text` is the workflow-level env block: a token bound there
-    (`GH_TOKEN: ${{ github.token }}`) reaches a fork-only job's `run:` steps
-    without ever appearing in the job dict the old scan saw.
+    Token checks are scoped: a token-named env key with a value (job or
+    workflow level - the workflow block reaches fork-only jobs without
+    appearing in the job dict), or a token expansion/command in a `run:`
+    script. Bare mentions of the words in prose stay inert.
     """
     steps = job.get("steps")
     if "uses" in job or not isinstance(steps, list):
         return False
     if any(not isinstance(step, dict) or "uses" in step for step in steps):
         return False
-    text = "\n".join(_strings(job, set())) + "\n" + extra_text
+    for env_map in (job.get("env"), workflow_env or {}):
+        if isinstance(env_map, dict) and any(
+            TOKEN_ENV_KEY_RE.search(str(key)) and str(value).strip()
+            for key, value in env_map.items()
+        ):
+            return False
+    run_text = "\n".join(
+        str(step["run"]) for step in steps if isinstance(step, dict) and isinstance(step.get("run"), str)
+    )
+    if RUN_TOKEN_RE.search(run_text):
+        return False
+    text = "\n".join(_strings(job, set())) + "\n" + "\n".join(_strings(workflow_env or {}, set()))
     return not SECRET_RE.search(text) and not FETCH_RE.search(text)
 
 
@@ -273,8 +291,7 @@ def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str],
         return [f"job '{job_id}' in a pull_request-triggered workflow "
                 f"carries no same-repo fork guard in its if: "
                 f"('{FORK_GUARD}')"]
-    env_text = "\n".join(_strings(workflow_env or {}, set()))
-    if FORK in verdicts and not is_inert(job, env_text):
+    if FORK in verdicts and not is_inert(job, workflow_env):
         return [f"job '{job_id}' runs for fork PRs but uses an action, a secret, a token or a checkout; "
                 f"it needs the same-repo fork guard ('{FORK_GUARD}')"]
     return []
