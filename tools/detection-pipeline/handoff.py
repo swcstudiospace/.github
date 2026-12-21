@@ -233,12 +233,10 @@ class _BoundedLoader(yaml.SafeLoader):
                     f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
                     "(recursive alias); refusing to construct it")
             if nid in done:
-                # Round2 F-100: a done hit is another encounter of this
-                # subtree (e.g. a repeated leaf child); charge it again so
-                # the encounter total is not under-counted by the
-                # exiting-parent sum alone.
-                encounters[nid] = min(MAX_ALIAS_ENCOUNTERS + 1,
-                                      encounters.get(nid, 1) + encounters.get(nid, 1))
+                # F-103: no re-charge here. The exiting parent sums
+                # encounters[child] once per child occurrence, which
+                # already charges every re-encounter; doubling here made
+                # ~20 aliases to one node grow exponentially and refuse.
                 continue
             distinct += 1
             if distinct > budget:
@@ -3306,10 +3304,13 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     def _rule_cell(entry: dict) -> str:
-        # F-93: only a string rule_id is rendered (clean() bounds it);
-        # non-string/missing values render empty instead of str()-ifying
-        # unbounded model-controlled dict/list content into the body.
+        # F-93/F-104: only a string rule_id is rendered (clean() bounds it);
+        # other non-string values render empty instead of str()-ifying
+        # unbounded model-controlled dict/list content into the body. A
+        # missing/None rule_id keeps the pre-existing `None` rendering.
         value = entry.get("rule_id")
+        if value is None:
+            return "None"
         if not isinstance(value, str):
             return ""
         return clean(value).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")

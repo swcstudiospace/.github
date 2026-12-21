@@ -1621,6 +1621,10 @@ class AuthorTests(Case):
                          limit=H.MAX_RULE_BYTES)
         with self.assertRaises(H.Refused):  # recursive alias hits the same bound
             H._load_yaml("a: &x [*x]\n", H._UniqueKeyLoader, "draft rule")
+        # F-103: many aliases to one tiny distinct node are not exponential.
+        shared = "s: &s [x, x]\nlist: [" + ", ".join(["*s"] * 30) + "]\n"
+        loaded = H._load_yaml(shared, H._UniqueKeyLoader, "draft rule")
+        self.assertTrue(all(item is loaded["s"] for item in loaded["list"]))
         self.stage(rule=RULE + "extra: &a0 [x, x]\nmore: [*a0, *a0]\n")
         self.assertEqual(self.admit()[0], 0)  # small, legit aliasing still admits
 
@@ -2195,11 +2199,16 @@ class TuneTests(Case):
         # F-77: pipe/backtick/newline in a (non-string) rule_id is escaped.
         self.write("clusters/clusters.json", {"clusters": [
             {"rule_id": "x|y\n`z`", "alerts": 1, "false_positive": 0},
-            {"alerts": 2, "false_positive": 0}]})
+            {"alerts": 2, "false_positive": 0},
+            {"rule_id": None, "alerts": 3, "false_positive": 0},
+            {"rule_id": {"bad": "|"}, "alerts": 4, "false_positive": 0}]})
         body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
         self.assertIn("x\\|y 'z'", body)
-        self.assertIn("| `None` | 2 | 0 | 0 |", body)
-        self.assertEqual(body.count("\n| `"), 2)
+        self.assertIn("| `None` | 2 | 0 | 0 |", body)  # F-104: missing -> `None`
+        self.assertIn("| `None` | 3 | 0 | 0 |", body)  # F-104: explicit None -> `None`
+        self.assertIn("| `` | 4 | 0 | 0 |", body)  # other non-strings render empty
+        self.assertNotIn("bad", body)
+        self.assertEqual(body.count("\n| `"), 4)
 
     def test_non_finite_cluster_counts_format_through(self):
         # F-70: non-finite sentinels from existing producers format
