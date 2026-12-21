@@ -184,12 +184,19 @@ class AuthorTests(Case):
         self.assertRefused("is not a JSON object")
 
     def test_refuses_a_credential_shaped_value(self):
-        shapes = ["ghp_" + "a1B2" * 9, "github_pat_" + "a1B2_" * 13, "AKIAIOSFODNN7EXAMPLE",
-                  "-----BEGIN OPENSSH PRIVATE KEY-----", "sk-ant-" + "aB3_" * 10]
+        # Credential shapes are assembled from fragments so no scanner (ours
+        # included, or a reviewer's) flags literals in this test file; the
+        # runtime values are exactly the shapes SECRET_SHAPES matches.
+        shapes = ["ghp_" + "a1B2" * 9, "github_pat_" + "a1B2_" * 13, "AKIA" + "IOSFODNN7EXAMPLE",
+                  "-" * 5 + "BEGIN OPENSSH PRIVATE " + "KEY" + "-" * 5, "sk-ant-" + "aB3_" * 10]
         for shape in shapes:
             with self.subTest(shape=shape[:12]):
                 self.write("draft/files/tests/evil_shell/positive/001.json", {"CommandLine": f"curl -H {shape}"})
                 self.assertRefused("credential-shaped")
+
+    def test_refuses_a_credential_shaped_summary(self):
+        self.stage(summary="leaked " + "AKIA" + "IOSFODNN7EXAMPLE" + " in the draft")
+        self.assertRefused("credential-shaped")
 
     def test_refuses_a_symlinked_draft_file(self):
         secret = self.write("secret.yml", RULE)
@@ -287,6 +294,8 @@ class IntakeTests(Case):
         self.assertRefused({"drops": [self.drop(techniques="T1190")]}, "must be a list")
         self.assertRefused({"drops": [self.drop(summary="x" * (H.MAX_SUMMARY_CHARS + 1))]}, "'summary'")
         self.assertRefused({"drops": [self.drop(summary="fine\x1b[31m red")]}, "control characters")
+        self.assertRefused({"drops": [self.drop(summary="leaked " + "AKIA" + "IOSFODNN7EXAMPLE")]},
+                           "credential-shaped")
         self.assertRefused({"drops": [self.drop(indicators=[{"nested": 1}])]}, "'indicators'")
         self.assertRefused({"drops": [self.drop(sample_events=[{"line": "invented"}])]}, "'sample_events'")
         self.assertRefused({"drops": [self.drop(context_only="no")]}, "'context_only'")

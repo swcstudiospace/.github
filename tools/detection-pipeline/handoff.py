@@ -48,6 +48,11 @@ SECRET_SHAPES = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{20,}"
     r"|\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"
 )
+def refuse_credential_text(text: str, what: str) -> None:
+    if SECRET_SHAPES.search(text):
+        raise Refused(f"{what} carries a credential-shaped value; use a documentation example")
+
+
 TECHNIQUE_TAG_RE = re.compile(r"attack\.t\d{4}(\.\d{3})?")
 TECHNIQUE_ID_RE = re.compile(r"T\d{4}(\.\d{3})?")
 REQUIRED_RULE_FIELDS = (
@@ -178,6 +183,9 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     rule_rel = str(verdict.get("rule_path", "")).removeprefix("work/")
     if not re.fullmatch(rf"rules/({'|'.join(PLATFORMS)})/{stem}\.yml", rule_rel):
         raise Refused(f"verdict rule_path must be rules/<{'|'.join(PLATFORMS)}>/{stem}.yml, got: {rule_rel!r}")
+    summary_value = verdict.get("summary")
+    if isinstance(summary_value, str):
+        refuse_credential_text(summary_value, "verdict summary")
     fixtures = [f"tests/{stem}/positive/001.json", f"tests/{stem}/negative/001.json"]
 
     staged: dict[str, bytes] = {}
@@ -254,6 +262,7 @@ def admit_drop(drop: object, known: dict[str, dict[str, Any]], seen: set[str]) -
         raise Refused(f"'summary' must be a non-empty string of at most {MAX_SUMMARY_CHARS} characters")
     if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", summary):
         raise Refused("'summary' carries control characters")
+    refuse_credential_text(summary, "'summary'")
     techniques = bounded_strings(drop.get("techniques"), "techniques")
     if not all(TECHNIQUE_ID_RE.fullmatch(t) for t in techniques):
         raise Refused("techniques must be ATT&CK ids (T1059 or T1059.004)")
