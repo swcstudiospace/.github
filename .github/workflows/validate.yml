@@ -45,6 +45,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The guards parse YAML (PyYAML ships with the hash-locked detection
+      # toolchain), so it must be installed before they run.
+      - name: Install detection toolchain
+        run: python3 -m pip install --disable-pip-version-check -q -r tools/detection-pipeline/requirements.txt
+
       - name: SHA-pin policy guard
         run: python3 tools/policy-checks/check_action_pins.py .
 
@@ -79,6 +84,32 @@ jobs:
 
       - name: actionlint
         run: bash tools/policy-checks/actionlint_gate.sh "$RUNNER_TEMP/actionlint"
+
+  # Lint and type gate for this repo's Python (pyproject.toml: ruff + mypy,
+  # tools hash-locked in tools/quality/requirements.txt). Kept apart from the
+  # detection toolchain so the lint tools are never installed beside a token.
+  lint-types:
+    name: Lint and types (ruff + mypy)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Ruff and mypy
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check -q -r tools/quality/requirements.txt
+          ruff check tools actions
+          mypy
 
   # Fail-closed twin for fork PRs. The `Red Team` job below is skipped on a
   # fork PR (estate fork guard) and GitHub counts a skipped required check as

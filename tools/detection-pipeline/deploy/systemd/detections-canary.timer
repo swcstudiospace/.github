@@ -1,0 +1,10 @@
+[Unit]
+Description=Replay the detection canaries once a day
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=true
+Unit=detections-canary.service
+
+[Install]
+WantedBy=timers.target

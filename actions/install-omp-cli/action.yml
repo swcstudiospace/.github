@@ -8,8 +8,9 @@ description: >-
   release signed manifest before installing; this composite appends
   that directory to GITHUB_PATH and proves the install with
   `omp --version`. Bump ref and version together, deliberately: the
-  `version` input is the expected version, and the install fails
-  closed unless `omp --version` reports it. Nothing lands in the
+  `version` input is the expected version (x.y.z, never empty), `ref`
+  must be `v<version>`, and the install fails closed unless
+  `omp --version` reports it. Nothing lands in the
   workspace, so the fix loop's `git add -A` never sweeps installer
   artifacts into a commit.
 inputs:
@@ -35,12 +36,19 @@ runs:
       # The only GITHUB_PATH write is the fixed "$HOME/.local/bin" the installer populates.
       run: | # zizmor: ignore[github-env]
         set -euo pipefail
-        curl -fsSL https://omp.sh/install | sh -s -- --binary --ref "$OMP_REF"
+        [[ "$OMP_EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::install-omp-cli version must be x.y.z (an empty version would skip the pin check)." >&2; exit 1; }
+        [[ "$OMP_REF" == "v$OMP_EXPECTED_VERSION" ]] || { echo "::error::install-omp-cli ref must be 'v$OMP_EXPECTED_VERSION' (bump ref+version together deliberately)." >&2; exit 1; }
+        # Fetch the installer whole, over HTTPS only, before running it: a
+        # truncated or downgraded transfer fails here instead of executing a
+        # partial script.
+        installer="$RUNNER_TEMP/omp-install.sh"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://omp.sh/install -o "$installer"
+        sh "$installer" --binary --ref "$OMP_REF"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         export PATH="$HOME/.local/bin:$PATH"
         reported="$(omp --version)"
         echo "$reported"
-        if [ -n "$OMP_EXPECTED_VERSION" ] && [ "$reported" != "omp/$OMP_EXPECTED_VERSION" ]; then
+        if [ "$reported" != "omp/$OMP_EXPECTED_VERSION" ]; then
           echo "::error::omp installer served '$reported', expected 'omp/$OMP_EXPECTED_VERSION' (bump ref+version together deliberately)." >&2
           exit 1
         fi

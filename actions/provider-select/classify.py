@@ -25,7 +25,10 @@ non-zero exit classifies as provider-outage.
 No secret handling: evidence excerpts are truncated to 200 chars and this
 script only ever reads text the caller passes in (probe output files).
 """
-import argparse, json, re, sys
+import argparse
+import json
+import re
+import sys
 
 CLASSES = ["usage-exhausted", "auth-invalid", "subscription-inactive",
            "provider-outage", "malformed-output"]

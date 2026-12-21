@@ -25,6 +25,10 @@ runs:
       # The only GITHUB_PATH write is the fixed "$RUNNER_TEMP/bin" the installer just populated.
       run: | # zizmor: ignore[github-env]
         set -euo pipefail
+        if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+          echo "::error::install-muse-cli supports Linux X64 runners only (this runner is $RUNNER_OS $RUNNER_ARCH)." >&2
+          exit 1
+        fi
         base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
         curl -fsSL "$base" -o "$RUNNER_TEMP/muse-manifest.json"
         python3 - "$RUNNER_TEMP/muse-manifest.json" <<'PY'
@@ -54,8 +58,12 @@ runs:
         if pick[1].lower() != os.environ["MUSE_SHA256"].lower():
             print(f"::error::muse manifest sha256 {pick[1]} does not match pinned MUSE_SHA256", file=sys.stderr)
             sys.exit(1)
+        if not pick[0].startswith("https://"):
+            print("::error::muse manifest artifact URL must be https", file=sys.stderr)
+            sys.exit(1)
         tmp = Path(os.environ["RUNNER_TEMP"])
-        (tmp / "muse-download").write_bytes(urllib.request.urlopen(pick[0]).read())
+        with urllib.request.urlopen(pick[0], timeout=120) as response:
+            (tmp / "muse-download").write_bytes(response.read())
         (tmp / "muse-sha.txt").write_text(pick[1])
         PY
         sha256sum -c <<< "$(cat "$RUNNER_TEMP/muse-sha.txt")  $RUNNER_TEMP/muse-download"

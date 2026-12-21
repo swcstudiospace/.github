@@ -48,3 +48,12 @@ Scope: Milestone 1 (Expansion, phases 1-6) and Milestone 2 (Toolkit and platform
 | G11 | The fallback review legs do not rescue a Muse outage. Last run on .github #65 (REVIEWER_REF 5a16401e): claude returned a credit-exhausted error; deepseek returned HTTP 200 with empty `content` and only `reasoning_content`; qwen reported `permission_denials` with `num_turns: 0` | human (credits) and agent (driver) | re-review after 2026-12-21 can still end with no score |
 | G12 | Owner-gated VPS installs: producers, dead-man, new evaluator runner, second harness re-pin (`docs/dac/vps-install.md`, `ops/vps/README.md`) | human | until installed the inbox stays frozen and the packs are not evaluated |
 | G13 | `pack_hash` omits packs, so pack drift is invisible to the deploy record | agent, with a recorded hash break | changing it breaks hash continuity |
+
+
+## Addendum 2026-12-21 (Run 9)
+
+| # | Gap | Owner | Why |
+| --- | --- | --- | --- |
+| G13 | CLOSED by Run 9: `pack_hash` covers packs and pack-bindings; the hash break is recorded (R9-2) | agent | done |
+| G14 | VPS production path still not live: producers, evaluator runner, dead-man, soak publisher, canary and webhook receiver are merged but not installed (G12 restated with the new units) | human | deploy pause; until installed the inbox stays frozen |
+| G10 | Unchanged by Run 9: Muse skipped again by owner instruction (R9-1); independent agent review substituted | agent after quota/credits | 5/5 standard still not recorded for #60-#66, detections #8-#13 |

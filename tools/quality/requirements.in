@@ -1,0 +1,12 @@
+# Lint and type-check tools for this repository's Python (ruff, mypy), kept
+# apart from the detection toolchain so they are never installed on the
+# evaluator or beside a write token. `requirements.txt` is compiled from this
+# file with hashes:
+#
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras \
+#     --output-file=requirements.txt requirements.in      (Python 3.12)
+#
+# types-PyYAML gives mypy the stubs for the one third-party import the tools make.
+ruff==0.15.18
+mypy==2.4.1
+types-PyYAML==6.0.12.20261220

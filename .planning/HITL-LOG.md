@@ -123,3 +123,13 @@ Instruction: orchestrate the Code Actions forensic upgrades; merge via PR with M
 | R8-5 | Scope of design-first items | build U7 and a first U9 pack; U10, U11 as designs | built (.github #65, detections #11); not installed on the VPS |
 
 O6 now lists: .github #60 to #65 and detections #8 to #11.
+
+
+## Run 9 (2026-12-21)
+
+| # | Decision / record | Effect |
+| --- | --- | --- |
+| R9-1 | Owner instruction: merge this run's PRs on green CI with Muse review skipped. Eleven independent reviewer agents audited the exception-merged heads first; their confirmed findings are fixed in these PRs | Review of record for Run 9; G10/O6 re-review debt unchanged for older heads |
+| R9-2 | `pack_hash` now covers `packs/**/*.json` (except schema) and `deploy/pack-bindings.json`, sorted by repo-relative POSIX path | One recorded hash break at deploy; G13 closed |
+| R9-3 | ReDoS guard counts only unbroken runs of multi-repeats: literals between repeats bound each one. The first pass flagged the corpus rule `linux_ssh_accepted_login_unlisted_source` ([^ ]+ ... [^ ]+); adjacent-run counting passes it and still rejects \d+\d+\d+\d+ and .*.*.*.* | Guard matches the finding's polynomial shapes without false-positiving ordinary patterns |
+| R9-4 | VPS installs remain owner-gated (G12): units and runbooks merged, nothing installed by this run | Production still evaluates the frozen sample inbox until the owner installs |

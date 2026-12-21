@@ -6,10 +6,42 @@ Type=oneshot
 # GH_TOKEN: a read-only token (Actions: read, Metadata: read) for the repos below.
 # Put it in this file as `GH_TOKEN=...`, mode 0600 root; never in the unit.
 EnvironmentFile=/etc/detections-evaluator/gh.env
+# gh reads its config under the invoking user's home, and systemd sets no HOME
+# for a unit without User=.
+Environment=HOME=/root
 ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/producers/actions_producer.py --inbox /var/lib/detections-evaluator/events.jsonl --repos swcstudiospace/.github,swcstudiospace/detections
 TimeoutStartSec=300
+
+# Runs as root (the inbox is shared with the evaluator) with every capability
+# dropped.
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 ReadWritePaths=/var/lib/detections-evaluator
+# Of root's home only gh's config is visible, read-only.
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/.config/gh
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+KeyringMode=private
+# gh needs HTTPS and DNS: no PrivateNetwork= and no IPAddressDeny=.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=1G
+TasksMax=64

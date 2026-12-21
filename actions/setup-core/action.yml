@@ -3,8 +3,10 @@ description: >-
   Check out Core (GSD-Core + pstack, shipped together as gsd-pstack) at a pinned
   full commit SHA and prove its python entry points run, so a workflow or bot can
   drive /gsd-poteto and the python subcommands (runner.py, memory_bridge.py,
-  ralph_milestone.py). Fails closed: there is no default repository or ref, and
-  branches and tags are refused.
+  ralph_milestone.py). Fails closed: there is no default repository or ref,
+  branches and tags are refused, and so is a commit that is not on the Core
+  default branch (GitHub serves fork-only commits through the parent
+  repository). Requires the gh CLI on the runner.
 inputs:
   repository:
     description: "Core repository as owner/name, holding omp-plugin/. Required; no default. Must be the org Core repository (allowlisted in the validation step); any other repository is refused before checkout."
@@ -40,7 +42,9 @@ runs:
         [[ "$CORE_REPO" =~ [[:cntrl:]] ]] && { echo "::error::setup-core repository must not contain control characters (including newlines)." >&2; exit 1; }
         [[ "$CORE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::setup-core repository must be owner/name." >&2; exit 1; }
         EXPECTED_CORE_REPO="swcstudiospace/gsd-pstack"
-        [[ "${CORE_REPO,,}" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO'." >&2; exit 1; }
+        # tr, not ${VAR,,}: bash 3.2 (stock macOS) has no case-modifying expansion.
+        CORE_REPO_LC="$(printf '%s' "$CORE_REPO" | tr '[:upper:]' '[:lower:]')"
+        [[ "$CORE_REPO_LC" == "$EXPECTED_CORE_REPO" ]] || { echo "::error::setup-core repository must be the org Core repository '$EXPECTED_CORE_REPO'." >&2; exit 1; }
         [[ "$CORE_REF" =~ [[:cntrl:]] ]] && { echo "::error::setup-core ref must not contain control characters (including newlines)." >&2; exit 1; }
         [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core ref must be a full 40-hex commit SHA." >&2; exit 1; }
         [[ "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core path must not contain control characters (including newlines)." >&2; exit 1; }
@@ -49,7 +53,8 @@ runs:
         # Publish only the validated values; downstream steps consume
         # these outputs, never the raw inputs, so reordering or reusing
         # a later step cannot bypass this validation (empty if skipped).
-        { echo "repository=${CORE_REPO,,}"; echo "ref=${CORE_REF,,}"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
+        CORE_REF_LC="$(printf '%s' "$CORE_REF" | tr '[:upper:]' '[:lower:]')"
+        { echo "repository=$CORE_REPO_LC"; echo "ref=$CORE_REF_LC"; echo "path=$CORE_PATH"; } >> "$GITHUB_OUTPUT"
     - name: Guard validated outputs
       shell: bash
       working-directory: ${{ github.workspace }}
@@ -63,8 +68,24 @@ runs:
         # with an empty path would clean the workspace root.
         [[ -n "$CORE_REPO" && -n "$CORE_REF" && "$CORE_PATH" == ".org-core" ]] || { echo "::error::setup-core: validated outputs are empty or unexpected; refusing to check out into the workspace root." >&2; exit 1; }
         [[ "$CORE_REPO" =~ [[:cntrl:]] || "$CORE_REF" =~ [[:cntrl:]] || "$CORE_PATH" =~ [[:cntrl:]] ]] && { echo "::error::setup-core: validated outputs contain control characters; refusing to check out." >&2; exit 1; }
-        [[ "${CORE_REPO,,}" == "swcstudiospace/gsd-pstack" ]] || { echo "::error::setup-core: validated repository is not the org Core repository; refusing to check out." >&2; exit 1; }
+        [[ "$CORE_REPO" == "swcstudiospace/gsd-pstack" ]] || { echo "::error::setup-core: validated repository is not the org Core repository; refusing to check out." >&2; exit 1; }
         [[ "$CORE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::setup-core: validated ref is not a full 40-hex commit SHA; refusing to check out." >&2; exit 1; }
+    - name: Prove ref is on the Core default branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token || github.token }}
+        GH_HOST: github.com
+        CORE_REPO: ${{ steps.validate.outputs.repository }}
+        CORE_REF: ${{ steps.validate.outputs.ref }}
+      run: |
+        set -euo pipefail
+        # GitHub serves a fork's commits through the parent repository's
+        # object network, so the repository allowlist alone does not bind the
+        # SHA to the org repository. Require the commit to be reachable from
+        # the default branch before anything is checked out or executed.
+        branch="$(gh api "repos/$CORE_REPO" --jq .default_branch)" || { echo "::error::setup-core: cannot read $CORE_REPO with the supplied token; refusing to check out." >&2; exit 1; }
+        status="$(gh api "repos/$CORE_REPO/compare/$branch...$CORE_REF" --jq .status)" || { echo "::error::setup-core: ref $CORE_REF was not found in $CORE_REPO; refusing to check out." >&2; exit 1; }
+        [[ "$status" == "behind" || "$status" == "identical" ]] || { echo "::error::setup-core: ref $CORE_REF is not on branch '$branch' of $CORE_REPO (compare status '$status'); refusing to check out." >&2; exit 1; }
     - name: Check out Core
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

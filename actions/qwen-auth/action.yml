@@ -36,9 +36,12 @@ runs:
           exit 0
         fi
         # Split the bundle without ever printing it; python errors name the
-        # defect, not the value (GitHub masks the secret in logs regardless).
+        # defect, not the value. GitHub masks only the whole secret string, so
+        # every string value inside the bundle is registered as a mask before
+        # the files are written.
         python3 - <<'PY'
         import json, os, sys
+        from collections.abc import Iterator
         from pathlib import Path
         try:
             bundle = json.loads(os.environ["QWEN_AUTH_JSON"])
@@ -53,11 +56,28 @@ runs:
         if not isinstance(settings, dict) or not isinstance(credentials, dict):
             print("::error::QWEN_AUTH_JSON bundle must contain object-valued settings and credentials keys.", file=sys.stderr)
             sys.exit(1)
+        MASK_MIN_LENGTH = 8  # shorter strings would redact ordinary log text
+        def string_leaves(node: object) -> Iterator[str]:
+            if isinstance(node, str):
+                yield node
+            elif isinstance(node, dict):
+                for value in node.values():
+                    yield from string_leaves(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from string_leaves(value)
+        for leaf in string_leaves([settings, credentials]):
+            for line in leaf.splitlines():
+                if len(line) >= MASK_MIN_LENGTH:
+                    print("::add-mask::" + line.replace("%", "%25"))
         qwen_dir = Path.home() / ".qwen"
         qwen_dir.mkdir(mode=0o700, exist_ok=True)
+        qwen_dir.chmod(0o700)
         for name, value in (("settings.json", settings), ("subscription_credentials.json", credentials)):
-            path = qwen_dir / name
-            path.write_text(json.dumps(value))
-            path.chmod(0o600)
+            # Mode 0600 from the first byte, and never through a pre-planted symlink.
+            fd = os.open(qwen_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(value))
         PY
         echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."

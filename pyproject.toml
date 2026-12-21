@@ -1,0 +1,48 @@
+# Tool configuration for this repository's Python (tools/, actions/).
+# Run: ruff check . && mypy          (pinned in tools/quality/requirements.txt)
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+# Planning and run-state directories are records, not maintained code.
+extend-exclude = [".planning", ".gsd", ".swarm"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",  # pycodestyle, pyflakes
+    "I",            # import order
+    "B",            # bugbear: likely bugs
+    "UP",           # idioms for the target Python
+    "SIM",          # simplifications
+    "S",            # bandit: security
+    "RUF",
+    "PLE", "PLW",   # pylint errors and warnings
+    "C4", "PIE", "RET",
+]
+ignore = [
+    # Every subprocess call here passes an argv list to a fixed program (git,
+    # gh, journalctl) resolved on a PATH the units set. S603 and S607 flag all
+    # such calls and cannot tell them from a real problem; S602 (shell=True)
+    # stays on.
+    "S603", "S607",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures carry credential-shaped strings and temp paths on purpose.
+"**/tests/**" = ["S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["tools", "actions"]
+exclude = ["/tests/"]
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+# The Sigma toolchain and re2 are imported lazily and are not installed where mypy runs.
+module = ["sigma.*", "re2", "re._parser"]
+ignore_missing_imports = true

@@ -122,3 +122,39 @@ Done and read back: `/opt/org-github` at 4caefd7 (evaluator logged the same pack
 Found live, not in the forensic: the 8 JSON packs were never evaluated in production (the runner only calls `pipeline.py evaluate`); the verdicts file held 57 lines for 3 distinct verdicts; `pack_hash` covers Sigma rules and `deploy/bindings.json` only, so packs have no drift identity; the five-bot review legs fail independently of the Muse quota (MILESTONE-AUDIT G11).
 
 Open: O6 re-review (now also .github #65 and detections #10, #11), O1, O3, O4, the Sandchest App click, and the owner-gated VPS installs (producers, new evaluator runner, dead-man, second harness re-pin).
+
+
+## Run 9 (2026-12-21): forensic fixes, quality gate, corpus expansion
+
+Owner instruction for this run: merge via PR on green CI, Muse review skipped. Independent
+agent reviews (11 reviewers over the exception-merged heads) are the review of record
+(HITL-LOG R9-1); Muse 5/5 re-review of #60-#66 and detections #8-#13 remains owed (G10).
+
+This PR (.github): fail-closed harness hardening (per-event isolation, NUMERIC comparisons,
+parsed-tree ReDoS guard, pack_hash now covers packs and pack-bindings - one recorded hash
+break, G13 closed); policy guards parse YAML instead of lines (flow style, anchors and
+block-scalar bypasses closed); composite actions shell-free where config was interpolated;
+producers trust kernel journal fields, not SYSLOG_IDENTIFIER, with overflow events;
+webhook receiver plus journald/GitHub Actions producers; dead-man checks per-source inbox
+freshness with one issue per failing check; soak report publisher (the evidence
+`promote-check` now requires); canary; deploy/promote workflows re-prove the tree they push
+and refuse demote-by-edit; hash-locked toolchains (`requirements.in` + compiled
+`requirements.txt` for the detection pipeline and `tools/quality`); ruff + mypy gate in
+Validate (`pyproject.toml`, 0 findings); duplicated test copy removed (it shadowed 120+
+tests that never ran).
+
+Detections PR: 6 new Sigma rules (SSH accepted-login from unlisted source, docker privileged
+run, audit-watched persistence write, out-of-tree kernel module, unbaselined systemd unit,
+reverse-shell/exfil command line) and 11 new packs (GitHub webhook admin-event family plus
+workflow-file-pushed, deploy-key, publicized, self-hosted runner; stack queue actor mismatch
+and unbaselined workflow run); pack_runner absent-field-under-negation semantics fixed
+(absent field never satisfies any clause, including negated ones); bindings for all 21 packs;
+coverage layer regenerated. All six harness stages and pack validate/run green locally and
+in CI; evaluator smoke on a scratch inbox fired the SSH burst pack once and deduped the rerun.
+
+Not done, not claimed: VPS installs of producers/evaluator/dead-man/soak/canary/webhook
+(G12, owner-gated; runbooks in `tools/detection-pipeline/deploy/` and detections
+`ops/vps/README.md`), so the live inbox is still the frozen sample and no pack is yet
+evaluated in production; promotion of any binding out of shadow (needs soak evidence from
+the publisher once installed); Muse 5/5 re-review (G10/O6); Sandchest GitHub App click
+(SPE-47685); automation App identity (U10 design only); milestone complete/cleanup held.
