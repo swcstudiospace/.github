@@ -252,6 +252,11 @@ class ActionsTests(TmpCase):
         self.assertEqual(event["event_id"], "actions:swcstudiospace/.github:7:2")
         self.assertEqual(event["timestamp"], "2026-12-19T16:25:10.000000Z")
 
+    def test_null_branch_is_omitted_from_event_and_message(self):
+        event = actions.convert({**self.RUN, "headBranch": None}, "swcstudiospace/.github")
+        self.assertNotIn("branch", event)
+        self.assertEqual(event["message"], "Muse Review failure on swcstudiospace/.github")
+
     def test_unfinished_and_undated_runs_are_not_events(self):
         self.assertIsNone(actions.convert({**self.RUN, "status": "in_progress", "conclusion": ""}, "o/r"))
         self.assertIsNone(actions.convert({**self.RUN, "updatedAt": "never"}, "o/r"))

@@ -22,6 +22,7 @@ testable without systemd, a network or a disk.
 """
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -135,7 +136,7 @@ def fetch_health(url):
             return response.status, response.read(4096).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, ""
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
         return 0, str(exc)
 
 

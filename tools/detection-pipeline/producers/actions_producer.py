@@ -35,6 +35,7 @@ def convert(run, repo):
     org, _, name = repo.partition("/")
     workflow = run.get("workflowName") or run.get("name") or "unknown"
     branch = run.get("headBranch")
+    message = f"{workflow} {run['conclusion']} on {repo}@{branch}" if branch else f"{workflow} {run['conclusion']} on {repo}"
     event = {
         "timestamp": inbox_mod.iso(stamp),
         "event_id": f"actions:{repo}:{run['databaseId']}:{run.get('attempt') or 1}",
@@ -49,7 +50,7 @@ def convert(run, repo):
         "trigger": run.get("event"),
         "run_id": run["databaseId"],
         "run_url": run.get("url"),
-        "message": f"{workflow} {run['conclusion']} on {repo}@{branch}",
+        "message": message,
     }
     return {key: value for key, value in event.items() if value is not None}
 

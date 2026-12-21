@@ -1,6 +1,7 @@
 """Tests for tools/detection-pipeline/deadman.py (stdlib unittest only)."""
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -160,6 +161,17 @@ class MainTests(unittest.TestCase):
                 self.assertIn("OK  verdicts", out)
                 self.assertIn("baseline", out)
                 self.assertEqual(json.loads((self.dir / "state.json").read_text())["verdict_lines"], 3)
+
+
+    def test_sandchest_incomplete_read_is_a_fail_not_a_crash(self):
+        with mock.patch.object(D.urllib.request, "urlopen",
+                               side_effect=http.client.IncompleteRead(b"{}", 10)):
+            rc, out = self.run_main(show(10), ["--disk-max-percent", "101",
+                                              "--sandchest-url", "https://example.invalid/health"])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL sandchest", out)
+        status = json.loads((self.dir / "status.json").read_text())
+        self.assertFalse(status["checks"]["sandchest"]["ok"])
 
 
 class AtomicWriteTests(unittest.TestCase):
