@@ -149,6 +149,22 @@ jobs:
           SESSION: ${{ github.token }}
 """
 
+FORK_ONLY_TOKEN_SUBSTRING_KEY = """name: ok
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MY_GITHUB_TOKEN_BACKUP_URL: https://example.invalid/backup
+    steps:
+      - run: echo hello
+"""
+
 FORK_ONLY_GH_AUTH = """name: bad
 on:
   pull_request:
@@ -223,6 +239,10 @@ class HardeningGuardTests(unittest.TestCase):
                 p = run_guard({"bad.yml": body})
                 self.assertEqual(p.returncode, 1, p.stdout)
                 self.assertIn("fork PRs but uses", p.stdout)
+
+    def test_fork_only_token_substring_key_name_stays_inert(self):
+        p = run_guard({"ok.yml": FORK_ONLY_TOKEN_SUBSTRING_KEY})
+        self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_second_over_cap_timeout_fails(self):
         p = run_guard({"bad.yml": OVER_CAP_SECOND})

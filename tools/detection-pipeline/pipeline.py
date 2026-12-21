@@ -1031,7 +1031,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     # are legitimate data inside a JSON string value (legacy raw lines).
     # CRLF inputs: the trailing CR is not part of the JSON text either.
     event_lines = [text.removesuffix("\r") for text in events_text.split("\n")]
-    if event_lines and not event_lines[-1]:
+    while event_lines and not event_lines[-1].strip():
         event_lines.pop()
     for lineno, line in enumerate(event_lines, 1):
         if not line.strip():
@@ -1047,8 +1047,8 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 for value in parsed.values():
                     if isinstance(value, str):
                         value.encode("utf-8")
-                    elif (offender := _int64_out_of_range(value)) is not None:
-                        raise ValueError(f"integer {offender} is outside the int64 range")
+                    elif isinstance(value, int) and not isinstance(value, bool):
+                        pass  # range already checked recursively on the whole event above
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback

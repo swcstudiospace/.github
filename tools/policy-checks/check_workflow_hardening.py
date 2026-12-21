@@ -61,11 +61,11 @@ SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))", re.I)
 # Token *expansion* in a run script, or a token-named env key with a value: the two
 # scoped shapes a fork-only job must not carry. Bare mentions of the words in
 # prose (echo "GH_TOKEN is required") are not flagged.
-TOKEN_ENV_KEY_RE = re.compile(r"gh_token|github_token", re.I)
+TOKEN_ENV_KEY_RE = re.compile(r"gh_token|github_token", re.I)  # used with fullmatch: exact keys only
 RUN_TOKEN_RE = re.compile(
     r"\$[{]?(?:GH_TOKEN|GITHUB_TOKEN)\b|\$\{\{\s*(?:secrets\.|github\.token)|\bgh\s+auth\s+token\b"
-    r"|\bprintenv\b|\bdeclare\s+-x\b|\bcompgen\s+-e\b|\bexport\s+-p\b", re.I)
-FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth)\b", re.I)
+    r"|\bprintenv\b|\bdeclare\s+-x\b|\bcompgen\s+-e\b|\bexport\s+-p\b|\$\{!", re.I)
+FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth|api)\b", re.I)
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
 # What a job-level `if:` means for one pull_request* event.
@@ -272,7 +272,7 @@ def is_inert(job: dict[Any, Any], workflow_env: dict[Any, Any] | None = None) ->
     env_maps += [step.get("env") for step in steps if isinstance(step, dict)]
     for env_map in env_maps:
         if isinstance(env_map, dict) and any(
-            TOKEN_ENV_KEY_RE.search(str(key)) and str(value).strip()
+            TOKEN_ENV_KEY_RE.fullmatch(str(key)) and str(value).strip()
             for key, value in env_map.items()
         ):
             return False
