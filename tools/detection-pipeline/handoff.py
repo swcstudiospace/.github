@@ -208,16 +208,27 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
     if limit is not None and size > limit:
         raise Refused(f"{what}: larger than {limit} bytes")
-    loader = loader_cls(source)
+    loader = None
     try:
+        loader = loader_cls(source)
         return loader.get_single_data()
     except Refused:
         raise
     except yaml.YAMLError as exc:
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        with contextlib.suppress(Exception):
-            loader.dispose()
+        if loader is not None:
+            with contextlib.suppress(Exception):
+                loader.dispose()
+
+
+_CORPUS_ID_RE = re.compile(
+    rb"(?m)^[ \t]*id\s*:\s*['\"]?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})['\"]?")
+
+
+def _scan_corpus_ids(text: bytes) -> set[str]:
+    """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
+    return {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
 
 
 def corpus_rule_ids(repo: Path) -> set[str]:
@@ -225,28 +236,33 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
     Existing rules predate the strict drafted-rule loader: they may use
     merge keys or duplicate keys (read last-key-wins, as always), so one
-    legacy file must not refuse every new draft. The same leniency covers
-    a legacy file that is oversized, unreadable or malformed YAML: skip
-    that one file (with a warning) instead of bricking every admission on
-    pre-existing corpus data.
+    legacy file must not refuse every new draft. An oversized or malformed
+    legacy file is likewise skipped for parsing (with a warning), but its
+    id must not silently drop out of the duplicate check: a bounded scan
+    of the bytes already read recovers any UUID-shaped `id:` so a padded
+    or corrupted existing rule still refuses a re-admission of its id.
+    A file that cannot be read at all cannot be scanned, so it refuses
+    explicitly rather than failing open.
     """
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
         try:
             with path.open("rb") as handle:
                 text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
-            if len(text) > MAX_CORPUS_RULE_BYTES:
-                print(f"warning: skipping oversized corpus rule {path} "
-                      f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
-                continue
         except OSError as exc:
-            print(f"warning: skipping unreadable corpus rule {path} ({exc})")
+            raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                          "cannot verify rule-id uniqueness") from exc
+        if len(text) > MAX_CORPUS_RULE_BYTES:
+            print(f"warning: skipping oversized corpus rule {path} "
+                  f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+            ids.update(_scan_corpus_ids(text))
             continue
         try:
             data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
         except Refused as exc:
             print(f"warning: skipping malformed corpus rule {path} ({exc})")
+            ids.update(_scan_corpus_ids(text))
             continue
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
@@ -280,9 +296,31 @@ def check_rule(raw: bytes, existing_ids: set[str]) -> str:
     return rule_id
 
 
-def with_shadow_binding(repo: Path, rule_id: str) -> bytes:
-    """HEAD's bindings file with one shadow binding for `rule_id` appended."""
-    doc = json.loads(git(repo, "show", f"HEAD:{BINDINGS}"))
+def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None) -> bytes:
+    """HEAD's bindings file with one shadow binding for `rule_id` appended.
+
+    `existing` is the bounded, no-follow snapshot from
+    _read_existing_bindings: when given, the new content is generated from
+    that snapshot alone, so the snapshot protections cover the read used
+    to build it. Without a snapshot (working-tree file missing), HEAD's
+    blob is size-checked before it is loaded.
+    """
+    if existing is not None:
+        raw = existing
+    else:
+        try:
+            size = int(git(repo, "cat-file", "-s", f"HEAD:{BINDINGS}").strip())
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
+        if size > MAX_BINDINGS_BYTES:
+            raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
+        raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Refused(f"{BINDINGS}: not valid JSON ({exc})") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("bindings"), list):
+        raise Refused(f"{BINDINGS}: not a bindings object")
     if any(isinstance(b, dict) and b.get("id") == rule_id for b in doc["bindings"]):
         raise Refused("a binding for the draft rule id already exists")
     doc["bindings"].append(
@@ -389,6 +427,12 @@ def _open_new_file(parent_fd: int, name: str):
         return os.fdopen(fd, "wb")
     except BaseException:
         os.close(fd)
+        # The exclusive create already made the (empty) file; remove it so
+        # a fdopen failure does not leave a partial admission that blocks
+        # retry. We created it, so unlinking by name under the pinned
+        # parent fd cannot remove another writer's file.
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=parent_fd)
         raise
 
 
@@ -410,11 +454,16 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
         os.close(parent_fd)
 
 
-def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path]) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path],
+                        replaced: list[bool] | None = None) -> None:
     """Write `path` via a same-directory temp file + replace, under a pinned fd.
 
     A failure partway leaves the previous file intact (the temp is dropped);
-    the destination itself must not be a symlink.
+    the destination itself must not be a symlink. On a completed replace,
+    `replaced` (when given) gains True immediately -- before the finally
+    clause's close -- so a post-replace failure is still recorded as a
+    completed write that rollback must undo, not inferred from a clean
+    return that such a failure would prevent.
     """
     parent_fd = _parent_dir_fd(path.parent, created_dirs, root)
     tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -441,6 +490,8 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         if _dest_is_symlink():
             raise Refused(f"{path.name}: is a symlink")
         os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        if replaced is not None:
+            replaced.append(True)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name, dir_fd=parent_fd)
@@ -592,16 +643,17 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             raise Refused(f"fixture {rel} is not valid JSON ({exc})") from exc
         if not isinstance(event, dict):
             raise Refused(f"fixture {rel} is not a JSON object")
-    bindings = with_shadow_binding(repo, rule_id)
-
     paths = sorted([*staged, BINDINGS])
     written: list[Path] = []
     created_dirs: list[Path] = []
     bindings_path = repo / BINDINGS
-    # Pinned-fd, symlink-free, bounded snapshot (see _read_existing_bindings):
-    # distinguishes missing from unreadable-existing and never sizes an
-    # attacker-swapped target into memory unbounded.
+    # Pinned-fd, symlink-free, bounded snapshot (see _read_existing_bindings)
+    # BEFORE generating the new bindings, so its protections cover the read
+    # used to build them: distinguishes missing from unreadable-existing
+    # and never sizes an attacker-swapped target into memory unbounded.
     bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
+    bindings = with_shadow_binding(repo, rule_id, original_bindings)
+    bindings_replaced: list[bool] = []
     bindings_written = False
     try:
         for rel, data in staged.items():
@@ -614,18 +666,24 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
         try:
-            _atomic_write_bytes(bindings_path, bindings, repo, created_dirs)
+            _atomic_write_bytes(bindings_path, bindings, repo, created_dirs, bindings_replaced)
         except Refused:
             raise
         except OSError as exc:
             raise Refused(f"could not write {BINDINGS} ({exc})") from exc
         # Only a completed replace needs rollback; a failed atomic write
-        # already left the previous file (or its absence) intact.
-        bindings_written = True
+        # already left the previous file (or its absence) intact. Recorded
+        # inside _atomic_write_bytes, so a post-replace close failure that
+        # raises out of it still counts as written (checked in except).
+        bindings_written = bool(bindings_replaced)
         require_exact_changes(repo, paths)
     except BaseException:
         # A failure halfway must not leave a partial admission behind.
-        _rollback(written, created_dirs, repo)
+        # Restore/unlink bindings FIRST: a just-created deploy/ still holds
+        # the new bindings.json, so rolling back directories first would
+        # rmdir-fail ENOTEMPTY and then leave the empty deploy/ behind.
+        if bindings_replaced:
+            bindings_written = True
         if bindings_written:
             try:
                 if bindings_existed and original_bindings is not None:
@@ -636,6 +694,7 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                     print(f"warning: could not restore {BINDINGS} (original unreadable)")
             except Exception as exc:  # atomic restore leaves the old file intact on failure
                 print(f"warning: could not restore {BINDINGS} ({exc})")
+        _rollback(written, created_dirs, repo)
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
             "summary": clean(verdict.get("summary"))}
@@ -778,11 +837,21 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+    def _finite_number(value: object) -> bool:
+        # A JSON integer with hundreds of digits is a Python int too large
+        # for float conversion: math.isfinite raises OverflowError on it.
+        # Ints are finite as-is (comparisons with floats stay exact), so
+        # only floats need the isfinite check.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if isinstance(value, int):
+            return True
+        return math.isfinite(value)
+
+    if not _finite_number(threshold):
         raise Refused("threshold must be a finite number")
     def _numeric(entry: dict, field: str) -> bool:
-        value = entry.get(field)
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return _finite_number(entry.get(field))
 
     for entry in clusters:
         # alerts/false_positive drive eligibility and must be present. The

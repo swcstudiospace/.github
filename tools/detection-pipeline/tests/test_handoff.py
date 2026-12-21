@@ -406,6 +406,111 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._load_yaml("é" * 10, H.yaml.SafeLoader, "draft rule", limit=15)
 
+    def test_fdopen_failure_leaves_no_file_and_retry_succeeds(self):
+        # F-48: exclusive create then fdopen failure must not leave the
+        # empty file behind (which would block retry as "already exists").
+        import os
+        import unittest.mock as mock
+
+        def bad_fdopen(fd, mode="r", *args, **kwargs):
+            raise OSError("no fdopen")
+
+        dest = self.repo / "new-file.txt"
+        with mock.patch.object(os, "fdopen", bad_fdopen):
+            with self.assertRaises(OSError):
+                H._write_new_file(dest, b"x", self.repo, [], [])
+        self.assertFalse(dest.exists())
+        H._write_new_file(dest, b"x", self.repo, [], [])
+        self.assertEqual(dest.read_bytes(), b"x")
+
+    def test_post_replace_close_failure_still_restores_bindings(self):
+        # F-49: replace completed inside _atomic_write_bytes, then the
+        # finally-close raises; bindings must still be restored.
+        import os
+        import unittest.mock as mock
+
+        real_replace, real_close = os.replace, os.close
+        pending = {"fail": False}
+
+        def flaky_replace(src, dst, *args, **kwargs):
+            result = real_replace(src, dst, *args, **kwargs)
+            if str(dst) == "bindings.json":
+                pending["fail"] = True
+            return result
+
+        def flaky_close(fd):
+            if pending["fail"]:
+                pending["fail"] = False
+                raise OSError("close failed")
+            return real_close(fd)
+
+        original = (self.repo / "deploy/bindings.json").read_bytes()
+        with mock.patch.object(os, "replace", flaky_replace), \
+                mock.patch.object(os, "close", flaky_close):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.changed(), [])
+        self.assertEqual((self.repo / "deploy/bindings.json").read_bytes(), original)
+
+    def test_oversized_corpus_rule_bearing_the_draft_id_is_refused(self):
+        # F-50: bounded id scan over an oversized legacy file.
+        self.write("work/rules/linux/huge.yml",
+                   f"id: {RULE_ID}\n# " + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "huge dup")
+        self.assertRefused("already exists in the corpus")
+
+    def test_malformed_corpus_rule_bearing_the_draft_id_is_refused(self):
+        # F-50: bounded id scan over a malformed legacy file.
+        self.write("work/rules/linux/bad.yml", f"id: {RULE_ID}\na: [unclosed\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "bad dup")
+        self.assertRefused("already exists in the corpus")
+
+    def test_unreadable_corpus_rule_refuses_instead_of_failing_open(self):
+        # F-50: a directory named *.yml cannot be read or scanned.
+        (self.repo / "rules/linux/unreadable.yml").mkdir()
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot verify rule-id uniqueness", out)
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
+
+    def test_oversized_bindings_refused_by_snapshot_before_generation(self):
+        # F-51: snapshot bounds the read that generates new bindings.
+        import unittest.mock as mock
+
+        with mock.patch.object(H, "MAX_BINDINGS_BYTES", 10):
+            self.assertRefused("larger than 10 bytes")
+
+    def test_failed_admission_removes_a_newly_created_deploy_dir(self):
+        # F-52: bindings restore/unlink runs before directory rollback.
+        self.write("work/.gitignore", "tests/\n")
+        (self.repo / "deploy/bindings.json").unlink()
+        (self.repo / "deploy").rmdir()
+        self.git("add", "work/.gitignore" if False else ".gitignore")
+        self.git("commit", "-q", "-m", "ignore tests")
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("could not remove directory", out)
+        self.assertFalse((self.repo / "deploy").exists())
+
+    def test_huge_int_cluster_counts_do_not_overflow(self):
+        # F-53: hundreds-of-digits JSON ints are finite-countable, no crash.
+        huge = "9" * 400
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
+        body = H.build_tune_report(path, None, 10 ** 400)
+        self.assertIn(huge, body)
+
+    def test_load_yaml_loader_init_failure_becomes_refused(self):
+        # F-54: construction inside try; YAMLError -> Refused.
+        class BadLoader(H.yaml.SafeLoader):
+            def __init__(self, stream):
+                raise H.yaml.YAMLError("bad encoding")
+
+        with self.assertRaises(H.Refused):
+            H._load_yaml(b"a: 1", BadLoader, "draft rule")
+
     def test_open_new_file_closes_fd_when_fdopen_fails(self):
         # F-44: no fd leak on the fdopen error path.
         import os
