@@ -55,8 +55,8 @@ jobs:
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${ job.workflow_repository }
-          ref: ${ job.workflow_sha }
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .org-ci
           persist-credentials: false
 
@@ -190,8 +190,8 @@ jobs:
       - name: Checkout org CI home (for the admission tool)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${ job.workflow_repository }
-          ref: ${ job.workflow_sha }
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .org-ci
           persist-credentials: false
 

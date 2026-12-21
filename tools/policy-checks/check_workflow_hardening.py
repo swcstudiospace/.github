@@ -273,15 +273,30 @@ def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str]) -> 
     return []
 
 
+# A GitHub context written with one brace is a literal string, not an expression
+# (found live: six `${ job.workflow_sha }` checkouts in the detection workflows,
+# silently checking out a repository/ref of that literal name). Shell's own
+# ${VAR} is unaffected: shell names contain no dot or space.
+SINGLE_BRACE_EXPR = re.compile(
+    r"\$\{\s*(?:job|steps|inputs|github|secrets|vars|matrix|needs|strategy|runner|env)\."
+)
+
+
 def check_file(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
     try:
-        documents, duplicates = load_documents(path.read_text(encoding="utf-8"))
+        documents, duplicates = load_documents(text)
     except (yaml.YAMLError, ValueError) as exc:
         return [f"does not parse as YAML: {' '.join(str(exc).split())}"]
     if len(documents) != 1 or not isinstance(documents[0], dict):
         return ["is not a single YAML mapping document"]
     workflow = documents[0]
     violations = [f"duplicate key {key}" for key in duplicates]
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if SINGLE_BRACE_EXPR.search(line):
+            violations.append(
+                f"line {lineno}: single-brace GitHub context is a literal string, not an expression"
+            )
 
     permissions = workflow.get("permissions")
     if permissions == "write-all":

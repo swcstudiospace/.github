@@ -68,8 +68,14 @@ def clean(value: object, limit: int = 600) -> str:
     One line and bounded; no mention, HTML, heading or issue reference
     (`Closes #12` would close an issue on merge), link, image or autolink.
     """
-    text = re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
-    for raw, inert in (("@", "@\u200b"), ("<", "&lt;"), ("#", "#\u200b"),
+    # Strip C0 controls except whitespace (collapsed next), DEL, zero-width and
+    # bidi controls, which would otherwise survive into the rendered body.
+    text = re.sub(r"[\x00-\x08\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]",
+                  "", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()[:limit]
+    # `&` first: the entities introduced below must not be escaped themselves, and
+    # a model-supplied `&#64;` must not decode back into an `@` mention.
+    for raw, inert in (("&", "&amp;"), ("@", "@\u200b"), ("<", "&lt;"), ("#", "#\u200b"),
                        ("[", "&#91;"), ("://", ":\u200b//")):
         text = text.replace(raw, inert)
     return text

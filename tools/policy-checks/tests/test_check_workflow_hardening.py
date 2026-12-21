@@ -140,6 +140,20 @@ class HardeningGuardTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("999", p.stdout)
 
+    def test_single_brace_expression_fails_and_double_brace_passes(self):
+        head = (
+            "name: t\non:\n  workflow_dispatch:\npermissions:\n  contents: read\n"
+            "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n"
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "        with:\n"
+        )
+        bad = run_guard({"bad.yml": head + "          ref: ${ job.workflow_sha }\n"})
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("single-brace", bad.stdout)
+        good = run_guard({"ok.yml": head + "          ref: ${{ job.workflow_sha }}\n"
+                          "      - run: echo ${HOME} ${{ github.sha }}\n"})
+        self.assertEqual(good.returncode, 0, good.stdout)
+
 
 PERMS = "permissions:\n  contents: read\n"
 TOP = "name: t\n" + PERMS

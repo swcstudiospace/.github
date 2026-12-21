@@ -131,6 +131,12 @@ class AuthorTests(Case):
         summary = json.loads((self.tmp / "admitted.json").read_text())["summary"]
         self.assertEqual(summary, "ping @\u200bowner &lt;img src=x> Closes #\u200b12 &#91;x](https:\u200b//e.vil)")
 
+    def test_summary_escapes_ampersand_first_and_strips_controls(self):
+        self.stage(summary="a &amp; b&#64;c\x00\x1b<tag\u202e done")
+        self.assertEqual(self.admit()[0], 0)
+        summary = json.loads((self.tmp / "admitted.json").read_text())["summary"]
+        self.assertEqual(summary, "a &amp;amp; b&amp;#\u200b64;c&lt;tag done")
+
     def test_refuses_a_stem_that_escapes_the_rules_tree(self):
         for stem in ("../../.github/x", "Evil", "", "a/b", "-x", "a" * 65):
             with self.subTest(stem=stem):
