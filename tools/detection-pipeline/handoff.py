@@ -643,8 +643,23 @@ _PARTIAL_UUID = (
     rb"[0-9a-f]{1,8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}"
     rb"(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?"
 )
-_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_UUID + rb"\s*", re.I)
-_PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_UUID + rb"\s*\Z", re.I)
+# F-134: a partial escaped payload (the \x/\u/\U forms _HEXCH/_HYPH accept,
+# possibly cut inside an escape) straddling a chunk boundary, segment-wise
+# like _PARTIAL_UUID, so _next_overlap retains the unmatched `id:` prefix.
+_HEX_ESC_TAIL = rb"\\(?:x[0-9a-f]?|u[0-9a-f]{0,3}|U[0-9a-f]{0,7}|[0-9a-f])?"
+_HYPH_PREFIX = (rb"(?:-|\\(?:x(?:2d?)?|u(?:0(?:0(?:2d?)?)?)?"
+                rb"|U(?:0(?:0(?:0(?:0(?:0(?:0(?:2d?)?)?)?)?)?)?)?|-)?)")
+_P1 = _HEXCH + rb"{0,7}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
+_P2 = _HEXCH + rb"{0,3}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
+_P4 = _HEXCH + rb"{0,11}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
+_L4 = rb"(?:" + _HYPH_PREFIX + rb"|" + _HYPH + rb"(?:" + _P4 + rb")?)"
+_L3 = rb"(?:" + _P2 + rb"|" + _HEXCH + rb"{4}" + _L4 + rb")"
+_L2 = (rb"(?:" + _HYPH_PREFIX + rb"|" + _HYPH +
+       rb"(?:(?:" + _P2 + rb"|" + _HEXCH + rb"{4}" + _L3 + rb"))?)")
+_PARTIAL_UUID_PAYLOAD = rb"(?:" + _P1 + rb"|" + _HEXCH + rb"{8}" + _L2 + rb")"
+_PARTIAL_ANY_UUID = rb"(?:" + _PARTIAL_UUID + rb"|" + _PARTIAL_UUID_PAYLOAD + rb")"
+_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
+_PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_ANY_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
 
 
@@ -1220,6 +1235,10 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
         # quoted scalar on the first line, so a comma/brace inside
         # quotes does not truncate a borrowed UUID in.
         end = len(first)
+        # F-133: in block context (flow_depth 0) `,`/closers are plain-scalar
+        # text, not delimiters; only an enclosing flow collection ends here.
+        _known_depth = flow_depth if flow_depth is not None \
+            else _flow_depth_before(text, anchor_start)
         depth = 0  # F-138: commas/closers inside nested flow do not end the span
         active_quote: bytes | None = None
         i = 0
@@ -1245,11 +1264,12 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
             if ch in (b"[", b"{"):
                 depth += 1
             elif ch in (b"]", b"}"):
-                if depth == 0:
+                if depth == 0 and _known_depth > 0:
                     end = i
                     break
-                depth -= 1
-            elif ch == b"," and depth == 0:
+                if depth > 0:
+                    depth -= 1
+            elif ch == b"," and depth == 0 and _known_depth > 0:
                 end = i
                 break
             if ch == b" " and first[i:i + 2] == b" #":
@@ -1898,13 +1918,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         try:
                             ids.update(_scan_corpus_ids(buf))
                         except _AnchorCapRefused as exc:
-                            # F-120: salvage direct ids found before the
-                            # cap and keep chunk-scanning; the chunked
-                            # collect/resolve path may still find aliased
-                            # ids, and later chunks may be under the cap.
+                            # F-120/F-135: salvage direct ids found before the
+                            # cap and keep chunk-scanning (do not set
+                            # _scan_failed: later chunks may be under the cap
+                            # and may hold direct/aliased ids); the chunked
+                            # collect/resolve path may still find aliased ids.
                             ids.update(getattr(exc, "partial_ids", set()) or set())
-                            _scan_failed[0] = True
-                            print(f"warning: skipping oversized corpus rule {path} ({exc})")
+                            print(f"warning: oversized corpus rule {path} chunk anchor cap ({exc}); continuing scan")
                         except Refused as exc:
                             ids.update(getattr(exc, "partial_ids", set()) or set())
                             _scan_failed_warn(exc)
@@ -1915,8 +1935,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         try:
                             return _next_overlap(buf)
                         except Refused as exc:
-                            _scan_failed_warn(exc)
-                            return b""
+                            # F-135: fall back to the plain tail so later
+                            # chunks are still scanned for direct/aliased ids
+                            # instead of abandoning the oversized file.
+                            print(f"warning: oversized corpus rule {path} overlap cap ({exc}); continuing scan")
+                            return buf[-_SCAN_OVERLAP:]
 
                     def _try_collect(buf: bytes) -> None:
                         if _scan_failed[0]:

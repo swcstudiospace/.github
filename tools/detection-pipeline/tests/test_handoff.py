@@ -881,6 +881,34 @@ class AuthorTests(Case):
         self.assertTrue(H._suffix_is_filler_or_partial(
             b" " * 1000 + RULE_ID[:10].encode() + b" \n"))
 
+    def test_round_next_f133_f134_f135(self):
+        # F-133: block-context plain scalar keeps comma/closer text; flow
+        # context still ends the anchored scalar at the separator.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a foo, {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a foo] {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: [&a foo, {RULE_ID}]\nid: *a\n".encode()), set())
+        # F-134: escaped partial payloads (incl. cut inside an escape and
+        # at an escaped hyphen) retain the unmatched `id:` prefix.
+        esc = b"".join(b"\\x%02x" % c for c in RULE_ID[:10].encode())
+        for suffix in (b" " * 300 + esc, b" " * 300 + esc + b"\\x",
+                       b" " * 300 + esc + b"\\",
+                       b" " * 300 + RULE_ID[:8].encode() + b"\\x2"):
+            self.assertTrue(H._suffix_is_filler_or_partial(suffix), suffix[:40])
+            self.assertTrue(H._next_overlap(b"id:" + suffix).startswith(b"id:"))
+        # F-135: first chunk trips the distinct-anchor cap; a direct id in
+        # a later chunk of the oversized file is still found.
+        other = "12345678-1234-4234-8234-123456789012"
+        content = (f"id: {RULE_ID}\n".encode()
+                   + b"".join(f"x{i}: &a{i} v\n".encode() for i in range(25_000))
+                   + b"# " + b"x" * 700_000 + b"\n"
+                   + f"id: {other}\n".encode())
+        self.assertGreater(len(content), H.MAX_CORPUS_RULE_BYTES)
+        self.write("work/rules/linux/huge135.yml", content.decode())
+        self.assertIn(other, H.corpus_rule_ids(self.repo))
+
     def test_round6_f121_f122_f123(self):
         import base64
         # F-123: uppercase \X hex escapes decode in a quoted payload/key.
