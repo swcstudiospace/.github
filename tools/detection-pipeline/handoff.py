@@ -289,12 +289,14 @@ class _BoundedLoader(yaml.SafeLoader):
             stack.append((node, True))
             for child in _children(node):
                 stack.append((child, False))
-        # F-121: no encounter-total refusal. PyYAML caches the constructed
-        # object per distinct node, so construction is linear in distinct
-        # nodes; charging encounters[child] per occurrence refused legit
-        # shared DAGs (30x shared subtree) whose encounter total passed
-        # MAX_ALIAS_ENCOUNTERS while distinct stayed tiny. Distinct-node
-        # budget above and recursive-alias refusal still bound the work.
+        # F-105: enforce the encounter ceiling analytically. PyYAML's
+        # per-node cache does not bound flattening/deep construction by
+        # callers, so an exponential-encounter DAG must refuse here even
+        # when its distinct-node count is tiny.
+        if encounters.get(id(root_node), 1) > MAX_ALIAS_ENCOUNTERS:
+            raise _ExpansionRefused(
+                f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
+                "(alias expansion); refusing to construct it")
         self._flat_pairs_used = _flat_total[0]
         return distinct, pending
 
@@ -457,15 +459,27 @@ class _UniqueKeyLoader(_BoundedLoader):
                 stack.extend(node.value)
 
     def _budget_snapshot(self):
-        # F-96: snapshot constructed_objects too; PyYAML caches deferred
-        # subtrees during a failed super() call, and restoring only the
-        # budget would let a retry deliver that cached object for free.
+        # F-96/F-106: snapshot constructed_objects by *content copy* too;
+        # PyYAML caches partially-built containers and mutates them in
+        # place, so restoring the dict alone would leave a mutated shared
+        # object a retry could return for free.
+        _objs = {}
+        for _k, _v in getattr(self, "constructed_objects", {}).items():
+            if isinstance(_v, dict):
+                _copy = dict(_v)
+            elif isinstance(_v, list):
+                _copy = list(_v)
+            elif isinstance(_v, (set, frozenset)):
+                _copy = set(_v)
+            else:
+                _copy = _v
+            _objs[_k] = (_v, _copy)
         return (getattr(self, "_expanded_budget_used", 0),
                 set(getattr(self, "_construction_pending", set())),
                 set(getattr(self, "_expanded_checked_roots", {})),
                 set(getattr(self, "_checked_nodes", {})),
                 getattr(self, "_flat_pairs_used", 0),
-                dict(getattr(self, "constructed_objects", {})))
+                _objs)
 
     def _restore_after_failure(self, root_node, snapshot) -> None:
         # F-117: roll back only this call's budget charge and discard only
@@ -483,7 +497,19 @@ class _UniqueKeyLoader(_BoundedLoader):
         if _constructed is not None:
             for _k in [k for k in _constructed if k not in constructed_before]:
                 del _constructed[_k]
-            _constructed.update(constructed_before)
+            for _k, (_obj, _copy) in constructed_before.items():
+                # Undo in-place mutations to previously cached containers
+                # (F-106): restore content on the very same object, and
+                # re-cache it if the failed call evicted it.
+                if isinstance(_obj, dict):
+                    _obj.clear()
+                    _obj.update(_copy)
+                elif isinstance(_obj, list):
+                    _obj[:] = _copy
+                elif isinstance(_obj, set):
+                    _obj.clear()
+                    _obj.update(_copy)
+                _constructed[_k] = _obj
         _roots = getattr(self, "_expanded_checked_roots", None)
         if _roots is not None:
             for _nid in [n for n in _roots if n not in roots_before]:
@@ -648,10 +674,15 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     except Refused:
         raise
     except MemoryError as exc:
-        # A draft/corpus input that OOMs construction is still a refused
-        # input (exit 1), not a traceback escaping the exit-code contract.
+        # F-102: OOM during parsing is a refused input; OOM (or any
+        # programming error) during loader *construction* propagates
+        # instead of masking a loader bug as a silent refusal/skip.
+        if not loader_ready:
+            raise
         raise Refused(f"{what} is not valid YAML (out of memory)") from exc
-    except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
+    except (yaml.YAMLError, UnicodeError, ValueError, RecursionError) as exc:
+        # F-102: only expected input errors become Refused. TypeError and
+        # other programming errors from loader code propagate loudly.
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
         if loader is not None and (loader_ready or hasattr(loader, "constructed_objects")
@@ -2119,6 +2150,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 if size_at_open is None:
                     raise Refused(f"corpus rule {path.name}: cannot stat during scan; "
                                   "cannot verify rule-id uniqueness")
+                if stat_at_open is None:  # F-103: identity must be pinned, not partially assumed
+                    raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                  "cannot verify rule-id uniqueness")
                 if _mode_at_open is not None and stat.S_ISREG(_mode_at_open):
                     # Verified regular: O_NONBLOCK (only against a FIFO
                     # swap at open) can make reads return spuriously
@@ -2152,7 +2186,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     if not _chunk:
                         break
                     text += _chunk
-                if stat_at_open is not None and _stat_now() not in (None, stat_at_open):
+                if _stat_now() != stat_at_open:  # F-103: None (fstat failure) never passes
                     raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                   "cannot verify rule-id uniqueness")
                 if len(text) > MAX_CORPUS_RULE_BYTES:
@@ -2186,13 +2220,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         try:
                             ids.update(_scan_corpus_ids(buf))
                         except _AnchorCapRefused as exc:
-                            # F-120/F-135: salvage direct ids found before the
-                            # cap and keep chunk-scanning (do not set
-                            # _scan_failed: later chunks may be under the cap
-                            # and may hold direct/aliased ids); the chunked
-                            # collect/resolve path may still find aliased ids.
+                            # F-104: fail closed. A duplicate alias past the
+                            # cap in this chunk must not be admitted just
+                            # because later chunks scan cleanly.
                             ids.update(getattr(exc, "partial_ids", set()) or set())
-                            print(f"warning: oversized corpus rule {path} chunk anchor cap ({exc}); continuing scan")
+                            _scan_failed_warn(exc)
                         except Refused as exc:
                             ids.update(getattr(exc, "partial_ids", set()) or set())
                             _scan_failed_warn(exc)
@@ -2312,14 +2344,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # Round2 F-101/F-92: an oversized legacy file whose
-                        # scan/overlap/collect caps out (e.g. >100k tiny
-                        # anchors in _next_overlap) warns and skips only
-                        # this file, keeping salvaged direct ids; it must
-                        # not brick every admission.
-                        print(f"warning: skipping oversized corpus rule {path} "
-                              "(incomplete oversized scan; salvaged ids kept)")
-                        continue
+                        # F-103/F-104: an incomplete oversized scan (cap,
+                        # budget, or overlap failure) can hide a duplicate
+                        # id in the unscanned tail -- fail closed instead
+                        # of skipping the file with salvaged ids.
+                        raise Refused(f"corpus rule {path.name}: incomplete oversized scan; "
+                                      "cannot verify rule-id uniqueness")
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -2341,10 +2371,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         if not isinstance(current_size, int):
                             with contextlib.suppress(Exception):
                                 current_size = os.fstat(handle.fileno()).st_size
-                        if isinstance(current_size, int) and current_size != size_at_open:
+                        if not isinstance(current_size, int) or current_size != size_at_open:
                             raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                           "cannot verify rule-id uniqueness")
-                        if stat_at_open is not None and _stat_now() not in (None, stat_at_open):
+                        if _stat_now() != stat_at_open:  # F-103: fstat failure never passes
                             raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                           "cannot verify rule-id uniqueness")
 
@@ -2380,11 +2410,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     try:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
-                        # Round2 F-101/F-92: incomplete resolution on an
-                        # oversized file skips only this file (salvaged
-                        # direct ids already in `ids`), never every draft.
-                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
-                        continue
+                        # F-104: incomplete resolution cannot prove the
+                        # aliased id absent -- fail closed.
+                        raise Refused(f"corpus rule {path.name}: {exc}; "
+                                      "cannot verify rule-id uniqueness") from exc
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2477,9 +2506,10 @@ def check_rule(raw: bytes, existing_ids: set[str]) -> str:
 
 
 _NO_SNAPSHOT = object()
+_SNAPSHOT_REQUIRED = object()  # F-107: omitting `existing` must refuse, not skip the check
 
 
-def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | object = _NO_SNAPSHOT) -> bytes:
+def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | object = _SNAPSHOT_REQUIRED) -> bytes:
     """HEAD's bindings file with one shadow binding for `rule_id` appended.
 
     HEAD is authoritative: the new content is always generated from
@@ -2490,12 +2520,19 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | object = _NO
     rollback, so a pre-modified working-tree file cannot smuggle extra
     bindings into the admission.
     """
-    # F-120: None (or any non-bytes) is not _NO_SNAPSHOT: refuse instead
-    # of silently skipping the HEAD-vs-working-tree comparison below.
-    if existing is None or (existing is not _NO_SNAPSHOT
-                            and not isinstance(existing, bytes)):
+    # F-107/F-120: omitting `existing`, passing None, or any non-bytes
+    # refuses instead of skipping the HEAD-vs-working-tree comparison.
+    # An explicit _NO_SNAPSHOT is only honoured after verifying on disk
+    # (under the pinned parent fd) that the file is genuinely missing;
+    # a present file's bytes are then compared with HEAD like any snapshot.
+    if existing is _SNAPSHOT_REQUIRED or existing is None or (
+            existing is not _NO_SNAPSHOT and not isinstance(existing, bytes)):
         raise Refused(f"{BINDINGS}: a bindings snapshot is required; "
                       "refusing to skip the working-tree check")
+    if existing is _NO_SNAPSHOT:
+        _existed, _data = _read_existing_bindings(repo / BINDINGS, repo)
+        if _existed:
+            existing = _data
     # `existing` is only compared with HEAD below (F-97).
     # One raw-bytes read (F-91), pinned by OID (F-115): resolve
     # HEAD:BINDINGS to its blob OID first, then size-check and read that
@@ -2903,12 +2940,19 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # world/group/execute bits are stripped, new files get 0o600.
             desired_mode = (stat.S_IMODE(dest_info.st_mode) & 0o600) \
                 if dest_info is not None else 0o600  # F-92: never keep world bits
-            if hasattr(os, "fchmod"):
-                try:
-                    os.fchmod(handle.fileno(), desired_mode)
-                except OSError as exc:
-                    print(f"warning: could not set mode on {path.name} ({exc})")
-                    raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
+            if not hasattr(os, "fchmod"):  # F-109: never publish at umask mode
+                raise Refused(f"{path.name}: could not set safe file mode (no fchmod)")
+            try:
+                os.fchmod(handle.fileno(), desired_mode)
+                # F-109: a silently-failing/mocked fchmod must not publish
+                # the temp at a wider-than-desired mode.
+                if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) != desired_mode:
+                    raise Refused(f"{path.name}: could not set safe file mode (verify failed)")
+            except Refused:
+                raise
+            except OSError as exc:
+                print(f"warning: could not set mode on {path.name} ({exc})")
+                raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
             # F-96: write-all loop (a partial buffered write must not
             # silently truncate the temp renamed over the destination).
             view = memoryview(data)
@@ -3079,9 +3123,19 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
     symlink cannot redirect the unlink outside the checkout. Failures are
     warned on stdout, not silently swallowed.
     """
+    # F-108: pin `root` spelling once here; a relative created_dir is
+    # never re-resolved against a possibly-changed cwd (created_dirs are
+    # recorded absolute by _parent_dir_fd_impl) -- warn and skip instead
+    # of rmdir-ing the wrong directory.
+    if root is not None and not root.is_absolute():
+        with contextlib.suppress(Exception):
+            root = Path(os.path.abspath(root))
     for path in written:
         _safe_unlink(path, root)
     for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+        if not directory.is_absolute():
+            print(f"warning: could not remove directory {directory} (not an absolute recorded path)")
+            continue
         if not directory.name or directory.is_symlink():
             continue  # F-106: never rmdir through a symlinked intel/deploy
         try:
@@ -3490,6 +3544,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):  # F-109: refuse, never mask as no-crossing
         raise Refused(f"threshold must be a number, got: {threshold!r}")
+    if isinstance(threshold, float) and not math.isfinite(threshold):  # F-101: nan/inf never compare as legacy >= did
+        raise Refused(f"threshold must be finite, got: {threshold!r}")
     try:
         data = json.loads(clusters_path.read_text())
     except (OSError, ValueError, RecursionError, MemoryError) as exc:  # F-113: deeply nested JSON, unreadable, bad JSON/encoding, huge-int digit limit
@@ -3505,41 +3561,31 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     # exactly as before instead of breaking the report.
     def _count(entry: dict, field: str) -> Any:
         value = entry.get(field, 0)
-        # F-109: booleans are not numeric counts (bool-is-int quirk); like
-        # other non-numeric values they render as 0 and never qualify.
+        # F-110: a present non-numeric (incl. bool) count is a producer
+        # bug: refuse loudly instead of silently rendering 0. A missing
+        # field keeps the legacy 0 default.
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return 0
+            raise Refused(f"cluster {field} must be a number, got: {value!r}")
         return value
 
     def _over_threshold(entry: dict) -> bool:
         false_positive = entry.get("false_positive")
         if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
-            return False  # F-109: True must not cross a threshold of 1
-        # F-122: handle nan/inf once, then compare finite values
-        # exactly (Fraction covers huge-int vs float without relying
-        # on OverflowError, which varies by CPython version).
-        if isinstance(false_positive, float) and math.isnan(false_positive):
-            return False
-        if isinstance(threshold, float) and math.isnan(threshold):
-            return False
-        if isinstance(false_positive, float) and math.isinf(false_positive):
-            if isinstance(threshold, float) and math.isinf(threshold):
-                return false_positive >= threshold
-            return false_positive > 0
-        if isinstance(threshold, float) and math.isinf(threshold):
-            return threshold < 0
-        try:
-            return Fraction(false_positive) >= Fraction(threshold)
-        except (OverflowError, ValueError, TypeError) as exc:
-            raise Refused(f"threshold must be a number, got: {threshold!r}") from exc
+            raise Refused(f"cluster false_positive must be a number, got: {false_positive!r}")
+        # F-101: threshold is guaranteed finite above; non-finite counts
+        # use legacy >= semantics directly (nan>=x False, +inf>=x True,
+        # -inf>=x False) and never reach Fraction(), which raises on them.
+        if isinstance(false_positive, float) and not math.isfinite(false_positive):
+            return false_positive >= threshold
+        return Fraction(false_positive) >= Fraction(threshold)
 
     rows = []
-    skipped = 0  # F-66: surfaced in the footer, not only on stdout
+    skipped = 0
     for entry in clusters:
         if not isinstance(entry, dict):
-            skipped += 1
-            print(f"warning: skipping malformed cluster entry {str(entry)[:80]!r}")
-            continue
+            # F-110: malformed entries refuse instead of silently altering
+            # the report contract with only a footer count.
+            raise Refused(f"cluster entry must be an object, got: {str(entry)[:80]!r}")
         rows.append(entry)
     eligible = {c["rule_id"] for c in rows
                 if isinstance(c.get("rule_id"), str) and _over_threshold(c)}
@@ -3570,7 +3616,9 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         if value is None:
             return "None"
         if not isinstance(value, str):
-            return ""
+            # F-110: refuse instead of silently rendering empty (legacy
+            # rendering was str(rule_id)); producer bugs must surface.
+            raise Refused(f"cluster rule_id must be a string, got: {str(value)[:80]!r}")
         return clean(value).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
 
     lines += [
