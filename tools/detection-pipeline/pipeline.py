@@ -52,6 +52,7 @@ import argparse
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -72,6 +73,22 @@ BARE_TECHNIQUE_TAG = re.compile(r"^(t\d{4}(?:\.\d{3})?)$", re.IGNORECASE)
 # no leading/trailing dot, no consecutive dots, so it can never leave that
 # directory (or collide with the single-file baselines/<product>.json form).
 PRODUCT = re.compile(r"^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$")
+
+
+def _valid_product(product):
+    """A directory-safe product name: PRODUCT shape, lowercase (so case-
+    variant names cannot collide on case-insensitive filesystems), at
+    least two characters, and not ending in .json/.jsonl (which would
+    collide with the single-file baselines/<product>.json form and make
+    e.g. product 'linux.json' read both baselines/linux.json/ and
+    baselines/linux.json.json)."""
+    return bool(
+        isinstance(product, str)
+        and len(product) >= 2
+        and product == product.lower()
+        and not product.lower().endswith((".json", ".jsonl"))
+        and PRODUCT.match(product)
+    )
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_COLUMNS = 1000
 # Reserved column that carries the event's position in the batch. Matching by
@@ -89,6 +106,13 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     one silently, so a rule could carry a benign `detection:` shadowed by a
     different one, or an `id` that differs from what a reviewer read."""
 
+    def construct_document(self, node):
+        # Pre-pass over the pristine node graph (before flatten_mapping
+        # mutates merged sources during construction): every mapping node
+        # is checked exactly once, in its explicit form.
+        _check_unique_keys(self, node)
+        return super().construct_document(node)
+
 
 def _key_fingerprint(loader, key_node):
     """A hashable stand-in for a mapping key without constructing it.
@@ -100,7 +124,8 @@ def _key_fingerprint(loader, key_node):
     keys are fingerprinted structurally from their nodes."""
     if isinstance(key_node, yaml.ScalarNode):
         try:
-            key = loader.construct_object(key_node, deep=False)
+            # deep=True: never cache a partially constructed object.
+            key = loader.construct_object(key_node, deep=True)
             hash(key)
             return ("value", key)
         except Exception:
@@ -119,25 +144,7 @@ def _key_fingerprint(loader, key_node):
     return (type(key_node).__name__, getattr(key_node, "tag", None), repr(getattr(key_node, "value", None)))
 
 
-def _check_unique_keys(loader, node, visited=None):
-    """Reject duplicate keys within one mapping's own explicit pairs.
-
-    Merge sources are checked as mappings in their own right (so a duplicate
-    inside one merged source is still caught), but keys are never compared
-    across different merged sources or against a source's own merged
-    sources: YAML merge precedence defines the winner there (explicit over
-    merged, earlier sequence entries over later ones).
-    """
-    if visited is None:
-        visited = set()
-    # flatten_mapping mutates merged source nodes in place, erasing the
-    # explicit/merged boundary; a node already checked while unflattened
-    # must not be rechecked in that flattened form.
-    checked = loader.__dict__.setdefault("_unique_checked_mapping_nodes", set())
-    if id(node) in checked or id(node) in visited:
-        return
-    visited.add(id(node))
-    checked.add(id(node))
+def _check_mapping_keys(loader, node):
     seen = set()
     for key_node, _ in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
@@ -153,25 +160,57 @@ def _check_unique_keys(loader, node, visited=None):
                 key_node.start_mark,
             )
         seen.add(fingerprint)
-    for key_node, value_node in node.value:
-        if key_node.tag != "tag:yaml.org,2002:merge":
-            continue
-        if isinstance(value_node, yaml.MappingNode):
-            sources = [value_node]
-        elif isinstance(value_node, yaml.SequenceNode):
-            sources = [n for n in value_node.value if isinstance(n, yaml.MappingNode)]
-        else:
-            sources = []
-        for source in sources:
-            _check_unique_keys(loader, source, visited)
+
+
+def _check_unique_keys(loader, node, visited=None):
+    """Reject duplicate keys within one mapping's own explicit pairs.
+
+    Merge sources are checked as mappings in their own right (so a duplicate
+    inside one merged source is still caught), but keys are never compared
+    across different merged sources or against a source's own merged
+    sources: YAML merge precedence defines the winner there (explicit over
+    merged, earlier sequence entries over later ones).
+
+    The whole document node graph is walked ONCE, before any construction
+    (see _UniqueKeyLoader.construct_document): flatten_mapping mutates
+    merged source nodes in place during construction, so checking lazily
+    per-mapping during construction would mark a node checked in one
+    context and skip it (in flattened form) in another, letting an anchored
+    duplicate slip or false-flagging merged keys. `visited` here is the
+    set of node ids already expanded in this pre-pass only.
+    """
+    if visited is None:
+        visited = set()
+    if id(node) in visited:
+        return
+    visited.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        _check_mapping_keys(loader, node)
+        for key_node, value_node in node.value:
+            _check_unique_keys(loader, key_node, visited)
+            _check_unique_keys(loader, value_node, visited)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            _check_unique_keys(loader, item, visited)
+    elif isinstance(node, yaml.ScalarNode):
+        return
+    else:
+        for child in getattr(node, "value", []) or []:
+            if isinstance(child, (list, tuple)):
+                for item in child:
+                    if isinstance(item, yaml.Node):
+                        _check_unique_keys(loader, item, visited)
+            elif isinstance(child, yaml.Node):
+                _check_unique_keys(loader, child, visited)
 
 
 def _construct_unique_mapping(loader, node, deep=False):
     # Generator-based like SafeLoader.construct_yaml_map: yield the empty
     # dict first so an alias to this (ancestor) mapping resolves to the
     # partially built dict instead of tripping the recursive_objects check
-    # in construct_mapping.
-    _check_unique_keys(loader, node)
+    # in construct_mapping. Duplicate keys were already rejected for the
+    # whole document in construct_document's pre-pass, on pristine nodes.
+    pass
     data = {}
     yield data
     value = yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
@@ -197,40 +236,91 @@ def _read_bytes_inside(path: Path, root: Path):
     so a symlink swapped between inside() and open cannot redirect the
     read outside `root`; elsewhere the path is rechecked after opening.
     Raises ValueError when the opened file resolves outside `root`."""
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
+        import stat as _stat
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
         root_resolved = root.resolve()
         try:
-            opened = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        except OSError:
-            opened = path.resolve()
+            opened_text = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError as exc:
+            # Fail closed: never fall back to path.resolve(), which would
+            # reintroduce the symlink race this fd check exists to prevent.
+            raise ValueError(f"{path}: cannot verify opened file location: {exc}") from exc
+        if opened_text.endswith(" (deleted)"):
+            opened_text = opened_text[: -len(" (deleted)")]
+        opened = Path(opened_text)
         if not opened.is_relative_to(root_resolved):
             raise ValueError(f"{path}: resolves outside the corpus (symlink)")
-        chunks = []
+        chunks, total = [], 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
         os.close(fd)
 
 
+def _read_bytes_bounded(path: Path):
+    """Bounded fd read with no corpus root (e.g. evaluator events file,
+    which may live outside the pack): regular-file check plus a hard
+    streaming size cap, so a swapped/sparse/device file cannot OOM."""
+    import stat as _stat
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _iter_files(directory: Path, suffixes, recursive=True):
+    """Files under `directory` whose suffix (case-insensitive) is in
+    `suffixes`, sorted deterministically by path. Symlinked directories
+    are not descended into (followlinks=False), so a directory symlink
+    cannot pull in files from outside the tree."""
+    if not directory.is_dir():
+        return []
+    found = []
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+        for name in filenames:
+            if Path(name).suffix.lower() in suffixes:
+                found.append(Path(dirpath) / name)
+    if not recursive:
+        found = [p for p in found if p.parent == directory]
+    return sorted(found)
+
+
+def _rule_files(rules_dir: Path):
+    return _iter_files(rules_dir, {".yml", ".yaml"}, recursive=True)
+
+
 def load_rules(corpus: Path):
     rules = []
-    for path in sorted((corpus / "rules").rglob("*.yml")) + sorted(
-        (corpus / "rules").rglob("*.yaml")
-    ):
+    for path in _rule_files(corpus / "rules"):
         entry = {"path": path, "stem": path.stem, "data": None, "error": None}
         rules.append(entry)
         if not inside(path, corpus):
             entry["error"] = "resolves outside the corpus (symlink)"
             continue
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                entry["error"] = f"larger than {MAX_FILE_BYTES} bytes"
-                continue
             raw = _read_bytes_inside(path, corpus)
             data = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
         except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:
@@ -243,19 +333,17 @@ def load_rules(corpus: Path):
     return rules
 
 
-def load_events_file(path: Path):
+def load_events_file(path: Path, corpus=None):
     try:
-        size = path.stat().st_size
+        raw = _read_bytes_inside(path, corpus) if corpus is not None else _read_bytes_bounded(path)
+    except ValueError:
+        raise
     except OSError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    if size > MAX_FILE_BYTES:
-        raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
     try:
-        text = path.read_text(encoding="utf-8").strip()
+        text = raw.decode("utf-8").strip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"{path}: not UTF-8: {exc}") from exc
-    except OSError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
     if not text:
         return []
     try:
@@ -272,8 +360,7 @@ def load_events_file(path: Path):
 def event_files(directory: Path, corpus: Path, recursive: bool):
     """Event files under `directory`. A file whose real location leaves the
     corpus (a symlink) is refused: fixtures and baselines are corpus data."""
-    find = directory.rglob if recursive else directory.glob
-    files = sorted(find("*.json")) + sorted(find("*.jsonl"))
+    files = _iter_files(directory, {".json", ".jsonl"}, recursive=recursive)
     for path in files:
         if not inside(path, corpus):
             raise ValueError(f"{path}: resolves outside the corpus (symlink)")
@@ -341,13 +428,39 @@ def _aggregation_fields(rule_data):
     conditions = condition if isinstance(condition, list) else [condition]
     fields = set()
     keywords = {"and", "or", "not", "in", "by", "near", "count", "min", "max", "avg", "sum", "distinct"}
+    def strip_quoted(s):
+        out, i = [], 0
+        while i < len(s):
+            c = s[i]
+            if c in ("'", '"'):
+                i += 1
+                while i < len(s):
+                    if s[i] == "\\" and i + 1 < len(s):
+                        i += 2
+                        continue
+                    if s[i] == c:
+                        if i + 1 < len(s) and s[i + 1] == c:
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                out.append(" ")
+            else:
+                out.append(c)
+                i += 1
+        return "".join(out)
     for text in conditions:
-        if not isinstance(text, str) or "|" not in text:
+        if not isinstance(text, str):
             continue
-        aggregation = text.split("|", 1)[1]
-        aggregation = re.sub(r"'[^']*'|\"[^\"]*\"", " ", aggregation)
+        stripped = strip_quoted(text)
+        if "|" not in stripped:
+            continue
+        aggregation = stripped.split("|", 1)[1]
         for identifier in re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", aggregation):
-            if identifier.lower() in keywords:
+            # Only the exact lowercase spelling is a keyword/function:
+            # a field literally named Count/COUNT is a field, not count().
+            if identifier in keywords:
                 continue
             fields.add(identifier)
     return fields
@@ -404,30 +517,142 @@ def _repeat_ops():
 
 
 def _branch_overlap(node):
-    """True when some BRANCH under `node` has two alternatives whose first
-    token is identical (overlapping alternatives, e.g. a|a or a|aa)."""
+    """True when some BRANCH under `node` has two alternatives whose
+    first-sets overlap (a|a, a|aa, (a|ab)+, ([a-z]|a)+, (.*|x)+, (a|a?)+).
+    First-sets are expanded through groups/branches/nullable repeats and
+    zero-width assertions, with full (untruncated) token signatures."""
     found = []
+    repeat_names = set()
+    for _op in _repeat_ops():
+        repeat_names.add(getattr(_op, "name", str(_op)).rsplit(".", 1)[-1])
+    def opname(op):
+        return getattr(op, "name", str(op)).rsplit(".", 1)[-1]
+    def toks_of(x):
+        data = getattr(x, "data", None)
+        if isinstance(data, list):
+            return data
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        return []
+    def nullable(x, depth=0):
+        if depth > 40:
+            return False
+        for item in toks_of(x):
+            if not (isinstance(item, tuple) and len(item) == 2):
+                return False
+            name, arg = opname(item[0]), item[1]
+            if name.endswith("REPEAT") or name in repeat_names:
+                if not (isinstance(arg, tuple) and arg and arg[0] == 0):
+                    return False
+            elif name == "SUBPATTERN":
+                if not nullable(arg[-1] if isinstance(arg, tuple) and arg else arg, depth + 1):
+                    return False
+            elif name == "BRANCH":
+                alts = arg[1] if isinstance(arg, tuple) and len(arg) == 2 else []
+                if not any(nullable(a, depth + 1) for a in alts):
+                    return False
+            elif name in ("ASSERT", "ASSERT_NOT", "AT"):
+                pass
+            else:
+                return False
+        return True
+    def in_info(arg):
+        negate, lits, ranges, cats = False, set(), [], set()
+        for item in toks_of(arg):
+            if not (isinstance(item, tuple) and len(item) == 2):
+                continue
+            name, a = opname(item[0]), item[1]
+            if name == "NEGATE":
+                negate = True
+            elif name == "LITERAL" and isinstance(a, int):
+                lits.add(a)
+            elif name == "RANGE" and isinstance(a, tuple) and len(a) == 2:
+                ranges.append(a)
+            elif name in ("CATEGORY", "IN"):
+                cats.add(repr(a))
+            else:
+                cats.add(f"{name}:{a!r}")
+        return (negate, frozenset(lits), tuple(sorted(ranges)), frozenset(cats))
+    def alt_first(x, depth=0):
+        if depth > 40:
+            return {("DEEP", "")}
+        toks, sigs, i = toks_of(x), set(), 0
+        while i < len(toks):
+            item = toks[i]
+            if not (isinstance(item, tuple) and len(item) == 2):
+                break
+            name, arg = opname(item[0]), item[1]
+            if name.endswith("REPEAT") or name in repeat_names:
+                sub = arg[2] if isinstance(arg, tuple) and len(arg) == 3 else arg
+                sigs |= alt_first(sub, depth + 1)
+                if isinstance(arg, tuple) and arg and arg[0] == 0:
+                    i += 1
+                    continue
+                break
+            if name == "SUBPATTERN":
+                sub = arg[-1] if isinstance(arg, tuple) and arg else arg
+                sigs |= alt_first(sub, depth + 1)
+                if nullable(sub, depth + 1):
+                    i += 1
+                    continue
+                break
+            if name == "BRANCH":
+                alts = arg[1] if isinstance(arg, tuple) and len(arg) == 2 else []
+                for a in alts:
+                    sigs |= alt_first(a, depth + 1)
+                if any(nullable(a, depth + 1) for a in alts):
+                    i += 1
+                    continue
+                break
+            if name in ("ASSERT", "ASSERT_NOT", "AT"):
+                i += 1
+                continue
+            if name in ("ANY", "ANY_ALL"):
+                sigs.add(("ANY", ""))
+                break
+            if name == "IN":
+                sigs.add(("IN", in_info(arg)))
+                break
+            sigs.add((name, repr(arg)))
+            break
+        return sigs or {("EMPTY", "")}
+    def sigs_overlap(a, b):
+        for x in a:
+            for y in b:
+                if x == y:
+                    return True
+                if x[0] == "ANY" or y[0] == "ANY":
+                    return True
+                pair = (x, y) if x[0] == "IN" else (y, x)
+                if pair[0][0] == "IN" and pair[1][0] == "LITERAL":
+                    try:
+                        code = int(pair[1][1])
+                    except Exception:
+                        continue
+                    negate, lits, ranges, cats = pair[0][1]
+                    inside = code in lits or any(lo <= code <= hi for lo, hi in ranges)
+                    if negate and not cats:
+                        inside = not inside
+                    if inside:
+                        return True
+                if x[0] == "IN" and y[0] == "IN":
+                    _, l1, r1, c1 = x[1]
+                    _, l2, r2, c2 = y[1]
+                    if l1 & l2:
+                        return True
+                    if any(max(lo1, lo2) <= min(hi1, hi2) for lo1, hi1 in r1 for lo2, hi2 in r2):
+                        return True
+        return False
     def first_sig(alt):
-        toks = alt.data if hasattr(alt, "data") else alt
-        try:
-            toks = list(toks)
-        except TypeError:
-            return None
-        if not toks:
-            return None
-        first = toks[0]
-        if isinstance(first, tuple) and len(first) == 2:
-            return (str(first[0]), repr(first[1])[:120])
-        return repr(first)[:120]
+        return alt_first(alt)
     def scan(n, depth=0):
         if depth > 40:
             return
         if isinstance(n, tuple) and len(n) == 2 and str(n[0]).endswith("BRANCH"):
             arg = n[1]
             alts = arg[1] if isinstance(arg, tuple) and len(arg) == 2 else []
-            sigs = [first_sig(a) for a in alts]
-            sigs = [s for s in sigs if s is not None]
-            if len(sigs) != len(set(sigs)):
+            sets = [first_sig(a) for a in alts]
+            if any(sigs_overlap(sets[i], sets[j]) for i in range(len(sets)) for j in range(i + 1, len(sets))):
                 found.append(True)
             for a in alts:
                 scan(a, depth + 1)
@@ -499,6 +724,11 @@ def _has_nested_repeat(pattern):
                 return walk(subpattern, inside_repeat or variable, depth + 1)
             return walk(arg, inside_repeat, depth + 1)
         if isinstance(node, tuple) and len(node) == 2:
+            _nm = getattr(node[0], "name", str(node[0])).rsplit(".", 1)[-1]
+            if _nm in ("ASSERT", "ASSERT_NOT"):
+                # A lookahead's contents do not iterate with the outer
+                # repeat: nested repeats inside it are not compounded.
+                return walk(node[1], False, depth + 1)
             return walk(node[1], inside_repeat, depth + 1)
         if isinstance(node, (list, tuple)):
             return any(walk(item, inside_repeat, depth + 1) for item in node)
@@ -536,12 +766,23 @@ def regex_problem(pattern):
 def _regexp(pattern, value):
     # SQLite's REGEXP operator has no built-in implementation (the pySigma
     # sqlite backend renders |re with it): pattern first, per its convention.
+    # NOTE: sqlite3 converts any UDF exception to OperationalError at
+    # execute time, so this ValueError never reaches callers as-is;
+    # matched_indices pre-checks regex_problem and translates
+    # OperationalError back to ValueError (see there).
     if value is None:
         return 0
     problem = regex_problem(pattern)
     if problem:
         raise ValueError(problem)
     return 1 if re.search(pattern, str(value)) else 0
+
+
+def _safe_ordering(op, left, right):
+    try:
+        return _ordering_compare(op, left, right)
+    except Exception:
+        return 0
 
 
 def _cell(value):
@@ -576,9 +817,12 @@ def _numeric_operand(value):
         if not _NUMERIC_TEXT.match(text):
             return None
         try:
-            return int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
+            parsed = int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
         except ValueError:
             return None
+        # float('1e999') overflows to inf, which SQLite never produces
+        # from this text: treat overflow as non-numeric, not as infinity.
+        return parsed if math.isfinite(parsed) else None
     return None
 
 
@@ -612,6 +856,14 @@ def _sql_tokens(sql):
     tokens, index, end = [], 0, len(sql)
     while index < end:
         char = sql[index]
+        if sql.startswith("--", index) and (index + 2 >= end or sql[index + 2] in " \t\r\n"):
+            newline = sql.find("\n", index)
+            index = end if newline < 0 else newline
+            continue
+        if sql.startswith("/*", index):
+            stop = sql.find("*/", index + 2)
+            index = end if stop < 0 else stop + 2
+            continue
         if char.isspace():
             index += 1
         elif char in ("'", '"'):
@@ -640,6 +892,17 @@ def _sql_tokens(sql):
             match = _SQL_NUMBER.match(sql, index)
             tokens.append(("number", match.group()))
             index = match.end()
+        elif char in ("x", "X") and index + 1 < end and sql[index + 1] == "'":
+            stop = index + 2
+            while stop < end:
+                if sql[stop] == "'":
+                    if stop + 1 < end and sql[stop + 1] == "'":
+                        stop += 2
+                        continue
+                    break
+                stop += 1
+            tokens.append(("string", sql[index : stop + 1]))
+            index = stop + 1
         elif char.isalpha() or char == "_":
             match = _SQL_IDENT.match(sql, index)
             tokens.append(("ident", match.group()))
@@ -796,9 +1059,14 @@ def _type_strict_ordering(sql):
                 (before is not None and before[0] == "ident" and before[1].upper() == "COLLATE")
                 or (after is not None and after[0] == "ident" and after[1].upper() in ("COLLATE", "IS", "IN", "LIKE", "GLOB", "BETWEEN", "REGEXP", "MATCH"))
             )
-            if adjacent_op or collate_adjacent or lhs_suffix or rhs_continues or not _is_simple_primary(left) or not _is_simple_primary(right):
+            chained = left[0][1] in _ORDERING_FUNCS.values() or (
+                after is not None and after[0] == "op" and after[1] in _ORDERING_FUNCS
+            )
+            if adjacent_op or collate_adjacent or lhs_suffix or rhs_continues or chained or not _is_simple_primary(left) or not _is_simple_primary(right):
                 out.append(tokens[index]); index += 1; continue
-            out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + left + [("op", ",")] + right + [("op", ")")]
+            _l = _sql_tokens(_type_strict_ordering(" ".join(t for _, t in left)))
+            _r = _sql_tokens(_type_strict_ordering(" ".join(t for _, t in right)))
+            out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + _l + [("op", ",")] + _r + [("op", ")")]
             index = stop
             continue
         out.append(tokens[index])
@@ -810,21 +1078,26 @@ def _columns(events, extra):
     """Map every lowercased field name to its column. SQLite identifiers are
     case-insensitive, so `Image` and `image` are one column; one event that
     carries both would have a value silently dropped, so it is refused."""
+    # Rule fields are never dropped: if they alone exceed the cap the
+    # batch fails closed (a dropped rule field would silently turn a
+    # match into a non-match). Only event-only fields beyond the cap are
+    # dropped, and dropped fields are exempt from the case-collision and
+    # reserved-name checks below so they cannot poison the batch.
+    if len({str(n).lower() for n in extra}) > MAX_COLUMNS:
+        raise ValueError(f"rule references more than {MAX_COLUMNS} fields")
     canon = {}
-    # Rule fields (extra) are retained first; event-only fields beyond
-    # MAX_COLUMNS are dropped rather than poisoning the whole batch, so a
-    # large-schema log source cannot fail every rule (fail-closed only for
-    # ambiguity/reserved names below, on retained fields).
-    for name in sorted(extra) + sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
+    for name in sorted(extra):
+        canon.setdefault(name.lower(), name)
+    for name in sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
         key = name.lower()
-        if key not in canon and len(canon) >= MAX_COLUMNS:
+        if key in canon or len(canon) >= MAX_COLUMNS:
             continue
-        canon.setdefault(key, name)
+        canon[key] = name
     if INDEX_COLUMN.lower() in canon:
         raise ValueError(f"field name {INDEX_COLUMN!r} is reserved")
     for number, event in enumerate(events):
         if isinstance(event, dict):
-            lowered = [str(k).lower() for k in event]
+            lowered = [str(k).lower() for k in event if str(k).lower() in canon]
             if len(set(lowered)) != len(lowered):
                 raise ValueError(
                     f"event {number} has field names that differ only by case; "
@@ -838,12 +1111,23 @@ def matched_indices(rule_data, events):
     queries = rule_queries(rule_data)
     if not events:
         return set()
-    canon = _columns(events, rule_fields(rule_data) | {"message"})
+    dynamic = set()
+    for _key, _value in _selection_items(rule_data):
+        _name, *_mods = str(_key).split("|")
+        if "fieldref" in _mods:
+            for _event in events:
+                if isinstance(_event, dict) and isinstance(_event.get(_name), str):
+                    dynamic.add(_event[_name])
+    canon = _columns(events, rule_fields(rule_data) | {"message"} | dynamic)
+    for _pattern in rule_regexes(rule_data):
+        _problem = regex_problem(_pattern)
+        if _problem:
+            raise ValueError(_problem)
     names = sorted(canon.values())
     con = sqlite3.connect(":memory:")
     con.create_function("REGEXP", 2, _regexp)
     for _op, _func in _ORDERING_FUNCS.items():
-        con.create_function(_func, 2, functools.partial(_ordering_compare, _op))
+        con.create_function(_func, 2, functools.partial(_safe_ordering, _op))
     try:
         # No type name: a TEXT column would coerce inserted numbers back to
         # text and restore lexicographic comparison. Untyped columns keep
@@ -873,8 +1157,17 @@ def matched_indices(rule_data, events):
                 # row[0] would be the query's first result column, not the
                 # event index: fail closed instead of misattributing.
                 raise ValueError(f"backend query does not contain 'SELECT *': {query!r}")
-            for row in con.execute(_type_strict_ordering(select)):
-                matched.add(row[0])
+            try:
+                for row in con.execute(_type_strict_ordering(select)):
+                    matched.add(row[0])
+            except sqlite3.OperationalError as exc:
+                # sqlite3 masks UDF exceptions (e.g. _regexp's ValueError)
+                # as OperationalError; surface a named ValueError so
+                # per-rule callers catching ValueError handle it, while
+                # other OperationalErrors propagate unchanged.
+                if "user-defined function raised exception" in str(exc):
+                    raise ValueError(f"evaluation failed: {exc}") from exc
+                raise
         return matched
     finally:
         # Conversion/evaluation errors are verdicts upstream; the
@@ -903,7 +1196,7 @@ def fixtures_for(corpus: Path, stem: str, direction: str):
     directory = corpus / "tests" / stem / direction
     if directory.is_dir():
         for path in event_files(directory, corpus, recursive=False):
-            events.extend(load_events_file(path))
+            events.extend(load_events_file(path, corpus))
     return events
 
 
@@ -915,7 +1208,7 @@ def cmd_lint(corpus: Path, report):
             problems.append(f"{rule['path']}: YAML parse failed: {rule['error']}")
     intel_dir = corpus / "intel"
     if intel_dir.is_dir():
-        for path in sorted(intel_dir.glob("*.json")):
+        for path in _iter_files(intel_dir, {".json"}, recursive=False):
             if not inside(path, corpus):
                 problems.append(f"{path}: resolves outside the corpus (symlink)")
                 continue
@@ -1040,7 +1333,7 @@ def cmd_conventions(corpus: Path, report):
                 "(a tactic-only tag does not satisfy the mandatory mapping)"
             )
         product = logsource_product(data)
-        if product and not PRODUCT.match(product):
+        if product and not _valid_product(product):
             problems.append(f"{path}: logsource.product {product!r} must match {PRODUCT.pattern}")
         # Fixtures are keyed by the file stem, so two rules sharing one would
         # share (and overwrite) each other's fixtures and report entries.
@@ -1109,7 +1402,7 @@ def baseline_events(corpus: Path, product: str):
         # would sweep every product's events against the rule
         # (review finding, PR #16).
         return []
-    if not PRODUCT.match(product):
+    if not _valid_product(product):
         # The product names a directory: a separator or `..` would walk out
         # of baselines/ and sweep arbitrary files on the runner.
         raise ValueError(f"invalid logsource.product {product!r} (expected {PRODUCT.pattern})")
@@ -1117,7 +1410,7 @@ def baseline_events(corpus: Path, product: str):
     base = corpus / "baselines" / product
     if base.is_dir():
         for path in event_files(base, corpus, recursive=True):
-            events.extend(load_events_file(path))
+            events.extend(load_events_file(path, corpus))
     # The detections repo keeps one file per product (baselines/linux.json);
     # the directory form is for larger corpora. Both are the same baseline.
     for suffix in (".json", ".jsonl"):
@@ -1125,7 +1418,7 @@ def baseline_events(corpus: Path, product: str):
         if single.is_file() or single.is_symlink():
             if not inside(single, corpus):
                 raise ValueError(f"{single}: resolves outside the corpus (symlink)")
-            events.extend(load_events_file(single))
+            events.extend(load_events_file(single, corpus))
     return events
 
 
@@ -1167,8 +1460,8 @@ def bound_backends(corpus: Path):
     bindings_path = corpus / "deploy" / "bindings.json"
     if bindings_path.is_file():
         try:
-            parsed = json.loads(bindings_path.read_text())
-        except json.JSONDecodeError:
+            parsed = json.loads(_read_bytes_inside(bindings_path, corpus).decode("utf-8"))
+        except Exception:
             parsed = None
         if isinstance(parsed, dict):
             backends = parsed.get("backends")
@@ -1213,23 +1506,25 @@ def pack_techniques(corpus: Path):
     packs = corpus / "packs"
     if not packs.is_dir():
         return found
-    for path in sorted(packs.rglob("*.json")):
-        if not inside(path, corpus):
-            continue
+    for path in _iter_files(packs, {".json"}, recursive=True):
         try:
-            relative = path.resolve().relative_to(packs.resolve())
+            relative = path.relative_to(packs)
         except ValueError:
-            continue
+            relative = path
         # Only the top-level schema/ directory is not a pack; a pack named
         # schema.json, myschema/, or foo/schema2.json is still a pack.
         if relative.parts and relative.parts[0] == "schema":
             continue
+        # Fail closed: a symlinked-out, oversized or malformed pack is a
+        # named error, never a silently dropped technique.
+        if not inside(path, corpus):
+            raise ValueError(f"{path}: resolves outside the corpus (symlink)")
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-            continue
+            data = json.loads(_read_bytes_inside(path, corpus).decode("utf-8"))
+        except ValueError:
+            raise
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(f"{path}: malformed pack: {exc}") from exc
         tags = data.get("tags") if isinstance(data, dict) else None
         for tag in tags if isinstance(tags, list) else []:
             text = str(tag).strip()
@@ -1242,6 +1537,7 @@ def pack_techniques(corpus: Path):
 def cmd_coverage(corpus: Path, report, write: bool):
     techniques = {}
     errors = []
+    baseline_cache = {}
     for rule in load_rules(corpus):
         if rule["data"] is None or rule["data"].get("status") == "deprecated":
             continue
@@ -1253,12 +1549,17 @@ def cmd_coverage(corpus: Path, report, write: bool):
         # PR #16).
         base_clean = False
         baseline_failed = False
-        try:
-            events = baseline_events(corpus, product)
-        except ValueError as exc:  # malformed baseline: surface it, score 1
-            errors.append(str(exc))
-            events = []
-            baseline_failed = True
+        if product in baseline_cache:
+            events, baseline_failed = baseline_cache[product]
+        else:
+            try:
+                events = baseline_events(corpus, product)
+                baseline_cache[product] = (events, False)
+            except ValueError as exc:  # malformed baseline: surface once per product, score 1
+                errors.append(str(exc))
+                events = []
+                baseline_failed = True
+                baseline_cache[product] = ([], True)
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
@@ -1276,7 +1577,12 @@ def cmd_coverage(corpus: Path, report, write: bool):
             if match:
                 tid = match.group(1).upper()
                 techniques[tid] = max(techniques.get(tid, 0), quality)
-    for tid in pack_techniques(corpus):
+    try:
+        pack_tids = pack_techniques(corpus)
+    except ValueError as exc:
+        errors.append(str(exc))
+        pack_tids = set()
+    for tid in pack_tids:
         techniques[tid] = max(techniques.get(tid, 0), 2)
     layer = {
         "name": "swcstudiospace detections — ATT&CK coverage",
@@ -1300,8 +1606,11 @@ def cmd_coverage(corpus: Path, report, write: bool):
     }
     if write:
         out = corpus / "coverage" / "navigator-layer.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(layer, indent=2) + "\n")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(layer, indent=2) + "\n")
+        except OSError as exc:
+            errors.append(f"{out}: cannot write coverage layer: {exc}")
     result = {"stage": "coverage", "techniques": techniques, "layer": layer, "errors": errors}
     emit(report, result)
     fail_lines(errors)
@@ -1311,17 +1620,19 @@ def cmd_coverage(corpus: Path, report, write: bool):
 
 def pack_hash(pack: Path):
     digest = hashlib.sha256()
-    files = sorted((pack / "rules").rglob("*.yml")) + sorted((pack / "rules").rglob("*.yaml"))
+    files = _rule_files(pack / "rules")
     bindings = pack / "deploy" / "bindings.json"
     if bindings.is_file():
         files.append(bindings)
     for path in files:
         if not inside(path, pack):
             raise ValueError(f"{path}: resolves outside the pack (symlink)")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+        try:
+            raw = _read_bytes_inside(path, pack)
+        except OSError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
         digest.update(str(path.relative_to(pack)).encode())
-        digest.update(_read_bytes_inside(path, pack))
+        digest.update(raw)
     return digest.hexdigest()
 
 
@@ -1342,14 +1653,19 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
         return fail(f"{bindings_path}: missing - the pack has no deploy manifest")
     if not inside(bindings_path, pack):
         return fail(f"{bindings_path}: resolves outside the pack (symlink)")
-    if bindings_path.stat().st_size > MAX_FILE_BYTES:
-        return fail(f"{bindings_path}: larger than {MAX_FILE_BYTES} bytes")
+    try:
+        if bindings_path.stat().st_size > MAX_FILE_BYTES:
+            return fail(f"{bindings_path}: larger than {MAX_FILE_BYTES} bytes")
+    except OSError as exc:
+        return fail(f"{bindings_path}: {exc}")
     if not events_path.is_file():
         return fail(f"{events_path}: events file not found")
     try:
-        bindings = json.loads(bindings_path.read_text())
-    except json.JSONDecodeError as exc:
+        bindings = json.loads(_read_bytes_inside(bindings_path, pack).decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return fail(f"{bindings_path}: malformed JSON: {exc}")
+    except (OSError, ValueError) as exc:
+        return fail(f"{bindings_path}: {exc}")
     if not isinstance(bindings, dict):
         return fail(f"{bindings_path}: top level must be an object")
     entries = bindings.get("bindings") or []
@@ -1378,10 +1694,12 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
         print(f"::error::{message}")
         problems.append(message)
         errors += 1
-    if events_path.stat().st_size > MAX_FILE_BYTES:
-        return fail(f"{events_path}: larger than {MAX_FILE_BYTES} bytes")
     try:
-        events_text = events_path.read_text(encoding="utf-8")
+        events_raw = _read_bytes_bounded(events_path)
+    except (OSError, ValueError) as exc:
+        return fail(f"{events_path}: {exc}")
+    try:
+        events_text = events_raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         return fail(f"{events_path}: not UTF-8: {exc}")
     events = []
@@ -1394,7 +1712,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
             return fail(f"{events_path}:{lineno}: malformed JSON: {exc}")
     try:
         digest = pack_hash(pack)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         return fail(str(exc))
     if problems:
         # Unloadable/missing bound rules already collected above: abort with
@@ -1487,12 +1805,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return dispatch(args)
+    except (MemoryError, RecursionError) as exc:
+        # Do not attempt a report write on an exhausted interpreter: it
+        # would likely fail too and mask the real cause. Exit 2 plainly.
+        print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
+        return 2
     except Exception as exc:  # a crash is not a verdict: exit 2, never the 1 of "fail"
         print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
         report = getattr(args, "report", None)
         if report:
             try:
-                emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
+                message = f"{type(exc).__name__}: {exc}"
+                emit(report, {"stage": args.cmd, "error": message, "problems": [message]})
             except Exception:
                 pass
         return 2

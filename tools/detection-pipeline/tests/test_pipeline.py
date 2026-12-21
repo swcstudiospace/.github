@@ -1020,7 +1020,7 @@ class RealHardeningTests(PipelineCase):
         rc, out = run(P.cmd_compile, self.corpus, None)
         self.assertEqual(rc, 1)
         self.assertIn("nests an unbounded quantifier", out)
-        with self.assertRaises(sqlite3.OperationalError):
+        with self.assertRaises(ValueError):
             P.matched_indices(data, [{"CommandLine": "a" * 40 + "!"}])
 
     def test_list_of_lists_selection_absent_field_is_non_match_and_re_is_checked(self):
@@ -1147,7 +1147,8 @@ class Round2HardeningTests(PipelineCase):
     def test_pack_techniques_skips_oversized_pack_files(self):
         self.write("packs/big.json", {"tags": ["attack.t9999"]})
         with mock.patch.object(P, "MAX_FILE_BYTES", 8):
-            self.assertEqual(P.pack_techniques(self.corpus), set())
+            with self.assertRaises(ValueError):
+                P.pack_techniques(self.corpus)
 
     def test_evaluate_late_failure_report_keeps_unloadable_and_missing_problems(self):
         self.patch_matcher()
@@ -1330,6 +1331,52 @@ class Round6HardeningTests(PipelineCase):
         rc, out = run(P.cmd_compile, self.corpus, None)
         self.assertEqual(rc, 1)
         self.assertIn("a{10000000000}", out)
+
+
+class Round7HardeningTests(PipelineCase):
+    def test_valid_product_rejects_ambiguous_and_case_variant_names(self):
+        for bad in ("a", "Linux", "linux.json", "linux.JSONL", "a.json"):
+            self.assertFalse(P._valid_product(bad), bad)
+        for good in ("linux", "windows10", "a.b", "a-b_c"):
+            self.assertTrue(P._valid_product(good), good)
+
+    def test_branch_overlap_first_set_shapes(self):
+        for bad in (r"(a|ab)+$", r"([a-z]|a)+$", r"(a|a?)+$", r"(.*|x)+$"):
+            with self.subTest(pattern=bad):
+                self.assertIsNotNone(P.regex_problem(bad))
+        self.assertIsNone(P.regex_problem(r"(a|b)+$"))
+        self.assertIsNone(P.regex_problem(r"([0-9]|a)+$"))
+
+    def test_sql_tokens_skip_comments_and_read_blob_literals(self):
+        toks = P._sql_tokens("SELECT /* >= */ X'0a' -- >=\n, 'a>=b'")
+        texts = [t for _, t in toks]
+        self.assertNotIn(">=", texts)
+        self.assertIn("X'0a'", texts)
+
+    def test_numeric_operand_rejects_overflow_to_infinity(self):
+        self.assertIsNone(P._numeric_operand("1e999"))
+        self.assertEqual(P._numeric_operand("1e10"), 1e10)
+
+    def test_malformed_pack_is_a_named_error_not_dropped(self):
+        self.write("packs/bad.json", "{nope")
+        with self.assertRaisesRegex(ValueError, "malformed pack"):
+            P.pack_techniques(self.corpus)
+
+    def test_bounded_read_refuses_oversized_file(self):
+        p = self.write("big.txt", "x" * 64)
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "larger than 8 bytes"):
+                P._read_bytes_bounded(p)
+
+    def test_main_crash_report_shape_includes_problems(self):
+        report = self.corpus / "crash.json"
+        with mock.patch.object(P, "cmd_lint", side_effect=RuntimeError("kaput")):
+            rc, _ = run(P.main, ["lint", str(self.corpus), "--report", str(report)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(
+            json.loads(report.read_text()),
+            {"stage": "lint", "error": "RuntimeError: kaput", "problems": ["RuntimeError: kaput"]},
+        )
 
 
 if __name__ == "__main__":

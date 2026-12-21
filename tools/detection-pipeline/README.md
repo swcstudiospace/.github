@@ -70,9 +70,12 @@ Fields the rule names but no event carries become `NULL` columns, so they are
 a non-match, not an error. Field names are case-insensitive (SQLite): `Image`
 and `image` are one column across events, but one event carrying both is
 refused. Fixtures, baselines, rules and the evaluator's events file are capped
-at 16 MiB each; a batch keeps at most 1000 columns (rule fields first, excess
-event-only fields are ignored rather than failing the batch), and a fixture or
-baseline that is a symlink leaving the corpus is refused. Ordering rewrites
+at 16 MiB each (enforced while reading, on the opened fd, so a swapped or
+device file cannot bypass the cap); a batch keeps at most 1000 columns (rule
+fields are never dropped — a rule naming more fails closed — excess
+event-only fields are ignored), and a fixture, baseline or pack that is a
+symlink leaving the corpus is refused. A malformed or oversized pack fails
+coverage instead of silently dropping its technique. Ordering rewrites
 apply only to simple primaries; arithmetic operands stay plain SQL.
 
 ## Dependencies
