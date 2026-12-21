@@ -117,34 +117,63 @@ def _key_fingerprint(loader, key_node):
     return (type(key_node).__name__, getattr(key_node, "tag", None), repr(getattr(key_node, "value", None)))
 
 
+def _check_unique_keys(loader, node, visited=None):
+    """Reject duplicate keys within one mapping's own explicit pairs.
+
+    Merge sources are checked as mappings in their own right (so a duplicate
+    inside one merged source is still caught), but keys are never compared
+    across different merged sources or against a source's own merged
+    sources: YAML merge precedence defines the winner there (explicit over
+    merged, earlier sequence entries over later ones).
+    """
+    if visited is None:
+        visited = set()
+    # flatten_mapping mutates merged source nodes in place, erasing the
+    # explicit/merged boundary; a node already checked while unflattened
+    # must not be rechecked in that flattened form.
+    checked = loader.__dict__.setdefault("_unique_checked_mapping_nodes", set())
+    if id(node) in checked or id(node) in visited:
+        return
+    visited.add(id(node))
+    checked.add(id(node))
+    seen = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        fingerprint = _key_fingerprint(loader, key_node)
+        if fingerprint in seen:
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"duplicate mapping key {key_node.value!r}"
+                if isinstance(key_node, yaml.ScalarNode)
+                else "duplicate mapping key",
+                key_node.start_mark,
+            )
+        seen.add(fingerprint)
+    for key_node, value_node in node.value:
+        if key_node.tag != "tag:yaml.org,2002:merge":
+            continue
+        if isinstance(value_node, yaml.MappingNode):
+            sources = [value_node]
+        elif isinstance(value_node, yaml.SequenceNode):
+            sources = [n for n in value_node.value if isinstance(n, yaml.MappingNode)]
+        else:
+            sources = []
+        for source in sources:
+            _check_unique_keys(loader, source, visited)
+
+
 def _construct_unique_mapping(loader, node, deep=False):
-    # Flatten merges first so duplicates that only appear after expansion
-    # (e.g. two identical keys inside a merged source) are visible. After
-    # flatten_mapping, merged pairs form a prefix and the mapping's own
-    # pairs follow it. Duplicates within either group are rejected; an
-    # explicit key overriding a merged one is YAML merge semantics and is
-    # allowed. This is a guard against explicit shadowing, not a proof
-    # that no key can be shadowed through merges.
-    explicit_count = sum(
-        1 for key_node, _ in node.value if key_node.tag != "tag:yaml.org,2002:merge"
-    )
-    loader.flatten_mapping(node)
-    merged_count = len(node.value) - explicit_count
-    for group in (node.value[:merged_count], node.value[merged_count:]):
-        seen = set()
-        for key_node, _ in group:
-            fingerprint = _key_fingerprint(loader, key_node)
-            if fingerprint in seen:
-                raise yaml.constructor.ConstructorError(
-                    None,
-                    None,
-                    f"duplicate mapping key {key_node.value!r}"
-                    if isinstance(key_node, yaml.ScalarNode)
-                    else "duplicate mapping key",
-                    key_node.start_mark,
-                )
-            seen.add(fingerprint)
-    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+    # Generator-based like SafeLoader.construct_yaml_map: yield the empty
+    # dict first so an alias to this (ancestor) mapping resolves to the
+    # partially built dict instead of tripping the recursive_objects check
+    # in construct_mapping.
+    _check_unique_keys(loader, node)
+    data = {}
+    yield data
+    value = yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+    data.update(value)
 
 
 _UniqueKeyLoader.add_constructor(
@@ -411,6 +440,198 @@ def _cell(value):
     return str(value)
 
 
+_NUMERIC_TEXT = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_ORDERING_FUNCS = {">=": "_ordering_ge", ">": "_ordering_gt", "<=": "_ordering_le", "<": "_ordering_lt"}
+
+
+def _numeric_operand(value):
+    """The number `value` represents, or None when it is not numeric."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUMERIC_TEXT.match(text):
+            return None
+        try:
+            return int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _ordering_compare(op, left, right):
+    """Type-aware ordering for the generated query's >=/>/<=/< operators.
+
+    SQLite orders every TEXT value above every number, so a plain
+    `EventID >= 4625` matches arbitrary text such as 'evil'. Here a numeric
+    operand may be a number or a numeric string (so '9999' >= 4625 holds
+    for the right reason and '1' does not); a non-numeric operand against a
+    numeric one never holds. Text against text keeps lexicographic order.
+    Equality is untouched and stays type-strict.
+    """
+    if left is None or right is None:
+        return 0
+    left_num, right_num = _numeric_operand(left), _numeric_operand(right)
+    if left_num is not None and right_num is not None:
+        pair = (left_num, right_num)
+    elif isinstance(left, str) and isinstance(right, str):
+        pair = (left, right)
+    else:
+        return 0
+    return 1 if {">=": pair[0] >= pair[1], ">": pair[0] > pair[1], "<=": pair[0] <= pair[1], "<": pair[0] < pair[1]}[op] else 0
+
+
+_SQL_NUMBER = re.compile(r"\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?")
+_SQL_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _sql_tokens(sql):
+    tokens, index, end = [], 0, len(sql)
+    while index < end:
+        char = sql[index]
+        if char.isspace():
+            index += 1
+        elif char in ("'", '"'):
+            stop = index + 1
+            while stop < end:
+                if sql[stop] == char:
+                    if stop + 1 < end and sql[stop + 1] == char:
+                        stop += 2
+                        continue
+                    break
+                stop += 1
+            kind = "string" if char == "'" else "qident"
+            tokens.append((kind, sql[index : stop + 1]))
+            index = stop + 1
+        elif char == "`":
+            stop = sql.find("`", index + 1)
+            stop = end - 1 if stop < 0 else stop
+            tokens.append(("qident", sql[index : stop + 1]))
+            index = stop + 1
+        elif char == "[":
+            stop = sql.find("]", index + 1)
+            stop = end - 1 if stop < 0 else stop
+            tokens.append(("qident", sql[index : stop + 1]))
+            index = stop + 1
+        elif char.isdigit() or (char == "." and index + 1 < end and sql[index + 1].isdigit()):
+            match = _SQL_NUMBER.match(sql, index)
+            tokens.append(("number", match.group()))
+            index = match.end()
+        elif char.isalpha() or char == "_":
+            match = _SQL_IDENT.match(sql, index)
+            tokens.append(("ident", match.group()))
+            index = match.end()
+        elif sql[index : index + 2] in (">=", "<=", "<>", "!=", "=="):
+            tokens.append(("op", sql[index : index + 2]))
+            index += 2
+        else:
+            tokens.append(("op", char))
+            index += 1
+    return tokens
+
+
+def _sql_primary_end(tokens, start):
+    if start >= len(tokens):
+        return None
+    if tokens[start][1] in ("-", "+") and start + 1 < len(tokens) and tokens[start + 1][0] == "number":
+        return start + 2
+    kind, text = tokens[start]
+    if text == "(":
+        depth = 0
+        for position in range(start, len(tokens)):
+            if tokens[position][1] == "(":
+                depth += 1
+            elif tokens[position][1] == ")":
+                depth -= 1
+                if depth == 0:
+                    return position + 1
+        return None
+    if kind in ("ident", "qident"):
+        position = start + 1
+        if position < len(tokens) and tokens[position][1] == "(":
+            return _sql_primary_end(tokens, position)
+        while (
+            position + 1 < len(tokens)
+            and tokens[position][1] == "."
+            and tokens[position + 1][0] in ("ident", "qident")
+        ):
+            position += 2
+        return position
+    if kind in ("string", "number"):
+        return start + 1
+    return None
+
+
+def _sql_primary_start(tokens):
+    if not tokens:
+        return None
+    kind, text = tokens[-1]
+    if text == ")":
+        depth, start = 0, None
+        for position in range(len(tokens) - 1, -1, -1):
+            if tokens[position][1] == ")":
+                depth += 1
+            elif tokens[position][1] == "(":
+                depth -= 1
+                if depth == 0:
+                    start = position
+                    break
+        if start is None:
+            return None
+        if start > 0 and tokens[start - 1][0] in ("ident", "qident"):
+            start -= 1
+            while (
+                start >= 2
+                and tokens[start - 1][1] == "."
+                and tokens[start - 2][0] in ("ident", "qident")
+            ):
+                start -= 2
+        return start
+    if kind in ("string", "number", "ident", "qident"):
+        start = len(tokens) - 1
+        while (
+            start >= 2
+            and tokens[start - 1][1] == "."
+            and tokens[start - 2][0] in ("ident", "qident")
+        ):
+            start -= 2
+        if kind == "number" and start > 0 and tokens[start - 1][1] in ("-", "+"):
+            before = tokens[start - 2][1] if start > 1 else None
+            if before is None or before in ("(", ",", "=", "==", "!=", "<>", ">=", "<=", ">", "<") or (
+                start > 1 and tokens[start - 2][0] == "ident" and tokens[start - 2][1].upper() in ("AND", "OR", "NOT", "WHEN", "THEN", "ELSE")
+            ):
+                start -= 1
+        return start
+    return None
+
+
+def _type_strict_ordering(sql):
+    """Rewrite ordering comparisons in a backend query as _ordering_* calls.
+
+    Operands are single primaries (literal, column, CAST(...), parenthesised
+    expression); anything unrecognised is left as plain SQL.
+    """
+    tokens, out, index = _sql_tokens(sql), [], 0
+    while index < len(tokens):
+        kind, text = tokens[index]
+        if kind == "op" and text in _ORDERING_FUNCS:
+            start = _sql_primary_start(out)
+            stop = _sql_primary_end(tokens, index + 1) if start is not None else None
+            if start is None or stop is None:
+                out.append(tokens[index])
+                index += 1
+                continue
+            left, right = out[start:], tokens[index + 1 : stop]
+            out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + left + [("op", ",")] + right + [("op", ")")]
+            index = stop
+            continue
+        out.append(tokens[index])
+        index += 1
+    return " ".join(token for _, token in out)
+
+
 def _columns(events, extra):
     """Map every lowercased field name to its column. SQLite identifiers are
     case-insensitive, so `Image` and `image` are one column; one event that
@@ -442,6 +663,8 @@ def matched_indices(rule_data, events):
     names = sorted(canon.values())
     con = sqlite3.connect(":memory:")
     con.create_function("REGEXP", 2, _regexp)
+    for _op, _func in _ORDERING_FUNCS.items():
+        con.create_function(_func, 2, functools.partial(_ordering_compare, _op))
     try:
         # No type name: a TEXT column would coerce inserted numbers back to
         # text and restore lexicographic comparison. Untyped columns keep
@@ -471,7 +694,7 @@ def matched_indices(rule_data, events):
                 # row[0] would be the query's first result column, not the
                 # event index: fail closed instead of misattributing.
                 raise ValueError(f"backend query does not contain 'SELECT *': {query!r}")
-            for row in con.execute(select):
+            for row in con.execute(_type_strict_ordering(select)):
                 matched.add(row[0])
         return matched
     finally:
@@ -793,6 +1016,8 @@ def pack_techniques(corpus: Path):
         if "schema" in path.relative_to(packs).parts or not inside(path, corpus):
             continue
         try:
+            if path.stat().st_size > MAX_FILE_BYTES:
+                continue
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             continue
@@ -919,7 +1144,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
             return fail(f"{bindings_path}: bindings entry missing a string 'id': {entry}")
-    bound = {entry["id"]: entry for entry in entries}
+    bound = {}
+    for entry in entries:
+        if entry["id"] in bound:
+            return fail(f"{bindings_path}: rule {entry['id']} is bound twice (duplicate binding id)")
+        bound[entry["id"]] = entry
     loaded = load_rules(pack)
     rules = [r for r in loaded if r["data"] and str(r["data"].get("id")) in bound]
     errors = 0
@@ -1028,7 +1257,10 @@ def main(argv=None):
         print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
         report = getattr(args, "report", None)
         if report:
-            emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
+            try:
+                emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
         return 2
 
 

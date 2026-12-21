@@ -986,8 +986,9 @@ class RealHardeningTests(PipelineCase):
         self.assertEqual(self.matches({"s": {"Flag": True}}, [{"Flag": True}, {"Flag": False}, {}]), {0})
 
     def test_numeric_comparison_is_numeric_not_lexicographic(self):
-        events = [{"EventID": 10000}, {"EventID": "9999"}, {"EventID": 4624}]
+        events = [{"EventID": 10000}, {"EventID": "9999"}, {"EventID": 4624}, {"EventID": "1"}, {"EventID": "evil"}]
         self.assertEqual(self.matches({"s": {"EventID|gte": 4625}}, events), {0, 1})
+        self.assertEqual(self.matches({"s": {"EventID|lt": 4625}}, events), {2, 3})
 
     def test_a_field_no_event_carries_is_a_non_match_not_an_error(self):
         self.assertEqual(self.matches({"s": {"CommandLine": "evil"}}, [{"Other": "evil"}]), set())
@@ -1116,6 +1117,52 @@ class Round2HardeningTests(PipelineCase):
         )
         data2 = self.rule("numin", detection={"s": {"EventID|in": [4625, 4626]}, "condition": "s"})
         self.assertEqual(P.matched_indices(data2, [{"EventID": 4626}, {"EventID": 46250}]), {0})
+
+    def test_merge_sequence_overlap_and_layered_merge_use_precedence(self):
+        self.write("rules/mseq.yml", "title: t\nbase_a: &a {A: 1, B: 2}\nbase_b: &b {B: 3, C: 4}\ndetection: {s: {<<: [*a, *b], D: 5}, condition: s}\n")
+        self.write("rules/layered.yml", "title: t\ninner: &i {X: 1, Y: 2}\nbase: &base {<<: *i, X: 9}\ndetection: {s: {<<: *base, Y: 3}, condition: s}\n")
+        rules = {r["stem"]: r for r in P.load_rules(self.corpus)}
+        self.assertIsNone(rules["mseq"]["error"], rules["mseq"]["error"])
+        self.assertEqual(rules["mseq"]["data"]["detection"]["s"], {"A": 1, "B": 2, "C": 4, "D": 5})
+        self.assertIsNone(rules["layered"]["error"], rules["layered"]["error"])
+        self.assertEqual(rules["layered"]["data"]["detection"]["s"], {"X": 9, "Y": 3})
+
+    def test_self_referential_anchored_mapping_constructs(self):
+        self.write("rules/selfref.yml", "title: t\ndetection: &d {s: {A: b}, condition: s, self: *d}\n")
+        (rule,) = P.load_rules(self.corpus)
+        self.assertIsNone(rule["error"])
+        self.assertIs(rule["data"]["detection"]["self"], rule["data"]["detection"])
+
+    def test_main_internal_error_with_unwritable_report_still_exits_two(self):
+        report = self.corpus / "reportdir"
+        report.mkdir()
+        with mock.patch.object(P, "cmd_lint", side_effect=RuntimeError("kaput")):
+            rc, out = run(P.main, ["lint", str(self.corpus), "--report", str(report)])
+        self.assertEqual(rc, 2)
+        self.assertIn("internal error: RuntimeError: kaput", out)
+
+    def test_pack_techniques_skips_oversized_pack_files(self):
+        self.write("packs/big.json", {"tags": ["attack.t9999"]})
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
+            self.assertEqual(P.pack_techniques(self.corpus), set())
+
+    def test_evaluate_rejects_duplicate_binding_ids(self):
+        self.patch_matcher()
+        bound = self.rule("bound")
+        self.write("deploy/bindings.json", {"bindings": [{"id": bound["id"], "target": "t1", "mode": "live"}, {"id": bound["id"], "target": "t2", "mode": "shadow"}]})
+        events = self.write("ev.jsonl", '{"hit": true}\n')
+        rc, out = run(P.cmd_evaluate, self.corpus, events, self.corpus / "v.jsonl")
+        self.assertEqual(rc, 2)
+        self.assertIn("bound twice", out)
+        self.assertIn("duplicate", out)
+        self.assertFalse((self.corpus / "v.jsonl").exists())
+
+    def test_type_strict_ordering_rejects_non_numeric_text(self):
+        self.assertEqual(P._ordering_compare(">=", "9999", 4625), 1)
+        self.assertEqual(P._ordering_compare(">=", "1", 4625), 0)
+        self.assertEqual(P._ordering_compare(">=", "evil", 4625), 0)
+        self.assertEqual(P._ordering_compare("<", "evil", 4625), 0)
+        self.assertIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("EventID" >= 4625)'))
 
     @requires_sigma
     def test_query_without_select_star_fails_closed(self):
