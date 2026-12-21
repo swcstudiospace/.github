@@ -635,6 +635,14 @@ class EvaluateTests(PipelineCase):
         self.assertIn("events.jsonl:2: malformed JSON", out)
         self.assertFalse(self.verdicts.exists())
 
+    def test_event_with_unicode_line_separator_is_one_event(self):
+        self.bindings([])
+        msg = "a b cd"
+        self.events.write_text(json.dumps({"message": msg}, ensure_ascii=False) + "\n", encoding="utf-8")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertIn("events=1", out)
+
     def test_writes_one_verdict_per_matching_event_for_bound_rules_only(self):
         bound = self.rule("bound", title="Bound rule")
         self.rule("unbound")

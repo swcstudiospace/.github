@@ -153,7 +153,7 @@ def load_events_file(path: Path):
         return []
     try:
         if path.suffix == ".jsonl":
-            return [json.loads(line) for line in text.splitlines() if line.strip()]
+            return [json.loads(line) for line in text.split("\n") if line.strip()]
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         # A malformed fixture/baseline/event file is a data verdict with the
@@ -828,7 +828,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         print(f"::error::{events_path}: not UTF-8: {exc}")
         return 2
     events = []
-    for lineno, line in enumerate(events_text.splitlines(), 1):
+    for lineno, line in enumerate(events_text.split("\n"), 1):
         if not line.strip():
             continue
         try:

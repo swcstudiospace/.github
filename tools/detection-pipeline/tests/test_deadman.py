@@ -162,5 +162,25 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(json.loads((self.dir / "state.json").read_text())["verdict_lines"], 3)
 
 
+class AtomicWriteTests(unittest.TestCase):
+    def test_creates_missing_parent_and_fsyncs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "new" / "dir" / "status.json"
+            with mock.patch.object(D.os, "fsync") as fsync:
+                D.atomic_write(target, "ok\n")
+            self.assertEqual(target.read_text(), "ok\n")
+            fsync.assert_called_once()
+
+    def test_failure_unlinks_temp_and_keeps_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "status.json"
+            target.write_text("old\n")
+            with mock.patch.object(D.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    D.atomic_write(target, "new\n")
+            self.assertEqual(target.read_text(), "old\n")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["status.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

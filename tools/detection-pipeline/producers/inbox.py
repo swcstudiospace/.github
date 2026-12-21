@@ -43,7 +43,9 @@ def append_events(inbox, events, retain_hours=168, now=None):
     cutoff = now - timedelta(hours=retain_hours)
     with open(inbox.with_name(inbox.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        existing = inbox.read_text(encoding="utf-8").splitlines() if inbox.exists() else []
+        # Split on "\n" only: splitlines() also breaks on U+2028/U+2029/U+0085,
+        # which a raw (legacy) journal message may carry inside a JSON string.
+        existing = inbox.read_text(encoding="utf-8").split("\n") if inbox.exists() else []
         kept, ids, trimmed = [], set(), 0
         for line in existing:
             if not line.strip():
@@ -76,7 +78,9 @@ def append_events(inbox, events, retain_hours=168, now=None):
             stamp = parse_ts(event.get("timestamp")) if isinstance(event, dict) else None
             if stamp is not None and stamp < cutoff:
                 continue
-            fresh.append(json.dumps(event, sort_keys=True, ensure_ascii=False))
+            # ensure_ascii=True (default): escapes U+2028/U+2029/U+0085 etc. so
+            # no raw separator can split one event into malformed lines later.
+            fresh.append(json.dumps(event, sort_keys=True))
         if trimmed:
             atomic_write(inbox, "".join(line + "\n" for line in kept + fresh))
         elif fresh:
@@ -90,6 +94,7 @@ def append_events(inbox, events, retain_hours=168, now=None):
 def atomic_write(path, text):
     """Replace `path` with `text` so a reader sees the old or the new file, never half."""
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:

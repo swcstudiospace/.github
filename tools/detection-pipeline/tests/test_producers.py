@@ -88,6 +88,26 @@ class InboxTests(TmpCase):
         self.assertEqual(inbox.append_events(self.inbox, [stamped("a", 1)], now=NOW), (0, 0))
         self.assertEqual(self.inbox.read_bytes(), before)
 
+    def test_unicode_line_separators_survive_append_and_trim_rewrite(self):
+        for sep in (" ", " ", ""):
+            with self.subTest(sep=repr(sep)):
+                inbox_path = self.dir / f"inbox-{ord(sep)}.jsonl"
+                msg = f"a{sep}b"
+                # Legacy/raw line already in the inbox must not be split on read.
+                inbox_path.write_text(
+                    json.dumps(stamped("old", 500)) + "\n"
+                    + json.dumps(stamped("raw", 1, message=msg), ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                appended, trimmed = inbox.append_events(
+                    inbox_path, [stamped("fresh", 1, message=msg)], now=NOW)
+                self.assertEqual((appended, trimmed), (1, 1))
+                lines = [ln for ln in inbox_path.read_text(encoding="utf-8").split("\n") if ln.strip()]
+                self.assertEqual(len(lines), 2)
+                events = [json.loads(ln) for ln in lines]
+                self.assertEqual([e["message"] for e in events], [msg, msg])
+                self.assertNotIn(sep, inbox_path.read_text(encoding="utf-8").split("\n")[1])
+
     def test_trim_rewrite_leaves_no_temp_files_behind(self):
         self.inbox.write_text(json.dumps(stamped("old", 500)) + "\n")
         inbox.append_events(self.inbox, [], retain_hours=1, now=NOW)
