@@ -18,13 +18,16 @@ Exit 0 = admitted. Exit 1 = refused (reason on stdout). Exit 2 = usage.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+import yaml
 
 MAX_JSON_BYTES = 256 * 1024
 MAX_RULE_BYTES = 64 * 1024
@@ -120,12 +123,29 @@ def git(repo: Path, *args: str) -> str:
 # --- author -----------------------------------------------------------------
 
 
-def corpus_rule_ids(repo: Path) -> set[str]:
-    import yaml
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate mapping keys.
 
+    The detection pipeline's lint stage rejects duplicate keys, so a draft
+    that handoff read last-key-wins could mean a different rule downstream
+    than the one that was admitted (review finding, PR #82 round 3).
+    """
+
+    def construct_mapping(self, node, deep=False):
+        seen: set[Any] = set()
+        for key_node, _value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            with contextlib.suppress(TypeError):
+                if key in seen:
+                    raise Refused(f"duplicate YAML key {key!r}")
+                seen.add(key)
+        return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
+
+
+def corpus_rule_ids(repo: Path) -> set[str]:
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
-        data = yaml.safe_load(path.read_text())
+        data = _UniqueKeyLoader(path.read_text()).get_single_data()
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
     return ids
@@ -133,10 +153,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
 def check_rule(raw: bytes, existing_ids: set[str]) -> str:
     """The drafted rule's id, once the rule meets the org's shape for a draft and its id is new."""
-    import yaml
-
     try:
-        rule = yaml.safe_load(raw)
+        rule = _UniqueKeyLoader(raw).get_single_data()
     except yaml.YAMLError as exc:
         raise Refused(f"draft rule is not valid YAML ({exc})") from exc
     if not isinstance(rule, dict):
@@ -318,17 +336,24 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
             admitted.append(admit_drop(drop, known, seen))
         except Refused as exc:
             raise Refused(f"refused drop {drop!r:.120}: {exc}") from exc
-    written = []
+    # Stage every write first (destinations checked for all drops), then write:
+    # a refusal halfway must leave the checkout exactly as it was found.
+    staged: list[tuple[Path, str, bytes]] = []
     for drop in admitted:
         slug = re.sub(r"[^a-z0-9]+", "-", str(drop["id"]).lower()).strip("-")
+        if not slug:
+            raise Refused(f"drop id {drop['id']!r} produces an empty intel slug")
         rel = f"intel/{today}-{slug}.json"
         dest = repo / rel
         if dest.exists() or dest.is_symlink():
             raise Refused(f"{rel} already exists")
+        staged.append((dest, rel, (json.dumps(drop, indent=2) + "\n").encode()))
+    written = []
+    for dest, rel, payload in staged:
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
-                handle.write((json.dumps(drop, indent=2) + "\n").encode())
+                handle.write(payload)
         except FileExistsError:
             raise Refused(f"{rel} already exists") from None
         written.append(rel)
@@ -342,7 +367,15 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
 def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshold: float) -> str:
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
     data = json.loads(clusters_path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
+        raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
+    for entry in clusters:
+        if not isinstance(entry, dict) or not isinstance(entry.get("rule_id"), str) or any(
+            not isinstance(entry.get(field), (int, float)) or isinstance(entry.get(field), bool)
+            for field in ("alerts", "false_positive", "true_positive")
+        ):
+            raise Refused(f"cluster entry malformed: {str(entry)[:80]!r}")
     eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
     proposals = []
     if proposals_path is not None:

@@ -179,6 +179,10 @@ class AuthorTests(Case):
                 self.stage(rule=rule)
                 self.assertRefused(needle)
 
+    def test_refuses_a_rule_with_duplicate_yaml_keys(self):
+        self.stage(rule=RULE + "status: live\n")
+        self.assertRefused("duplicate")
+
     def test_refuses_a_fixture_that_is_not_an_object(self):
         self.write("draft/files/tests/evil_shell/negative/001.json", [1, 2])
         self.assertRefused("is not a JSON object")
@@ -327,6 +331,27 @@ class IntakeTests(Case):
         self.assertRefused({"drops": [self.drop()]}, "already exists")
         self.assertEqual(json.loads(outside.read_text()), {"id": "untouched"})
 
+    def test_a_later_existing_destination_files_neither_drop(self):
+        self.write("work/intel/2026-12-20-cve-2026-0002.json", {"id": "kept"})
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "existing second destination")
+        self.assertRefused(
+            {"drops": [self.drop(), self.drop(id="CVE-2026-0002", indicators=[])]}, "already exists")
+
+    def test_refuses_a_drop_whose_id_yields_no_slug(self):
+        self.write("items/new-items.json", [
+            {"source": "cisa-kev", "id": "!!!", "title": "T", "vendor": "V", "product": "P",
+             "description": "d", "references": []}])
+        self.write("drops/drops.json", {"drops": [
+            {"id": "!!!", "source": "cisa-kev", "summary": "A flaw.", "techniques": [],
+             "indicators": [], "sample_events": [], "references": [], "context_only": True}]})
+        code, out = run(["intake", "--items", str(self.tmp / "items/new-items.json"),
+                         "--drops", str(self.tmp / "drops/drops.json"), "--repo", str(self.repo),
+                         "--date", "2026-12-20", "--out", str(self.tmp / "admitted.json")])
+        self.assertEqual(code, 1, out)
+        self.assertIn("empty intel slug", out)
+        self.assertEqual(self.changed(), [])
+
     def test_refuses_to_overwrite_an_existing_drop_file(self):
         self.write("work/intel/2026-12-20-cve-2026-0001.json", {"id": "kept"})
         self.git("add", "-A")
@@ -335,6 +360,13 @@ class IntakeTests(Case):
 
 
 class TuneTests(Case):
+    def test_refuses_a_malformed_clusters_file(self):
+        self.write("clusters/clusters.json", {"clusters": "nope"})
+        with self.assertRaises(H.Refused):
+            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+        self.write("clusters/clusters.json", {"clusters": [{"rule_id": "x", "alerts": "five"}]})
+        with self.assertRaises(H.Refused):
+            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
     A, B = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
 
     def report(self, proposals=None, truncated=False, threshold="3"):

@@ -163,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > prompt.md <<'EOF'
-          Read new-items.json (fresh threat-intel items, already
+          Read items/new-items.json (fresh threat-intel items, already
           deduped). For each item produce one intel drop in the org
           schema:
           {"id": <the item id>, "source": <its source>,
@@ -231,7 +231,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: intel-new-items
-          path: items
+          path: .
 
       - name: Download the mapped drops
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
