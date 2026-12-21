@@ -45,7 +45,9 @@ def append_events(inbox, events, retain_hours=168, now=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Split on "\n" only: splitlines() also breaks on U+2028/U+2029/U+0085,
         # which a raw (legacy) journal message may carry inside a JSON string.
-        existing = inbox.read_text(encoding="utf-8").split("\n") if inbox.exists() else []
+        # errors="replace": one undecodable line must stay a (loudly malformed)
+        # line, not poison every producer run until manual surgery.
+        existing = inbox.read_text(encoding="utf-8", errors="replace").split("\n") if inbox.exists() else []
         kept, ids, trimmed = [], set(), 0
         for line in existing:
             if not line.strip():
@@ -68,10 +70,16 @@ def append_events(inbox, events, retain_hours=168, now=None):
             kept.append(line)
         fresh = []
         for event in events:
-            event_id = str(event["event_id"])
-            if event_id in ids:
-                continue
-            ids.add(event_id)
+            # Tolerate events with no event_id (undated/legacy shape), like the
+            # existing-line path above: they cannot be deduplicated by id, but
+            # they must not abort the batch (which would stall the journal
+            # cursor on the same batch forever).
+            raw_id = event.get("event_id") if isinstance(event, dict) else None
+            if raw_id is not None:
+                event_id = str(raw_id)
+                if event_id in ids:
+                    continue
+                ids.add(event_id)
             # Drop incoming events already past retention (undated ones are
             # kept, like undated lines already in the inbox), so a producer
             # re-offering an expired event cannot resurrect it after a trim.
@@ -81,13 +89,11 @@ def append_events(inbox, events, retain_hours=168, now=None):
             # ensure_ascii=True (default): escapes U+2028/U+2029/U+0085 etc. so
             # no raw separator can split one event into malformed lines later.
             fresh.append(json.dumps(event, sort_keys=True))
-        if trimmed:
+        # Every write goes through atomic_write (temp file + os.replace), not
+        # open(..., "a"): the evaluator does not take the inbox lock before
+        # reading, so an in-place append could be observed half-written.
+        if trimmed or fresh:
             atomic_write(inbox, "".join(line + "\n" for line in kept + fresh))
-        elif fresh:
-            with open(inbox, "a", encoding="utf-8") as out:
-                out.write("".join(line + "\n" for line in fresh))
-                out.flush()
-                os.fsync(out.fileno())
         return len(fresh), trimmed
 
 

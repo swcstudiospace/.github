@@ -703,6 +703,31 @@ class EvaluateTests(PipelineCase):
         self.assertIn("verdicts_written=0", out)
         self.assertIn("verdicts_deduped=1", out)
 
+    def test_verdict_with_unicode_line_separator_still_dedupes(self):
+        bound = self.bound_rule()
+        event = {"hit": True, "message": "a b cd"}
+        legacy = {"rule_id": bound["id"], "event": event}
+        self.verdicts.write_text(json.dumps(legacy, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.events.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0)
+        self.assertNotIn("unreadable", out)
+        self.assertIn("verdicts_written=0", out)
+        self.assertIn("verdicts_deduped=1", out)
+
+    def test_editing_the_rule_reverdicts_its_backlog(self):
+        self.bound_rule()
+        self.events.write_text('{"hit": true, "n": 1}\n')
+        self.evaluate()
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_deduped=1", out)
+        self.rule("bound", title="Edited rule")
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=1", out)
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=0", out)
+        self.assertIn("verdicts_deduped=1", out)
+
     def test_events_differing_only_in_event_id_are_distinct_occurrences(self):
         self.bound_rule()
         self.events.write_text('{"hit": true, "event_id": "a"}\n{"hit": true, "event_id": "b"}\n')

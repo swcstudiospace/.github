@@ -108,6 +108,27 @@ class InboxTests(TmpCase):
                 self.assertEqual([e["message"] for e in events], [msg, msg])
                 self.assertNotIn(sep, inbox_path.read_text(encoding="utf-8").split("\n")[1])
 
+    def test_event_without_event_id_is_appended_not_fatal(self):
+        appended, trimmed = inbox.append_events(
+            self.inbox, [{"message": "undated legacy"}, stamped("a", 1)], now=NOW)
+        self.assertEqual((appended, trimmed), (2, 0))
+        events = self.lines()
+        self.assertEqual(events[0], {"message": "undated legacy"})
+        self.assertEqual(events[1]["event_id"], "a")
+
+    def test_non_utf8_line_does_not_poison_the_inbox(self):
+        self.inbox.write_bytes(b"\xff\xfe not utf8\n" + (json.dumps(stamped("a", 1)) + "\n").encode())
+        appended, trimmed = inbox.append_events(self.inbox, [stamped("b", 1)], now=NOW)
+        self.assertEqual((appended, trimmed), (1, 0))
+        text = self.inbox.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("not utf8", text)
+        self.assertIn('"b"', text)
+
+    def test_fresh_append_rewrites_atomically_not_in_place(self):
+        with mock.patch.object(inbox, "atomic_write", wraps=inbox.atomic_write) as spy:
+            inbox.append_events(self.inbox, [stamped("a", 1)], now=NOW)
+        spy.assert_called_once()
+
     def test_trim_rewrite_leaves_no_temp_files_behind(self):
         self.inbox.write_text(json.dumps(stamped("old", 500)) + "\n")
         inbox.append_events(self.inbox, [], retain_hours=1, now=NOW)

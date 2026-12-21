@@ -739,31 +739,56 @@ def pack_hash(pack: Path):
     return digest.hexdigest()
 
 
-def verdict_key(rule_id, event):
-    """Identity of a verdict: the rule plus the canonical bytes of the event
-    it fired on. The inbox is re-read on every run, so without an identity
-    the same event is re-verdicted forever; with it, an event yields one
-    verdict per rule for as long as it sits in the inbox. Two genuinely
-    distinct occurrences must therefore differ in content: producers stamp
-    `timestamp` and a unique `event_id` (docs/dac/event-schema.md)."""
+def rule_hash(rule_data, binding_entry):
+    """Hash of the rule content plus its binding: editing either changes it,
+    so events verdicted by an older rule version are re-evaluated."""
+    blob = json.dumps(
+        {"rule": rule_data, "binding": binding_entry},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def verdict_key(rule_id, event, rule_hash_value=None):
+    """Identity of a verdict: the rule, its content hash, and the canonical
+    bytes of the event it fired on. The inbox is re-read on every run, so
+    without an identity the same event is re-verdicted forever; with it, an
+    event yields one verdict per rule version for as long as it sits in the
+    inbox. Editing a rule changes its hash, so its inbox backlog is
+    re-evaluated instead of staying deduped under the old version. Two
+    genuinely distinct occurrences must therefore differ in content:
+    producers stamp `timestamp` and a unique `event_id`
+    (docs/dac/event-schema.md). Without a rule hash (direct callers and
+    pre-hash verdict lines) the key is the legacy rule+event hash."""
     blob = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(f"{rule_id}\n{blob}".encode("utf-8")).hexdigest()
+    if rule_hash_value is None:
+        return hashlib.sha256(f"{rule_id}\n{blob}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{rule_id}\n{rule_hash_value}\n{blob}".encode("utf-8")).hexdigest()
 
 
-def seen_verdict_keys(verdicts_path: Path):
+def seen_verdict_keys(verdicts_path: Path, rule_hashes=None):
     """Keys of verdicts already on disk. Lines written before `verdict_key`
-    existed are keyed from their own rule_id and event, so the first run after
-    an upgrade does not re-verdict the whole backlog. Unreadable lines cannot
-    contribute a key; they are counted so the evaluator can say so."""
+    existed are keyed from their own rule_id and event (with the current
+    rule hash when the caller supplies one, so they still suppress their
+    event); keyed lines written by an older rule version keep their old key
+    and so no longer suppress the event under the edited rule. Unreadable
+    lines cannot contribute a key; they are counted so the evaluator can
+    say so."""
     seen, unreadable = set(), 0
     if not verdicts_path.is_file():
         return seen, unreadable
-    for line in verdicts_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    # Split on "\n" only (like load_events_file/cmd_evaluate): splitlines()
+    # also breaks on U+2028/U+2029/U+0085 inside a JSON string.
+    for line in verdicts_path.read_text(encoding="utf-8", errors="replace").split("\n"):
         if not line.strip():
             continue
         try:
             record = json.loads(line)
-            key = record.get("verdict_key") or verdict_key(record["rule_id"], record["event"])
+            if not record.get("verdict_key"):
+                hashes = rule_hashes or {}
+                key = verdict_key(record["rule_id"], record["event"], hashes.get(str(record["rule_id"])))
+            else:
+                key = record["verdict_key"]
             if not isinstance(key, str):
                 raise TypeError(f"verdict_key is not a string: {key!r}")
             seen.add(key)
@@ -841,7 +866,11 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
             return 2
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={len(events)}")
     written = deduped = 0
-    seen, unreadable = seen_verdict_keys(verdicts_path)
+    rule_hashes = {
+        str(rule["data"]["id"]): rule_hash(rule["data"], bound[str(rule["data"]["id"])])
+        for rule in rules
+    }
+    seen, unreadable = seen_verdict_keys(verdicts_path, rule_hashes)
     if unreadable:
         print(f"::warning::{verdicts_path}: {unreadable} unreadable line(s) cannot be used for dedup")
     with verdicts_path.open("a") as out:
@@ -858,7 +887,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 continue
             for index in sorted(hits):
                 event = events[index]
-                key = verdict_key(str(rule["data"]["id"]), event)
+                key = verdict_key(str(rule["data"]["id"]), event, rule_hashes[str(rule["data"]["id"])])
                 if key in seen:
                     deduped += 1
                     continue
@@ -867,6 +896,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                     json.dumps(
                         {
                             "verdict_key": key,
+                            "rule_hash": rule_hashes[str(rule["data"]["id"])],
                             "rule_id": str(rule["data"]["id"]),
                             "rule": rule["data"].get("title"),
                             "target": entry.get("target"),

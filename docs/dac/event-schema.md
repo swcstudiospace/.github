@@ -42,9 +42,11 @@ in the detections repository).
 
 ## Identity and dedup
 
-A verdict is identified by `sha256(rule_id + "\n" + canonical_json(event))`
-(`pipeline.py` `verdict_key`). The inbox is re-read every hour, so an event that
-stays in the inbox is verdicted once, not once per run. Consequence for
+A verdict is identified by `sha256(rule_id + "\n" + rule_hash + "\n" + canonical_json(event))`
+(`pipeline.py` `verdict_key`), where `rule_hash` is a hash of the rule content
+plus its binding. The inbox is re-read every hour, so an event that
+stays in the inbox is verdicted once per rule version, not once per run;
+editing a rule changes its hash and its backlog is re-evaluated. Consequence for
 producers: two genuinely distinct occurrences must differ in content, which is
 what `timestamp` + `event_id` guarantee. A producer that emits identical bytes
 for two occurrences will see the second one swallowed.
@@ -52,7 +54,7 @@ for two occurrences will see the second one swallowed.
 ## Bounds
 
 - Retention: producers trim dated events older than 168 h (`--retain-hours`).
-- Writes: one exclusive lock (`events.jsonl.lock`); appends are `fsync`ed; a trim
+- Writes: one exclusive lock (`events.jsonl.lock`); every write (append or trim)
   rewrites through a temp file and `os.replace`, so a reader sees the old or the
   new file, never half of either.
 - A malformed line is left in place on purpose: the evaluator names it and exits
