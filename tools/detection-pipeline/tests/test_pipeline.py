@@ -1132,6 +1132,9 @@ class Run9HardeningTests(PipelineCase):
         self.assertIsNone(P.regex_problem(r"\d+(?:[ ])\d+(?:[ ])\d+(?:[ ])\d+$"))
         # ANY (.) matches a digit too, so it bounds nothing and must not reset.
         self.assertIsNotNone(P.regex_problem(r"\d+.\d+.\d+.\d+$"))
+        # Overlapping category/range classes between repeats bound nothing either.
+        self.assertIsNotNone(P.regex_problem(r"\d+[\d]\d+[\d]\d+[\d]\d+$"))
+        self.assertIsNotNone(P.regex_problem(r"\d+[0-9]\d+[0-9]\d+[0-9]\d+$"))
 
     def test_zero_rules_bound_is_an_error_not_a_clean_evaluation(self):
         (self.corpus / "events.jsonl").write_text("")

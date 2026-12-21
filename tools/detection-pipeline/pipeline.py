@@ -311,7 +311,9 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
         elif op == _re_parser.POSSESSIVE_REPEAT:
             if _sequence_is_catastrophic(arg[2]):
                 return True
-        elif op in (_re_parser.LITERAL, _re_parser.AT, _re_parser.IN):
+        elif op in (_re_parser.LITERAL, _re_parser.AT) or (
+            op == _re_parser.IN and _in_is_literal_only(arg)
+        ):
             run = 0
         elif op == _re_parser.BRANCH:
             run = 0
@@ -320,11 +322,21 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
                     return True
         elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
             wrapped = _wrapped_subpattern(arg)
-            if len(wrapped) == 1 and wrapped[0][0] == _re_parser.IN:
-                run = 0  # a one-character class separator bounds neighbours like a literal
+            if len(wrapped) == 1 and wrapped[0][0] == _re_parser.IN and _in_is_literal_only(wrapped[0][1]):
+                run = 0  # a literal-only class separator bounds neighbours like a literal
             if _sequence_is_catastrophic(wrapped):
                 return True
     return False
+
+
+def _in_is_literal_only(arg: Any) -> bool:
+    r"""True when a charset node holds only literal characters.
+
+    A category or range separator (`[\d]`, `[0-9]`, `[\w]`) can match the same
+    characters as the neighbouring repeats, so it bounds nothing and must not
+    reset the run; a negated class is likewise not a literal separator.
+    """
+    return bool(arg) and all(member_op == _re_parser.LITERAL for member_op, _ in arg)
 
 
 def _pattern_is_catastrophic(pattern: str) -> bool:
