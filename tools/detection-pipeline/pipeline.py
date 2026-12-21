@@ -1121,7 +1121,10 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
     def fail(message, code=2):
         print(f"::error::{message}")
         problems.append(message)
-        emit(report, {"stage": "evaluate", "error": message, "problems": problems})
+        # Snapshot every problem collected so far (e.g. unloadable/missing
+        # rules) so this single report is complete; callers `return fail(...)`
+        # so no later success emit can overwrite it.
+        emit(report, {"stage": "evaluate", "error": message, "problems": list(problems)})
         return code
 
     if not bindings_path.is_file():
@@ -1182,6 +1185,26 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
         digest = pack_hash(pack)
     except ValueError as exc:
         return fail(str(exc))
+    if problems:
+        # Unloadable/missing bound rules already collected above: abort with
+        # this single complete report instead of running to a successful
+        # completion whose emit would overwrite it, and write no verdicts.
+        # (Fatal events/pack_hash problems took the `return fail(...)` path
+        # above, which snapshots these same problems into its one report.)
+        emit(
+            report,
+            {
+                "stage": "evaluate",
+                "error": problems[-1],
+                "pack_hash": digest,
+                "rules_bound": len(rules),
+                "events": len(events),
+                "verdicts_written": 0,
+                "errors": errors,
+                "problems": list(problems),
+            },
+        )
+        return 1
     print(f"pack_hash={digest} rules_bound={len(rules)} events={len(events)}")
     written = 0
     with verdicts_path.open("a") as out:

@@ -1146,6 +1146,39 @@ class Round2HardeningTests(PipelineCase):
         with mock.patch.object(P, "MAX_FILE_BYTES", 8):
             self.assertEqual(P.pack_techniques(self.corpus), set())
 
+    def test_evaluate_late_failure_report_keeps_unloadable_and_missing_problems(self):
+        self.patch_matcher()
+        present = self.rule("present")
+        missing_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "missing-bound"))
+        self.write("rules/bad.yml", "title: t\ndetection: [unclosed\n")
+        self.write(
+            "deploy/bindings.json",
+            {"bindings": [{"id": present["id"], "target": "t", "mode": "live"}, {"id": missing_id, "target": "t", "mode": "live"}]},
+        )
+        report = self.corpus / "ev.json"
+        verdicts = self.corpus / "v.jsonl"
+        events = self.corpus / "ev.jsonl"
+        # Later UTF-8 failure: the one report must keep unloadable + missing.
+        events.write_bytes(b"\xff\xfe\n")
+        rc, _ = run(P.cmd_evaluate, self.corpus, events, verdicts, str(report))
+        self.assertEqual(rc, 2)
+        problems = "\n".join(json.loads(report.read_text())["problems"])
+        self.assertIn("cannot load rule", problems)
+        self.assertIn(f"binds rule {missing_id}", problems)
+        self.assertIn("not UTF-8", problems)
+        self.assertFalse(verdicts.exists())
+        # Valid events: missing/unloadable abort (rc 1, complete problems,
+        # no verdicts, no overwriting success report).
+        events.write_text('{"hit": true}\n')
+        rc, _ = run(P.cmd_evaluate, self.corpus, events, verdicts, str(report))
+        self.assertEqual(rc, 1)
+        body = json.loads(report.read_text())
+        problems = "\n".join(body["problems"])
+        self.assertIn("cannot load rule", problems)
+        self.assertIn(f"binds rule {missing_id}", problems)
+        self.assertEqual(body["verdicts_written"], 0)
+        self.assertFalse(verdicts.exists())
+
     def test_evaluate_rejects_duplicate_binding_ids(self):
         self.patch_matcher()
         bound = self.rule("bound")
