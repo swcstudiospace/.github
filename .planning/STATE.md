@@ -228,3 +228,17 @@ Webhook (owner action, advised this run): URL `https://detections-webhook.swcstu
 membership, team, push, public; secret file `/etc/detections-evaluator/github-webhook.secret`
 (0600 root) must match the GitHub org webhook secret. Receiver stays uninstalled until
 the hostname/DNS/cert exist.
+
+
+## Addendum 2026-12-21 (Run 12, template fix)
+
+Org #89 merged at recorded 5/5: template hard-coded model envs removed (verified identical
+to pinned driver defaults at 5a16401 in driver source), step-level fork guard added to the
+driver step, template setup-node pin aligned. Detections caller byte-synced (#18, recorded
+5/5). Marketing exemplar #324 updated to the fixed template: lint/build green, self-5/5,
+but that repo's reviewer instance still drivers 1/5 on dispositioned template items
+(F-1 stale — guard present at head; F-2 bun --config empirically refuted on Bun 1.4.0;
+F-4/F-5/F-6 dispositioned in #89) while the identical file passed driver 5/5 in org and
+detections. #324 left open for owner decision; SPE-52927 sweep remains blocked on
+reviewer-instance variance, not sync mechanics. #87 round 2 still queued at last check;
+#85 remains open at the driver gate (owner call, R11-1).
