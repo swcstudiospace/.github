@@ -680,18 +680,21 @@ class AuthorTests(Case):
         import types
         import unittest.mock as mock
 
-        # F-89: missing deploy/ bootstraps from HEAD bindings (write recreates it).
+        # F-89: a missing deploy/ parent refuses; it is not conflated with
+        # a missing bindings file and the tree is not recreated.
         bindings = self.repo / "deploy/bindings.json"
         original = bindings.read_bytes()
         bindings.unlink()
         (self.repo / "deploy").rmdir()
         code, out = self.admit()
-        self.assertEqual(code, 0, out)
-        self.assertTrue(bindings.exists())
+        self.assertEqual(code, 1, out)
+        self.assertIn("parent directory does not exist", out)
+        self.assertFalse((self.repo / "deploy").exists())
         # Restore the pre-admission tree for the segments below.
         for rel in ("rules/linux/evil_shell.yml", "tests/evil_shell/positive/001.json",
                     "tests/evil_shell/negative/001.json"):
             (self.repo / rel).unlink(missing_ok=True)
+        (self.repo / "deploy").mkdir()
         bindings.write_bytes(original)
         # F-109: disjoint construct_object on a nested subtree re-charges.
         loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
@@ -1398,6 +1401,59 @@ class AuthorTests(Case):
         with mock.patch.object(H.os, "mkdir", side_effect=PermissionError("denied")):
             with self.assertRaises(H.Refused):
                 H._ensure_parent(self.repo / "newdir" / "sub", [], self.repo)
+
+    def test_round1_regressions_f88_f90_f91_f92(self):
+        import unittest.mock as mock
+
+        # F-88: an expected-content mismatch by oversize refuses and
+        # leaves the destination intact without reading to EOF.
+        target = self.repo / "deploy/growing.json"
+        target.write_bytes(b"x" * 200_000)
+        with self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, b"short"))
+        self.assertEqual(target.read_bytes(), b"x" * 200_000)
+        target.unlink()
+        # F-90: expansion overflow is the typed subclass, and a plain
+        # Refused that merely mentions "alias expansion" in prose takes
+        # the malformed-skip path instead of failing closed.
+        lines = ["a0: &a0 [x, x]"]
+        for i in range(1, 25):
+            lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+        with self.assertRaises(H._ExpansionRefused):
+            H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule")
+        with mock.patch.object(H, "_load_yaml",
+                               side_effect=H.Refused("prose alias expansion mention")):
+            self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+        # F-91: alternating cached deliveries of a mapping and its nested
+        # mapping each charge their subtree against the cumulative budget.
+        loader = H._UniqueKeyLoader("x: &s {a: {b: 1}}\n")
+        try:
+            node = loader.get_single_node()
+            outer = node.value[0][1]
+            inner = outer.value[0][1]
+            loader.construct_object(outer, deep=True)
+            loader._max_expanded_nodes = loader._expanded_budget_used + 7
+            loader.construct_object(outer, deep=True)  # cached delivery: charges 5
+            with self.assertRaises(H.Refused):
+                loader.construct_object(inner, deep=True)  # cached delivery: 3 > 2 left
+        finally:
+            loader.dispose()
+        # F-92: a refusing scan of an oversized legacy file skips only
+        # that file (warning); other corpus ids still come back.
+        self.write("work/rules/linux/huge92.yml",
+                   "# " + "z" * (H.MAX_CORPUS_RULE_BYTES + 100) + "\n")
+        real_scan = H._scan_corpus_ids
+
+        def flaky_scan(buf):
+            if len(buf) > H.MAX_CORPUS_RULE_BYTES:
+                raise H.Refused("corpus anchor scan exceeds the anchor cap")
+            return real_scan(buf)
+
+        buf = io.StringIO()
+        with mock.patch.object(H, "_scan_corpus_ids", flaky_scan), \
+                contextlib.redirect_stdout(buf):
+            self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+        self.assertIn("skipping oversized corpus rule", buf.getvalue())
 
     def test_load_yaml_loader_init_failure_becomes_refused(self):
         # F-54: construction inside try; YAMLError -> Refused.

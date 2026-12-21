@@ -94,6 +94,10 @@ class _ParentMissing(Refused):
     """Parent directory genuinely absent (typed, so callers never match on message text)."""
 
 
+class _ExpansionRefused(Refused):
+    """YAML alias expansion exceeded its budget (typed, so callers never match on message text)."""
+
+
 def clean(value: object, limit: int = 600) -> str:
     """Model text made inert for an issue or PR body.
 
@@ -190,7 +194,7 @@ class _BoundedLoader(yaml.SafeLoader):
             node = stack.pop()
             count += 1
             if count > budget:
-                raise Refused(
+                raise _ExpansionRefused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
             # F-124/F-135/F-68: record only collection nodes (the only
@@ -232,7 +236,7 @@ class _BoundedLoader(yaml.SafeLoader):
             node = stack.pop()
             count += 1
             if count > budget:
-                raise Refused(
+                raise _ExpansionRefused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
             if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
@@ -344,6 +348,25 @@ class _UniqueKeyLoader(_BoundedLoader):
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
 
+    def _discard_pending_subtree(self, root_node) -> None:
+        pending = getattr(self, "_construction_pending", None)
+        if pending is None:
+            return
+        seen: set[int] = set()
+        stack = [root_node]
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            pending.discard(id(node))
+            if isinstance(node, yaml.MappingNode):
+                for key_node, value_node in node.value:
+                    stack.append(key_node)
+                    stack.append(value_node)
+            elif isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+
     def construct_object(self, node, deep=False):
         # F-109: every collection entry point is checked here, not only
         # direct construct_mapping/construct_sequence calls. A subtree
@@ -356,16 +379,23 @@ class _UniqueKeyLoader(_BoundedLoader):
         # single dispatch is charged once). Scalars skip: they cannot
         # reference themselves, and _check_tree itself constructs keys.
         if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
-            self._check_tree(node)
-            # Cache hit: super() returns without dispatching construct_*, so
-            # no entry below consumes the pending charge _check_tree just
-            # made; discard it here or the next disjoint call looks pending.
             _was_cached = node in getattr(self, "constructed_objects", {})
+            _top_level = getattr(self, "_construct_depth", 0) == 0
+            _budget_before = getattr(self, "_expanded_budget_used", 0)
+            self._check_tree(node)
+            _cache_delivery = _was_cached and _top_level
+            if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
+                # F-91: _check_tree charged nothing (a pending credit from
+                # an earlier walk still covered this node), but this cached
+                # delivery hands the built graph out again, so charge the
+                # subtree now. The discard below clears every pending
+                # credit in the subtree, so no descendant delivery is free.
+                self._charge_expanded_again(node)
             try:
                 return super().construct_object(node, deep=deep)
             finally:
-                if _was_cached:
-                    getattr(self, "_construction_pending", set()).discard(id(node))
+                if _cache_delivery:
+                    self._discard_pending_subtree(node)
         return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
@@ -1426,10 +1456,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     A file that cannot be read at all cannot be scanned, so it refuses
     explicitly rather than failing open. That includes a non-regular
     corpus entry (directory, FIFO or device): it is refused as such
-    instead of blocking on open. Likewise a scan that cannot finish
-    within its anchor/CPU caps refuses (fail closed) rather than
-    silently dropping ids; only a parse failure with a completed scan
-    is skipped with a warning.
+    instead of blocking on open. An oversized file whose chunked scan
+    cannot finish within its anchor/CPU caps is skipped with a warning
+    (F-92: one legacy file must not refuse every new draft); a
+    non-oversized scan that cannot finish refuses (fail closed), and a
+    parse failure with a completed scan is skipped with a warning.
     """
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
@@ -1549,8 +1580,42 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # Scan the whole file in bounded chunks (with overlap so an id
                     # straddling a chunk boundary is still seen): padding before
                     # the id must not push it past the first bounded read.
-                    ids.update(_scan_corpus_ids(text))
-                    overlap = _next_overlap(text)
+                    # F-92: a scan/overlap/collect refusal on this
+                    # oversized legacy file skips only this file (with a
+                    # warning) instead of refusing every draft.
+                    _scan_failed = [False]
+
+                    def _scan_failed_warn(exc: Refused) -> None:
+                        _scan_failed[0] = True
+                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
+
+                    def _try_scan(buf: bytes) -> None:
+                        if _scan_failed[0]:
+                            return
+                        try:
+                            ids.update(_scan_corpus_ids(buf))
+                        except Refused as exc:
+                            _scan_failed_warn(exc)
+
+                    def _try_overlap(buf: bytes) -> bytes:
+                        if _scan_failed[0]:
+                            return b""
+                        try:
+                            return _next_overlap(buf)
+                        except Refused as exc:
+                            _scan_failed_warn(exc)
+                            return b""
+
+                    def _try_collect(buf: bytes) -> None:
+                        if _scan_failed[0]:
+                            return
+                        try:
+                            _collect(buf)
+                        except Refused as exc:
+                            _scan_failed_warn(exc)
+
+                    _try_scan(text)
+                    overlap = _try_overlap(text)
                     # F-105: an `id: *anchor` whose definition lands in a
                     # different chunk (forward or backward) must still
                     # resolve: collect refs and anchor UUIDs across chunks.
@@ -1559,15 +1624,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     anchor_aliases: dict[bytes, list[bytes]] = {}
                     _collect_work = [0]
                     _collect_budget = max(size_at_open or len(text), MAX_CORPUS_RULE_BYTES) * 20
-                    # F-113: over-budget chunked scans fail closed (below):
-                    # an incomplete anchor graph must never be resolved.
-                    _collect_exceeded = [False]
-                    _scan_incomplete = False
+                    # F-93: no incomplete-scan flag is needed -- _collect
+                    # raises on budget excess and _try_collect/_scan_failed
+                    # skip this oversized file (F-92); an incomplete graph
+                    # is never resolved because the skip check below
+                    # continues before _resolve_chunked is called.
 
                     def _collect(buf: bytes) -> None:
-                        nonlocal _scan_incomplete
-                        if _collect_exceeded[0]:
-                            return
                         _clit = _literal_ranges(buf)
                         _clit_starts = [r[0] for r in _clit]
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
@@ -1607,10 +1670,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
                                 anchor_aliases[am.group(1)] = targets
 
-                    _collect(text)
+                    _try_collect(text)
                     read_total = len(text)
                     scanned_total = len(text)  # F-72: overlap-rescan CPU budget
                     while size_at_open is None or read_total < size_at_open:
+                        if _scan_failed[0]:
+                            break
                         chunk = handle.read(64 * 1024)
                         if not chunk:
                             break
@@ -1618,11 +1683,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         buffer = overlap + chunk
                         scanned_total += len(buffer)
                         if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
-                            raise Refused(f"corpus rule {path.name}: scan exceeds the CPU budget; "
-                                          "cannot verify rule-id uniqueness")
-                        ids.update(_scan_corpus_ids(buffer))
-                        _collect(buffer)
-                        overlap = _next_overlap(buffer)
+                            _scan_failed_warn(Refused(
+                                f"corpus rule {path.name}: scan exceeds the CPU budget"))
+                            break
+                        _try_scan(buffer)
+                        _try_collect(buffer)
+                        overlap = _try_overlap(buffer)
+                    if _scan_failed[0]:
+                        continue  # F-92/F-93: never resolve/check an incomplete oversized scan
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -1680,10 +1748,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             stack.extend(edges)
                         return found
 
-                    if _scan_incomplete:  # F-113: never resolve an incomplete graph
-                        raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
-                                      "cannot verify rule-id uniqueness")
-                    ids.update(_resolve_chunked())
+                    try:
+                        ids.update(_resolve_chunked())
+                    except Refused as exc:
+                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -1700,7 +1768,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             data = _load_yaml(text, _CorpusLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
         except Refused as exc:
-            if "alias expansion" in str(exc):
+            if isinstance(exc, _ExpansionRefused):
                 # F-121: fail closed. The raw scan only resolves directly
                 # visible / single-anchor UUIDs, so a nested-anchor legacy
                 # id over the expansion cap could be missed and a duplicate
@@ -2226,11 +2294,14 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                     if (opened.st_dev, opened.st_ino) != (second_info.st_dev, second_info.st_ino):
                         raise Refused(f"{path.name}: changed concurrently")
                     cur = b""
-                    while len(cur) <= len(want or b""):
-                        chunk = os.read(cur_fd, 64 * 1024)
+                    _want_len = len(want)
+                    while len(cur) < _want_len:
+                        chunk = os.read(cur_fd, min(64 * 1024, _want_len - len(cur) + 1))
                         if not chunk:
                             break
                         cur += chunk
+                        if len(cur) > _want_len:
+                            break  # oversize already proves mismatch; never read a growing file to EOF
                 finally:
                     with contextlib.suppress(OSError):
                         os.close(cur_fd)
@@ -2446,12 +2517,10 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     # BEFORE generating the new bindings, so its protections cover the read
     # used to build them: distinguishes missing from unreadable-existing
     # and never sizes an attacker-swapped target into memory unbounded.
-    try:
-        bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
-    except _ParentMissing:
-        # F-89: a missing deploy/ bootstraps from HEAD bindings; the write
-        # path below recreates the directory (rollback removes it again).
-        bindings_existed, original_bindings = False, None
+    # F-89: a missing deploy/ parent raises _ParentMissing here and
+    # refuses; it is never conflated with a missing bindings file, so a
+    # removed deploy/ tree is not silently recreated by the write path.
+    bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
     bindings = with_shadow_binding(repo, rule_id, original_bindings)
     bindings_replaced: list[bool] = []
     bindings_written = False
