@@ -179,6 +179,10 @@ class AuthorTests(Case):
                 self.stage(rule=rule)
                 self.assertRefused(needle)
 
+    def test_refuses_a_rule_with_a_yaml_merge_key(self):
+        self.stage(rule=RULE + "extra: &x {status: live}\n<<: *x\n")
+        self.assertRefused("merge keys")
+
     def test_refuses_a_rule_with_duplicate_yaml_keys(self):
         self.stage(rule=RULE + "status: live\n")
         self.assertRefused("duplicate")
@@ -350,6 +354,24 @@ class IntakeTests(Case):
                          "--date", "2026-12-20", "--out", str(self.tmp / "admitted.json")])
         self.assertEqual(code, 1, out)
         self.assertIn("empty intel slug", out)
+        self.assertEqual(self.changed(), [])
+
+    def test_refuses_two_drops_slugging_to_one_destination(self):
+        self.write("items/new-items.json", [
+            {"source": "cisa-kev", "id": "CVE-2026-0001", "title": "T", "vendor": "V",
+             "product": "P", "description": "d", "references": []},
+            {"source": "cisa-kev", "id": "CVE.2026.0001", "title": "T2", "vendor": "V",
+             "product": "P", "description": "d", "references": []}])
+        self.write("drops/drops.json", {"drops": [
+            {"id": "CVE-2026-0001", "source": "cisa-kev", "summary": "A flaw.", "techniques": [],
+             "indicators": [], "sample_events": [], "references": [], "context_only": True},
+            {"id": "CVE.2026.0001", "source": "cisa-kev", "summary": "A flaw.", "techniques": [],
+             "indicators": [], "sample_events": [], "references": [], "context_only": True}]})
+        code, out = run(["intake", "--items", str(self.tmp / "items/new-items.json"),
+                         "--drops", str(self.tmp / "drops/drops.json"), "--repo", str(self.repo),
+                         "--date", "2026-12-20", "--out", str(self.tmp / "admitted.json")])
+        self.assertEqual(code, 1, out)
+        self.assertIn("destination of two drops", out)
         self.assertEqual(self.changed(), [])
 
     def test_refuses_to_overwrite_an_existing_drop_file(self):

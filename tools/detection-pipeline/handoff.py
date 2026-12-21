@@ -134,6 +134,10 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         seen: set[Any] = set()
         for key_node, _value_node in node.value:
+            if key_node.value == "<<":
+                # A merge key can smuggle a second definition of id/status past
+                # this pre-pass; drafted rules simply do not use merges.
+                raise Refused("merge keys (<<) are not allowed in drafted rules")
             key = self.construct_object(key_node, deep=deep)
             with contextlib.suppress(TypeError):
                 if key in seen:
@@ -339,11 +343,15 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     # Stage every write first (destinations checked for all drops), then write:
     # a refusal halfway must leave the checkout exactly as it was found.
     staged: list[tuple[Path, str, bytes]] = []
+    staged_rels: set[str] = set()
     for drop in admitted:
         slug = re.sub(r"[^a-z0-9]+", "-", str(drop["id"]).lower()).strip("-")
         if not slug:
             raise Refused(f"drop id {drop['id']!r} produces an empty intel slug")
         rel = f"intel/{today}-{slug}.json"
+        if rel in staged_rels:
+            raise Refused(f"{rel} is the destination of two drops")
+        staged_rels.add(rel)
         dest = repo / rel
         if dest.exists() or dest.is_symlink():
             raise Refused(f"{rel} already exists")
