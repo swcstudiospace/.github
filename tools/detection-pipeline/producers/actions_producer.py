@@ -30,8 +30,10 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inbox as inbox_mod
 
+# No `attempt`: field availability varies by gh version (the installed gh rejects
+# unknown fields and exits 1); event identity falls back to attempt 1 below.
 RUN_FIELDS = ("databaseId,workflowName,workflowDatabaseId,name,conclusion,status,headBranch,headSha,event,"
-              "updatedAt,url,attempt")
+              "updatedAt,url")
 
 
 def convert(run: Any, repo: str) -> dict[str, Any] | None:
