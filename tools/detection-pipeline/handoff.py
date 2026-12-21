@@ -537,6 +537,53 @@ def _flow_depth_before(text: bytes, pos: int) -> int:
     return depth
 
 
+# Tokens that change flow depth, matched in one C scan (F-121): quoted
+# scalars (closed, else unterminated to EOF) and comments are single
+# tokens so brackets inside them never count, exactly as the per-byte
+# _flow_depth_before walk treats them.
+_FLOW_TOKEN_RE = re.compile(
+    rb'"(?:\\.|[^"\\])*"'
+    rb'|"(?:\\.|[^"\\]*)'
+    rb"|'(?:[^']|'')*'"
+    rb"|'(?:[^']|'')*"
+    rb"|#[^\n]*"
+    rb"|[\[\]{}]",
+    re.S,
+)
+
+
+def _flow_depths_at(text: bytes, positions: list[int]) -> dict[int, int]:
+    """Flow depth before each position, in one token pass (F-121).
+
+    _flow_depth_before is O(offset) per query, so asking it per anchor
+    is quadratic on a file repeating `&a >` lines (one distinct name
+    never trips the distinct-anchor cap). One regex token scan (C
+    speed) plus a Python step per bracket/quote/comment gives every
+    queried depth in O(n + tokens + positions).
+    """
+    depths: dict[int, int] = {}
+    if not positions:
+        return depths
+    ordered = sorted(set(positions))
+    depth = 0
+    idx = 0
+    for tok in _FLOW_TOKEN_RE.finditer(text):
+        while idx < len(ordered) and ordered[idx] <= tok.start():
+            depths[ordered[idx]] = depth
+            idx += 1
+        if idx >= len(ordered):
+            break
+        token = tok.group()
+        if token == b"[" or token == b"{":
+            depth += 1
+        elif token == b"]" or token == b"}":
+            depth = max(0, depth - 1)  # F-101: clamp stray closers
+    while idx < len(ordered):
+        depths[ordered[idx]] = depth
+        idx += 1
+    return depths
+
+
 def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
     """End of an indentless block sequence anchored on the previous line:
     `- item` lines may sit at the key's own indent (F-115), but a
@@ -558,7 +605,8 @@ def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
     return pos
 
 
-def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) -> tuple[int, int]:
+def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
+                             flow_depth: int | None = None) -> tuple[int, int]:
     """(start, end) offsets of the anchored value only (F-74/F-126).
 
     A same-line scalar/flow value ends at a flow delimiter or comment; a
@@ -583,32 +631,97 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
     # F-93: header fullmatch first (cheap), so the O(offset) flow-depth
     # scan is only paid for actual block-header candidates.
     if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()) and \
-            not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) == 0:
+            not _in_flow_prefix(anchor_line) and \
+            (flow_depth if flow_depth is not None
+             else _flow_depth_before(text, anchor_start)) == 0:
         if newline < 0:
             return anchor_end, anchor_end
         start = anchor_end + newline + 1
         return start, _block_span_end(text, start, indent)
     if first.strip():
-        # End at a flow delimiter/comment outside any quoted scalar, so a
-        # comma/brace inside quotes does not truncate a borrowed UUID in.
+        # F-119: a same-line value may continue on following lines -- a
+        # multi-line flow collection, a quoted scalar, or a plain-scalar
+        # continuation -- so the first newline ends the span only when
+        # none of those is open at end of line. The value kind is read
+        # after any tag/anchor tokens between &anchor and the value.
+        line_end_abs = anchor_end + len(first)
+        vpos = anchor_end
+        while vpos < line_end_abs:
+            while vpos < line_end_abs and text[vpos:vpos + 1] in (b" ", b"\t"):
+                vpos += 1
+            if text[vpos:vpos + 1] in (b"!", b"&"):
+                tok_end = vpos + 1
+                while tok_end < line_end_abs and text[tok_end:tok_end + 1] not in (b" ", b"\t"):
+                    tok_end += 1
+                if tok_end == vpos + 1:
+                    break
+                vpos = tok_end
+                continue
+            break
+        vchar = text[vpos:vpos + 1] if vpos < len(text) else b""
+
+        def _scan_quoted(i: int, quote: bytes) -> int:
+            # Offset just past the closing quote, or len(text).
+            while i < len(text):
+                ch = text[i:i + 1]
+                if quote == b'"' and ch == b"\\" and i + 1 < len(text):
+                    i += 2
+                    continue
+                if ch == quote:
+                    if quote == b"'" and text[i + 1:i + 2] == b"'":
+                        i += 2
+                        continue
+                    return i + 1
+                i += 1
+            return len(text)
+
+        def _scan_flow(i: int, depth: int) -> int:
+            # Offset just past the closer balancing `depth` openers.
+            while i < len(text):
+                ch = text[i:i + 1]
+                if ch in (b"'", b'"') and text[i - 1:i] in (b" ", b"\t", b"\n", b",", b"[", b"{", b":", b"-"):
+                    i = _scan_quoted(i + 1, ch)
+                    continue
+                if ch == b"#" and text[i - 1:i] in (b" ", b"\t", b"\n", b",", b"[", b"{"):
+                    nl = text.find(b"\n", i)
+                    i = len(text) if nl < 0 else nl + 1
+                    continue
+                if ch in (b"[", b"{"):
+                    depth += 1
+                elif ch in (b"]", b"}"):
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+                i += 1
+            return len(text)
+
+        if vchar in (b"[", b"{"):
+            return anchor_end, _scan_flow(vpos, 0)
+        if vchar in (b"'", b'"'):
+            return anchor_end, _scan_quoted(vpos + 1, vchar)
+        # Plain/other value: end at a flow delimiter/comment outside any
+        # quoted scalar on the first line, so a comma/brace inside
+        # quotes does not truncate a borrowed UUID in.
         end = len(first)
         depth = 0  # F-138: commas/closers inside nested flow do not end the span
+        active_quote: bytes | None = None
         i = 0
         while i < len(first):
             ch = first[i:i + 1]
-            if ch in (b"'", b'"'):
-                quote = ch
+            if ch in (b"'", b'"') and (i == 0 or first[i - 1:i] in (b" ", b"\t", b",", b"[", b"{", b":", b"-")):
+                active_quote = ch
                 i += 1
                 while i < len(first):
                     c = first[i:i + 1]
-                    if quote == b'"' and c == b"\\" and i + 1 < len(first):
+                    if ch == b'"' and c == b"\\" and i + 1 < len(first):
                         i += 2
                         continue
-                    if c == quote:
-                        if quote == b"'" and first[i + 1:i + 2] == b"'":
+                    if c == ch:
+                        if ch == b"'" and first[i + 1:i + 2] == b"'":
                             i += 2
                             continue
                         i += 1
+                        active_quote = None
                         break
                     i += 1
                 continue
@@ -626,6 +739,36 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
                 end = i
                 break
             i += 1
+        if end < len(first) or newline < 0:
+            return anchor_end, anchor_end + end
+        if active_quote is not None:
+            return anchor_end, _scan_quoted(line_end_abs + 1, active_quote)
+        if depth > 0:
+            return anchor_end, _scan_flow(line_end_abs + 1, depth)
+        # Plain-scalar continuation: following lines indented past the
+        # anchor line's indent belong to the scalar; a dedented line is
+        # the next field. Inside an enclosing flow collection the
+        # following lines are sibling elements, not a continuation.
+        pos = line_end_abs + 1
+        cont_end = pos
+        saw_indented = False
+        while pos < len(text):
+            nxt = text.find(b"\n", pos)
+            nxt_end = len(text) if nxt < 0 else nxt
+            line = text[pos:nxt_end]
+            if not line.strip():
+                pos = nxt_end + 1
+                cont_end = pos
+                continue
+            if _line_indent(line) <= indent:
+                break
+            saw_indented = True
+            pos = nxt_end + 1
+            cont_end = pos
+        if saw_indented:
+            known = flow_depth if flow_depth is not None else _flow_depth_before(text, anchor_start)
+            if known == 0:
+                return anchor_end, cont_end
         return anchor_end, anchor_end + end
     if newline >= 0:
         start = anchor_end + newline + 1
@@ -652,13 +795,31 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # text per recursive alias step (O(n^2)); memoise positive resolutions
     # and bound the anchor count so CPU stays bounded with the byte cap.
     anchor_spans: dict[bytes, list[bytes]] = {}
-    for anchor in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text):
+    anchor_matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text))
+    # F-121: cap total occurrences (not just distinct names -- a file
+    # repeating `&a >` has one distinct name and paid O(offset) flow
+    # scans per anchor), precompute flow depths in one pass, and budget
+    # total span bytes inside the scan (the byte budgets between chunk
+    # buffers never bounded work within one _scan_corpus_ids call).
+    if len(anchor_matches) > 100_000:
+        raise Refused("corpus rule: too many anchors to scan; "
+                      "cannot verify rule-id uniqueness")
+    _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
+    _span_budget = max(len(text) * 20, 1024 * 1024)
+    _span_work = 0
+    for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
             raise Refused("corpus rule: too many anchors to scan; "
                           "cannot verify rule-id uniqueness")
-        anchor_spans.setdefault(anchor.group(1), []).append(
-            _anchor_value_span(text, anchor.start(), anchor.end()))
+        _lo, _hi = _anchor_value_span_range(
+            text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
+        _span_work += _hi - _lo
+        if _span_work > _span_budget:
+            raise Refused("corpus rule: anchor scan exceeded CPU budget; "
+                          "cannot verify rule-id uniqueness")
+        anchor_spans.setdefault(anchor.group(1), []).append(text[_lo:_hi])
     cache: dict[bytes, set[str]] = {}
+    _resolve_work = [0]
 
     def _resolve(name: bytes) -> set[str]:
         # F-91/F-92: collect UUIDs from *every* span for every reachable
@@ -679,17 +840,28 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                 continue
             visited.add(current)
             for span in anchor_spans.get(current, []):
+                _resolve_work[0] += len(span)
+                if _resolve_work[0] > _span_budget:
+                    raise Refused("corpus rule: anchor scan exceeded CPU budget; "
+                                  "cannot verify rule-id uniqueness")
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
                 # F-103: follow alias edges even when the span also has UUIDs.
                 stack.extend(re.findall(rb"\*([A-Za-z0-9_-]+)", span))
+                # F-120: a nested anchor definition inside this span is
+                # also an edge (outer -> inner), for chunked scans where
+                # the outer span is truncated at a buffer boundary.
+                stack.extend(re.findall(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span))
         cache[name] = found
         return found
 
     for m in _CORPUS_ALIAS_RE.finditer(text):
         ids.update(_resolve(m.group(1)))
     return ids
+
+
+_TRAIL_WS_RE = re.compile(rb"[ \t\r\n]*\Z")
 
 
 def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
@@ -702,11 +874,18 @@ def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
     """
     if _FILLER_ONLY_RE.fullmatch(suffix) or _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix):
         return True
-    if _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix.rstrip(b" \t\r\n")):
+    # Trailing-ws trim by regex search (no copy; F-121: suffix may be a
+    # memoryview over the whole buffer, copied per id: candidate).
+    _trim = _TRAIL_WS_RE.search(suffix)
+    if _trim and _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix[:_trim.start()]):
         return True
-    m = _PARTIAL_END_RE.search(suffix)
+    # Bound the partial-UUID search to the tail window (a partial UUID
+    # is <=36 chars; a longer trailing-ws run is handled above), so a
+    # buffer repeating `id:` pays O(window), not O(suffix), per match.
+    _win = max(0, len(suffix) - 512)
+    m = _PARTIAL_END_RE.search(suffix[_win:])
     if m:
-        prefix = suffix[:m.start()]
+        prefix = suffix[:_win + m.start()]
         if _FILLER_ONLY_RE.fullmatch(prefix):
             return True
     return False
@@ -767,20 +946,26 @@ def _next_overlap(buffer: bytes) -> bytes:
     # The retained prefix is the last qualifying `id:` (later matches
     # overwrote earlier ones), so scan candidates backwards and stop at
     # the first that qualifies instead of fitting every suffix (F-78).
+    # F-121: one UUID pass for the whole buffer; a suffix contains a
+    # UUID iff the last UUID starts at/after it (a UUID cannot span the
+    # `id:` colon), instead of a UUID search + suffix copy per match.
+    _last_uuid = -1
+    for _um in _UUID_RE.finditer(buffer):
+        _last_uuid = _um.start()
+    _view = memoryview(buffer)
     for m in reversed(list(_CORPUS_ID_PREFIX_RE.finditer(buffer))):
         # F-114: retention cap is MAX+1 bytes (the first read is MAX+1), so
         # an `id:` at offset 0 with ~1MiB of filler must not be skipped by
         # a floor of len-MAX (=1 on the first buffer).
         if m.start() >= tail:
             continue
-        suffix = buffer[m.end():]
-        if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
+        if _last_uuid < m.end() and _suffix_is_filler_or_partial(_view[m.end():]):
             if len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
                 # F-110: long filler alone must not refuse (buffer here is
                 # retained overlap + a 64KiB chunk, so this length is not
                 # the gap to the UUID). Retain a compressed filler tail
                 # instead; the next chunk is then scanned against `id:`.
-                compressed_filler = _compressed_filler_tail(suffix)
+                compressed_filler = _compressed_filler_tail(bytes(_view[m.end():]))
                 compressed_start = m.start()
             start = m.start()
             break
@@ -792,15 +977,52 @@ def _next_overlap(buffer: bytes) -> bytes:
     # end (an earlier unrelated/resolved anchor needlessly forces up to
     # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
     # F-102: latest qualifying anchor wins -- scan backwards, stop at first.
-    for am in reversed(list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer))):
+    _anchor_matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer))
+    _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
+
+    def _structural(am) -> bool:
+        # A following-line block or flow value can really contain the
+        # later anchor; a block-scalar/plain/quoted span's following
+        # lines are literal content, and an anchor token there is fake.
+        _le = buffer.find(b"\n", am.end())
+        _first = buffer[am.end():len(buffer) if _le < 0 else _le].strip()
+        while _first[:1] in (b"!", b"&"):
+            _parts = _first.split(None, 1)
+            _first = _parts[1].strip() if len(_parts) > 1 else b""
+        return not _first or _first[:1] in (b"[", b"{")
+
+    _latest = None
+    _encloser = None
+    _awork = 0
+    _seen_qual = 0
+    for am in reversed(_anchor_matches):
         if am.start() >= start:
             continue
-        if _anchor_value_span_range(buffer, am.start(), am.end())[1] >= len(buffer):
+        _lo, _hi = _anchor_value_span_range(buffer, am.start(), am.end(), _adepths.get(am.start()))
+        _awork += _hi - _lo
+        if _awork > max(len(buffer) * 8, 1024 * 1024) or _seen_qual > 2000:
+            break
+        if _hi < len(buffer):
+            continue
+        _seen_qual += 1
+        if _latest is None:
             if len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
                 raise Refused("corpus rule: anchored value exceeds scan retention; "
                               "cannot verify rule-id uniqueness")
-            start = am.start()
+            _latest = am.start()
+            continue
+        # F-120: keep scanning past the latest qualifying anchor for
+        # the nearest structural encloser that also reaches the buffer
+        # end; retaining only the nested anchor loses the enclosing
+        # value's following sibling lines (which may hold the UUID).
+        if am.start() < _latest and _lo <= _latest < _hi and _structural(am):
+            if len(buffer) - am.start() <= MAX_CORPUS_RULE_BYTES + 1:
+                _encloser = am.start()
             break
+    if _encloser is not None:
+        start = _encloser
+    elif _latest is not None:
+        start = _latest
     if compressed_filler is not None and start == compressed_start:
         return compressed_filler
     return buffer[start:]
@@ -870,22 +1092,34 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     pending_aliases: set[bytes] = set()
                     anchor_uuids: dict[bytes, set[str]] = {}
                     anchor_aliases: dict[bytes, list[bytes]] = {}
+                    _collect_work = [0]
+                    _collect_budget = max(size_at_open or len(text), MAX_CORPUS_RULE_BYTES) * 20
 
                     def _collect(buf: bytes) -> None:
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             pending_aliases.add(m.group(1))
-                        for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf):
+                        _matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf))
+                        _cdepths = _flow_depths_at(buf, [x.start() for x in _matches])
+                        for am in _matches:
                             # F-91: accumulate (never replace/pop) across
                             # redefinitions and overlapping buffers, so an
                             # anchor redefined with a different UUID still
                             # contributes every UUID/edge seen.
-                            span = _anchor_value_span(buf, am.start(), am.end())
+                            _lo, _hi = _anchor_value_span_range(
+                                buf, am.start(), am.end(), _cdepths.get(am.start()))
+                            _collect_work[0] += _hi - _lo
+                            if _collect_work[0] > _collect_budget:
+                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
+                                              "cannot verify rule-id uniqueness")
+                            span = buf[_lo:_hi]
                             uuids = _UUID_RE.findall(span)
                             if uuids:
                                 anchor_uuids.setdefault(am.group(1), set()).update(
                                     u.decode("ascii").lower() for u in uuids)
                             # F-103: alias edges count even with UUIDs present.
-                            targets = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
+                            # F-120: nested anchor definitions are edges too.
+                            targets = (re.findall(rb"\*([A-Za-z0-9_-]+)", span)
+                                       + re.findall(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span))
                             if targets:
                                 anchor_aliases.setdefault(am.group(1), []).extend(targets)
                             elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
@@ -1418,6 +1652,18 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 os.fsync(handle.fileno())
         second_info = _dest_info()
         _check_dest(second_info)
+        if expected is None:
+            # F-122: with no caller snapshot, the dest sampled before
+            # the temp write (dest_info) is the baseline -- not
+            # second_info, sampled after it. A file created during the
+            # temp write (absent at entry, present now) must refuse
+            # instead of becoming the baseline _pre and being clobbered.
+            if (dest_info is None) != (second_info is None):
+                raise Refused(f"{path.name}: changed concurrently")
+            if dest_info is not None and (
+                    (second_info.st_dev, second_info.st_ino, second_info.st_size, second_info.st_mtime_ns)
+                    != (dest_info.st_dev, dest_info.st_ino, dest_info.st_size, dest_info.st_mtime_ns)):
+                raise Refused(f"{path.name}: changed concurrently")
         if second_info is not None and hasattr(os, "fchmod") and \
                 stat.S_IMODE(second_info.st_mode) != desired_mode:
             # F-111: destination mode changed concurrently; refresh the

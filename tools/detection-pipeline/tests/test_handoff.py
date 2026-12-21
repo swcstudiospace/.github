@@ -541,6 +541,39 @@ class AuthorTests(Case):
         self.assertNotIn("could not remove directory", out)
         self.assertFalse((self.repo / "deploy").exists())
 
+    def test_round10_multiline_anchor_overlap_cpu_and_absent_baseline(self):
+        import os
+        import unittest.mock as mock
+        # F-119: multi-line flow, quoted, and plain continuations belong
+        # to the anchored value; a dedented neighbour field does not.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a [\n  {RULE_ID}\n]\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a 'foo\n  {RULE_ID}'\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f'x: &a "foo\n  {RULE_ID}"\nid: *a\n'.encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a foo\n  {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a foo\nother: {RULE_ID}\nid: *a\n".encode()), set())
+        # F-120: boundary inside &inner retains the structural &outer.
+        buf = b"x: &outer\n  a: &inner |\n    " + b"y" * 400 + b"\n"
+        self.assertTrue(H._next_overlap(buf).startswith(b"&outer"), H._next_overlap(buf)[:20])
+        # F-121: repeated same-name anchors / id: matches stay linear.
+        self.assertEqual(H._scan_corpus_ids(b"&a >\n" * 30000), set())
+        overlap = H._next_overlap(b"id: foo\n" * 20000)
+        self.assertLessEqual(len(overlap), H._SCAN_OVERLAP + 64)
+        # F-122: a destination created during the temp write is not
+        # clobbered when expected is left at its default (None).
+        target = self.repo / "deploy/absent.json"
+        self.assertFalse(target.exists())
+        def _concurrent_create(_fd):
+            target.write_bytes(b"concurrent")
+        with mock.patch.object(os, "fsync", side_effect=_concurrent_create):
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        self.assertEqual(target.read_bytes(), b"concurrent")
+
     def test_next_overlap_retains_id_after_comment_and_partial_uuid(self):
         # F-73: comment filler + newline + partial UUID at the boundary,
         # and a partial followed by the boundary newline.
