@@ -64,7 +64,9 @@ STATUSES = {"experimental", "test", "stable", "deprecated"}
 LEVELS = {"informational", "low", "medium", "high", "critical"}
 # A technique-level tag (attack.t1059 / attack.t1059.004). A tactic-only tag
 # (attack.execution) does not satisfy the mandatory ATT&CK mapping.
-TECHNIQUE_TAG = re.compile(r"^attack\.(t\d{4}(?:\.\d{3})?)$")
+TECHNIQUE_TAG = re.compile(r"^attack\.(t\d{4}(?:\.\d{3})?)$", re.IGNORECASE)
+# Bare technique ids ('T1059.004') as emitted by JSON query packs.
+BARE_TECHNIQUE_TAG = re.compile(r"^(t\d{4}(?:\.\d{3})?)$", re.IGNORECASE)
 # logsource.product becomes a directory name under baselines/: no separators,
 # no leading dot, so it can never leave that directory.
 PRODUCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -86,24 +88,62 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     different one, or an `id` that differs from what a reviewer read."""
 
 
+def _key_fingerprint(loader, key_node):
+    """A hashable stand-in for a mapping key without constructing it.
+
+    Constructing every key (notably a complex/aliased mutable key) and then
+    constructing it again in construct_mapping can raise or behave
+    differently on the second pass. Scalar keys are immutable, so they are
+    constructed directly (normalising e.g. `yes`/`true`); sequence/mapping
+    keys are fingerprinted structurally from their nodes."""
+    if isinstance(key_node, yaml.ScalarNode):
+        try:
+            key = loader.construct_object(key_node, deep=False)
+            hash(key)
+            return ("value", key)
+        except Exception:
+            return ("scalar", key_node.tag, key_node.value)
+    if isinstance(key_node, yaml.SequenceNode):
+        return ("seq", key_node.tag, tuple(_key_fingerprint(loader, c) for c in key_node.value))
+    if isinstance(key_node, yaml.MappingNode):
+        return (
+            "map",
+            key_node.tag,
+            tuple(
+                (_key_fingerprint(loader, k), _key_fingerprint(loader, v))
+                for k, v in key_node.value
+            ),
+        )
+    return (type(key_node).__name__, getattr(key_node, "tag", None), repr(getattr(key_node, "value", None)))
+
+
 def _construct_unique_mapping(loader, node, deep=False):
-    seen = set()
-    for key_node, _ in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # `<<: *anchor`: expanded by construct_mapping's flatten_mapping
-        key = loader.construct_object(key_node, deep=deep)
-        try:
-            duplicate = key in seen
-        except TypeError:  # unhashable key: SafeLoader reports it itself below
-            duplicate = False
-        if duplicate:
-            raise yaml.constructor.ConstructorError(
-                None, None, f"duplicate mapping key {key!r}", key_node.start_mark
-            )
-        try:
-            seen.add(key)
-        except TypeError:
-            pass
+    # Flatten merges first so duplicates that only appear after expansion
+    # (e.g. two identical keys inside a merged source) are visible. After
+    # flatten_mapping, merged pairs form a prefix and the mapping's own
+    # pairs follow it. Duplicates within either group are rejected; an
+    # explicit key overriding a merged one is YAML merge semantics and is
+    # allowed. This is a guard against explicit shadowing, not a proof
+    # that no key can be shadowed through merges.
+    explicit_count = sum(
+        1 for key_node, _ in node.value if key_node.tag != "tag:yaml.org,2002:merge"
+    )
+    loader.flatten_mapping(node)
+    merged_count = len(node.value) - explicit_count
+    for group in (node.value[:merged_count], node.value[merged_count:]):
+        seen = set()
+        for key_node, _ in group:
+            fingerprint = _key_fingerprint(loader, key_node)
+            if fingerprint in seen:
+                raise yaml.constructor.ConstructorError(
+                    None,
+                    None,
+                    f"duplicate mapping key {key_node.value!r}"
+                    if isinstance(key_node, yaml.ScalarNode)
+                    else "duplicate mapping key",
+                    key_node.start_mark,
+                )
+            seen.add(fingerprint)
     return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
 
@@ -288,7 +328,10 @@ def _has_nested_repeat(pattern):
     try:
         parsed = _re_parser.parse(pattern)
     except Exception:
-        return False
+        # Fail closed: an unparsable pattern that carries a quantifier is
+        # treated as a nested repeat (or matched by the flat heuristic)
+        # rather than waved through to an uninterruptible re.search().
+        return bool(_NESTED_QUANTIFIER.search(pattern) or re.search(r"[*+]|\{\d", pattern))
 
     def walk(node, inside_repeat):
         # A repeat token is (op, (min, max, subpattern)); a variable-width
@@ -354,13 +397,17 @@ def _regexp(pattern, value):
 def _cell(value):
     """An event value as a SQLite cell. Absent/null is NULL (so `|exists` and
     `field: null` mean what Sigma says), booleans use the spelling the sqlite
-    backend compares against ('true'), and containers are canonical JSON."""
+    backend compares against ('true'), containers are canonical JSON, and
+    numbers stay numbers so numeric Sigma comparisons (equality, |gte,
+    |in, ...) are numeric rather than lexicographic TEXT comparisons."""
     if value is None:
         return None
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (list, dict)):
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if isinstance(value, (int, float)):
+        return value
     return str(value)
 
 
@@ -371,7 +418,7 @@ def _columns(events, extra):
     canon = {}
     for name in sorted(extra) + sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
         canon.setdefault(name.lower(), name)
-    if INDEX_COLUMN in canon:
+    if INDEX_COLUMN.lower() in canon:
         raise ValueError(f"field name {INDEX_COLUMN!r} is reserved")
     if len(canon) > MAX_COLUMNS:
         raise ValueError(f"events carry {len(canon)} distinct fields (limit {MAX_COLUMNS})")
@@ -396,7 +443,10 @@ def matched_indices(rule_data, events):
     con = sqlite3.connect(":memory:")
     con.create_function("REGEXP", 2, _regexp)
     try:
-        coldefs = ", ".join(f"{qident(c)} TEXT" for c in names)
+        # No type name: a TEXT column would coerce inserted numbers back to
+        # text and restore lexicographic comparison. Untyped columns keep
+        # each value's own storage class (numbers numeric, strings text).
+        coldefs = ", ".join(qident(c) for c in names)
         con.execute(f"CREATE TABLE logs ({qident(INDEX_COLUMN)} INTEGER, {coldefs})")
         collist = ", ".join(qident(c) for c in [INDEX_COLUMN, *names])
         marks = ", ".join("?" for _ in range(len(names) + 1))
@@ -410,7 +460,17 @@ def matched_indices(rule_data, events):
             )
         matched = set()
         for query in queries:
-            select = query.replace("SELECT *", f"SELECT {qident(INDEX_COLUMN)}, *", 1)
+            select, replaced = re.subn(
+                r"\bSELECT\s+\*",
+                f"SELECT {qident(INDEX_COLUMN)}, *",
+                query,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if not replaced:
+                # row[0] would be the query's first result column, not the
+                # event index: fail closed instead of misattributing.
+                raise ValueError(f"backend query does not contain 'SELECT *': {query!r}")
             for row in con.execute(select):
                 matched.add(row[0])
         return matched
@@ -492,6 +552,9 @@ def cmd_lint(corpus: Path, report):
                     if entry.get("mode") not in ("shadow", "live"):
                         problems.append(f"bindings.json: mode must be shadow|live: {entry}")
                     rid = entry.get("id")
+                    if "id" in entry and not isinstance(rid, str):
+                        # Same string-id requirement evaluate enforces.
+                        problems.append(f"bindings.json: entry 'id' must be a string: {entry!r}")
                     if isinstance(rid, str):
                         if rid in bound_ids:
                             problems.append(f"bindings.json: rule {rid} is bound twice")
@@ -735,7 +798,8 @@ def pack_techniques(corpus: Path):
             continue
         tags = data.get("tags") if isinstance(data, dict) else None
         for tag in tags if isinstance(tags, list) else []:
-            match = TECHNIQUE_TAG.match(str(tag))
+            text = str(tag).strip()
+            match = TECHNIQUE_TAG.match(text) or BARE_TECHNIQUE_TAG.match(text)
             if match:
                 found.add(match.group(1).upper())
     return found
@@ -816,42 +880,45 @@ def pack_hash(pack: Path):
     if bindings.is_file():
         files.append(bindings)
     for path in files:
+        if not inside(path, pack):
+            raise ValueError(f"{path}: resolves outside the pack (symlink)")
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
         digest.update(str(path.relative_to(pack)).encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
 
-def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
+def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None):
     bindings_path = pack / "deploy" / "bindings.json"
+    problems = []
+
+    def fail(message, code=2):
+        print(f"::error::{message}")
+        problems.append(message)
+        emit(report, {"stage": "evaluate", "error": message, "problems": problems})
+        return code
+
     if not bindings_path.is_file():
-        # A deployed pack without its bindings manifest is a
-        # misconfiguration, not an empty pack: failing silently here
-        # would let a broken deploy report a clean evaluation
-        # (review finding, PR #16).
-        print(f"::error::{bindings_path}: missing - the pack has no deploy manifest")
-        return 2
+        return fail(f"{bindings_path}: missing - the pack has no deploy manifest")
+    if not inside(bindings_path, pack):
+        return fail(f"{bindings_path}: resolves outside the pack (symlink)")
+    if bindings_path.stat().st_size > MAX_FILE_BYTES:
+        return fail(f"{bindings_path}: larger than {MAX_FILE_BYTES} bytes")
     if not events_path.is_file():
-        print(f"::error::{events_path}: events file not found")
-        return 2
+        return fail(f"{events_path}: events file not found")
     try:
         bindings = json.loads(bindings_path.read_text())
     except json.JSONDecodeError as exc:
-        print(f"::error::{bindings_path}: malformed JSON: {exc}")
-        return 2
+        return fail(f"{bindings_path}: malformed JSON: {exc}")
     if not isinstance(bindings, dict):
-        print(f"::error::{bindings_path}: top level must be an object")
-        return 2
+        return fail(f"{bindings_path}: top level must be an object")
     entries = bindings.get("bindings") or []
     if not isinstance(entries, list):
-        print(f"::error::{bindings_path}: 'bindings' must be an array")
-        return 2
+        return fail(f"{bindings_path}: 'bindings' must be an array")
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-            # A bindings entry without a string id is a malformed manifest
-            # (the lint stage checks this too) - a named data error, not a
-            # KeyError/TypeError traceback (review findings, PR #16).
-            print(f"::error::{bindings_path}: bindings entry missing a string 'id': {entry}")
-            return 2
+            return fail(f"{bindings_path}: bindings entry missing a string 'id': {entry}")
     bound = {entry["id"]: entry for entry in entries}
     loaded = load_rules(pack)
     rules = [r for r in loaded if r["data"] and str(r["data"].get("id")) in bound]
@@ -859,22 +926,21 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     missing_ids = sorted(set(bound) - {str(r["data"].get("id")) for r in rules})
     unloadable = [r for r in loaded if r["error"]] if missing_ids else []
     for rule in unloadable:
-        # A bound rule that cannot load is indistinguishable from an absent
-        # one by id: name the files that failed so the cause is visible.
-        print(f"::error::{rule['path']}: cannot load rule: {rule['error']}")
+        message = f"{rule['path']}: cannot load rule: {rule['error']}"
+        print(f"::error::{message}")
+        problems.append(message)
     for missing in missing_ids:
-        # A binding with no rule behind it is a detection that is not running.
         hint = " (or it is in an unloadable rule file above)" if unloadable else ""
-        print(f"::error::{bindings_path}: binds rule {missing}, which the pack does not contain{hint}")
+        message = f"{bindings_path}: binds rule {missing}, which the pack does not contain{hint}"
+        print(f"::error::{message}")
+        problems.append(message)
         errors += 1
     if events_path.stat().st_size > MAX_FILE_BYTES:
-        print(f"::error::{events_path}: larger than {MAX_FILE_BYTES} bytes")
-        return 2
+        return fail(f"{events_path}: larger than {MAX_FILE_BYTES} bytes")
     try:
         events_text = events_path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
-        print(f"::error::{events_path}: not UTF-8: {exc}")
-        return 2
+        return fail(f"{events_path}: not UTF-8: {exc}")
     events = []
     for lineno, line in enumerate(events_text.splitlines(), 1):
         if not line.strip():
@@ -882,12 +948,12 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         try:
             events.append(json.loads(line))
         except json.JSONDecodeError as exc:
-            # One malformed event line is a data error with the line
-            # named — the evaluator must not die with a traceback
-            # mid-stream (review finding, PR #16).
-            print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
-            return 2
-    print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={len(events)}")
+            return fail(f"{events_path}:{lineno}: malformed JSON: {exc}")
+    try:
+        digest = pack_hash(pack)
+    except ValueError as exc:
+        return fail(str(exc))
+    print(f"pack_hash={digest} rules_bound={len(rules)} events={len(events)}")
     written = 0
     with verdicts_path.open("a") as out:
         for rule in rules:
@@ -898,7 +964,9 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 # Fail closed: a rule that cannot evaluate must not read as
                 # "no detections". The other rules still run and write their
                 # verdicts; the exit code carries the failure.
-                print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
+                message = f"{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}"
+                print(f"::error::{message}")
+                problems.append(message)
                 errors += 1
                 continue
             for index in sorted(hits):
@@ -917,6 +985,18 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 )
                 written += 1
     print(f"verdicts_written={written} errors={errors}")
+    emit(
+        report,
+        {
+            "stage": "evaluate",
+            "pack_hash": digest,
+            "rules_bound": len(rules),
+            "events": len(events),
+            "verdicts_written": written,
+            "errors": errors,
+            "problems": problems,
+        },
+    )
     return 1 if errors else 0
 
 
@@ -940,6 +1020,7 @@ def main(argv=None):
     p.add_argument("pack", type=Path)
     p.add_argument("events", type=Path)
     p.add_argument("verdicts", type=Path)
+    p.add_argument("--report")
     args = parser.parse_args(argv)
     try:
         return dispatch(args)
@@ -965,7 +1046,7 @@ def dispatch(args):
     if args.cmd == "coverage":
         return cmd_coverage(args.corpus, args.report, args.write)
     if args.cmd == "evaluate":
-        return cmd_evaluate(args.pack, args.events, args.verdicts)
+        return cmd_evaluate(args.pack, args.events, args.verdicts, args.report)
     return 2
 
 

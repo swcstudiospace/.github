@@ -1045,5 +1045,85 @@ class RealHardeningTests(PipelineCase):
         self.assertIn("differ only by case", out)
 
 
+class Round2HardeningTests(PipelineCase):
+    def test_pack_hash_refuses_symlinked_rule_outside_pack(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / "secret.yml"
+        secret.write_text("title: secret\n")
+        os.symlink(secret, self.corpus / "rules" / "linked.yml")
+        with self.assertRaisesRegex(ValueError, "resolves outside the pack"):
+            P.pack_hash(self.corpus)
+
+    def test_cell_preserves_numbers(self):
+        self.assertEqual(P._cell(10000), 10000)
+        self.assertIsInstance(P._cell(10000), int)
+        self.assertEqual(P._cell(1.5), 1.5)
+        self.assertEqual(P._cell(True), "true")
+
+    def test_nested_repeat_parse_failure_is_fail_closed(self):
+        try:
+            import re._parser as re_parser
+        except ImportError:
+            self.skipTest("std lib regex parser unavailable")
+        with mock.patch.object(re_parser, "parse", side_effect=RuntimeError("boom")):
+            self.assertTrue(P._has_nested_repeat("a+b"))
+            self.assertFalse(P._has_nested_repeat("abc"))
+
+    def test_pack_techniques_accepts_case_variants_and_bare_ids(self):
+        self.write("packs/p.json", {"tags": ["Attack.T1059.004", "ATTACK.T1110", "T1003.001", "attack.execution"]})
+        self.assertEqual(P.pack_techniques(self.corpus), {"T1059.004", "T1110", "T1003.001"})
+
+    def test_lint_rejects_non_string_binding_id(self):
+        self.rule("r")
+        self.write("deploy/bindings.json", {"bindings": [{"id": 5, "target": "t", "mode": "live"}]})
+        rc, _ = run(P.cmd_lint, self.corpus, str(self.corpus / "lint.json"))
+        self.assertEqual(rc, 1)
+        self.assertIn("entry 'id' must be a string", "\n".join(self.report("lint.json")["problems"]))
+
+    def test_duplicate_key_inside_merged_source_is_rejected(self):
+        self.write(
+            "rules/dupmerge.yml",
+            "title: t\ndetection:\n  s:\n    <<: {A: 1, A: 2}\n    B: c\n  condition: s\n",
+        )
+        (rule,) = P.load_rules(self.corpus)
+        self.assertIn("duplicate mapping key", rule["error"] or "")
+
+    def test_evaluate_report_written_on_data_error_and_success(self):
+        self.patch_matcher()
+        report = self.corpus / "ev.json"
+        self.write("deploy/bindings.json", "{nope")
+        events = self.write("ev.jsonl", "")
+        rc, _ = run(P.cmd_evaluate, self.corpus, events, self.corpus / "v.jsonl", str(report))
+        self.assertEqual(rc, 2)
+        body = json.loads(report.read_text())
+        self.assertEqual(body["stage"], "evaluate")
+        self.assertIn("error", body)
+        rule = self.rule("r")
+        self.write("deploy/bindings.json", {"bindings": [{"id": rule["id"], "target": "t", "mode": "live"}]})
+        events.write_text('{"hit": true}\n')
+        rc, _ = run(P.cmd_evaluate, self.corpus, events, self.corpus / "v.jsonl", str(report))
+        self.assertEqual(rc, 0)
+        body = json.loads(report.read_text())
+        self.assertEqual((body["stage"], body["verdicts_written"]), ("evaluate", 1))
+
+    @requires_sigma
+    def test_numeric_equality_and_in_are_not_lexicographic(self):
+        data = self.rule("numeq", detection={"s": {"EventID": 4625}, "condition": "s"})
+        self.assertEqual(
+            P.matched_indices(data, [{"EventID": 4625}, {"EventID": "4625"}, {"EventID": 46250}]),
+            {0},
+        )
+        data2 = self.rule("numin", detection={"s": {"EventID|in": [4625, 4626]}, "condition": "s"})
+        self.assertEqual(P.matched_indices(data2, [{"EventID": 4626}, {"EventID": 46250}]), {0})
+
+    @requires_sigma
+    def test_query_without_select_star_fails_closed(self):
+        data = self.rule("nosel", detection={"s": {"CommandLine": "evil"}, "condition": "s"})
+        with mock.patch.object(P, "rule_queries", return_value=["SELECT CommandLine FROM logs"]):
+            with self.assertRaisesRegex(ValueError, "SELECT \\*"):
+                P.matched_indices(data, [{"rowid": "zzz", "CommandLine": "evil"}])
+
+
 if __name__ == "__main__":
     unittest.main()
