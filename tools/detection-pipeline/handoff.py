@@ -889,26 +889,24 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # total span bytes inside the scan (the byte budgets between chunk
     # buffers never bounded work within one _scan_corpus_ids call).
     if len(anchor_matches) > 100_000:
-        # F-100: warn and keep the directly-visible ids instead of refusing
-        # every draft -- one poison legacy file must not brick admission.
-        print("warning: skipping anchor scan of corpus rule "
-              "(too many anchors); keeping directly-visible ids")
-        return ids
+        # F-111: fail closed -- an aliased id hidden behind this cap would
+        # otherwise drop out of the uniqueness check and a duplicate draft
+        # would be admitted (see corpus_rule_ids).
+        raise Refused("corpus rule anchor scan exceeded anchor cap; "
+                      "cannot verify rule-id uniqueness")
     _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
     _span_budget = max(len(text) * 20, 1024 * 1024)
     _span_work = 0
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
-            print("warning: skipping anchor scan of corpus rule "
-                  "(too many anchors); keeping directly-visible ids")
-            return ids
+            raise Refused("corpus rule anchor scan exceeded anchor cap; "
+                          "cannot verify rule-id uniqueness")
         _lo, _hi = _anchor_value_span_range(
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
         if _span_work > _span_budget:
-            print("warning: skipping anchor scan of corpus rule "
-                  "(CPU budget); keeping directly-visible ids")
-            return ids
+            raise Refused("corpus rule anchor scan exceeded CPU budget; "
+                          "cannot verify rule-id uniqueness")
         anchor_spans.setdefault(anchor.group(1), []).append(text[_lo:_hi])
     cache: dict[bytes, set[str]] = {}
     _resolve_work = [0]
@@ -934,10 +932,8 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             for span in anchor_spans.get(current, []):
                 _resolve_work[0] += len(span)
                 if _resolve_work[0] > _span_budget:
-                    print("warning: skipping anchor scan of corpus rule "
-                          "(CPU budget); keeping ids resolved so far")
-                    cache[name] = found
-                    return found
+                    raise Refused("corpus rule anchor scan exceeded CPU budget; "
+                                  "cannot verify rule-id uniqueness")
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
@@ -1123,8 +1119,15 @@ def _next_overlap(buffer: bytes) -> bytes:
         start = _encloser
     elif _latest is not None:
         start = _latest
-    if compressed_filler is not None and start == compressed_start:
-        return compressed_filler
+    if compressed_filler is not None and compressed_start is not None:
+        if start == compressed_start:
+            return compressed_filler
+        if start < compressed_start:
+            # F-114: an earlier qualifying anchor must not discard the
+            # compressed filler; keep anchor prefix + compressed tail
+            # bounded, else keep the compressed tail (id context wins).
+            combined = buffer[start:compressed_start] + compressed_filler
+            return combined if len(combined) <= MAX_CORPUS_RULE_BYTES + 1 else compressed_filler
     return buffer[start:]
 
 
@@ -1229,9 +1232,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     def _collect(buf: bytes) -> None:
                         if _collect_exceeded[0]:
                             return
+                        _clit = _literal_ranges(buf)
+                        _clit_starts = [r[0] for r in _clit]
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
-                            pending_aliases.add(m.group(1))
-                        _matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf))
+                            if not _in_literal_ranges(m.start(), _clit, _clit_starts):
+                                pending_aliases.add(m.group(1))
+                        _matches = [m for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf)
+                                    if not _in_literal_ranges(m.start(), _clit, _clit_starts)]
                         _cdepths = _flow_depths_at(buf, [x.start() for x in _matches])
                         for am in _matches:
                             # F-91: accumulate (never replace/pop) across
@@ -1253,8 +1260,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                     u.decode("ascii").lower() for u in uuids)
                             # F-103: alias edges count even with UUIDs present.
                             # F-120: nested anchor definitions are edges too.
-                            targets = (re.findall(rb"\*([A-Za-z0-9_-]+)", span)
-                                       + re.findall(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span))
+                            _slit = _literal_ranges(span)
+                            _slit_starts = [r[0] for r in _slit]
+                            targets = ([m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
+                                         if not _in_literal_ranges(m.start(), _slit, _slit_starts)]
+                                       + [m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
+                                          if not _in_literal_ranges(m.start(), _slit, _slit_starts)])
                             if targets:
                                 anchor_aliases.setdefault(am.group(1), []).extend(targets)
                             elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
@@ -1828,7 +1839,7 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 opened_tmp = os.fstat(tmp_fd)
                 if (opened_tmp.st_dev, opened_tmp.st_ino) != (tmp_info.st_dev, tmp_info.st_ino):
                     raise Refused(f"{path.name}: changed concurrently")
-                os.fchmod(tmp_fd, stat.S_IMODE(second_info.st_mode))
+                os.fchmod(tmp_fd, (stat.S_IMODE(second_info.st_mode) & 0o600) or 0o600)
             except OSError as exc:
                 print(f"warning: could not set mode on {path.name} ({exc})")
                 raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc

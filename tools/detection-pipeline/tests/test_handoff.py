@@ -800,9 +800,10 @@ class AuthorTests(Case):
             f"x: &a {RULE_ID}\ndescription: \"id: *a\"\n".encode()), set())
         self.assertEqual(H._scan_corpus_ids(
             f"'id': {RULE_ID}\n".encode()), {RULE_ID})
-        # F-100: anchor-cap overflow warns and keeps direct ids, no refusal.
+        # F-111: anchor-cap overflow fails closed (was warn-and-keep).
         text = f"id: {RULE_ID}\n".encode() + b"x: &a0 v\n" * 100_001
-        self.assertEqual(H._scan_corpus_ids(text), {RULE_ID})
+        with self.assertRaises(H.Refused):
+            H._scan_corpus_ids(text)
 
     def test_round5_corpus_overlap_anchor_and_contract_edges(self):
         # F-114: `id:` at offset 0 with ~1MiB filler straddling the first
