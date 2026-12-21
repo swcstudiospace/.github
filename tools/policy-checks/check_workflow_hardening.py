@@ -267,7 +267,9 @@ def is_inert(job: dict[Any, Any], workflow_env: dict[Any, Any] | None = None) ->
         return False
     if any(not isinstance(step, dict) or "uses" in step for step in steps):
         return False
-    for env_map in (job.get("env"), workflow_env or {}):
+    env_maps = [job.get("env"), workflow_env or {}]
+    env_maps += [step.get("env") for step in steps if isinstance(step, dict)]
+    for env_map in env_maps:
         if isinstance(env_map, dict) and any(
             TOKEN_ENV_KEY_RE.search(str(key)) and str(value).strip()
             for key, value in env_map.items()

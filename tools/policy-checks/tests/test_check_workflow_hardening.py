@@ -117,6 +117,22 @@ jobs:
       - run: echo hello
 """
 
+FORK_ONLY_STEP_ENV_TOKEN = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo found
+        env:
+          GH_TOKEN: literal-value
+"""
+
 FORK_ONLY_GH_AUTH = """name: bad
 on:
   pull_request:
@@ -184,6 +200,7 @@ class HardeningGuardTests(unittest.TestCase):
     def test_fork_only_token_bearing_jobs_fail(self):
         for name, body in (("run", FORK_ONLY_TOKEN_RUN),
                            ("workflow env", FORK_ONLY_WORKFLOW_ENV_TOKEN),
+                           ("step env", FORK_ONLY_STEP_ENV_TOKEN),
                            ("gh auth", FORK_ONLY_GH_AUTH)):
             with self.subTest(name=name):
                 p = run_guard({"bad.yml": body})
