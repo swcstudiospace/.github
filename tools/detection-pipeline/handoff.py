@@ -1043,12 +1043,34 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     of the bytes already read recovers any UUID-shaped `id:` so a padded
     or corrupted existing rule still refuses a re-admission of its id.
     A file that cannot be read at all cannot be scanned, so it refuses
-    explicitly rather than failing open.
+    explicitly rather than failing open. That includes a non-regular
+    corpus entry (directory, FIFO or device): it is refused as such
+    instead of blocking on open. Likewise a scan that cannot finish
+    within its anchor/CPU caps refuses (fail closed) rather than
+    silently dropping ids; only a parse failure with a completed scan
+    is skipped with a warning.
     """
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
+        # F-88: refuse directories/FIFOs/devices before opening -- a
+        # plain open of a FIFO would block until a writer appears.
         try:
-            with path.open("rb") as handle:
+            _mode = path.stat().st_mode
+        except OSError as exc:
+            raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                          "cannot verify rule-id uniqueness") from exc
+        if not stat.S_ISREG(_mode):
+            raise Refused(f"corpus rule {path.name}: not a regular file; "
+                          "cannot verify rule-id uniqueness")
+
+        def _open_nonblocking(_p, _flags):
+            # F-88: O_NONBLOCK so a file swapped for a FIFO between the
+            # stat above and the open cannot block here; the fstat
+            # mode check below then refuses it before any read.
+            return os.open(_p, _flags | getattr(os, "O_NONBLOCK", 0))
+
+        try:
+            with path.open("rb", opener=_open_nonblocking) as handle:
                 # F-113: one handle, no reopen/seek (a file that grows or
                 # shrinks between reads cannot skip or rescan content);
                 # the scan stops at the size seen at open, so a concurrently
@@ -1063,12 +1085,17 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 # open-time identity/mtime/ctime tuple (ctime cannot be
                 # reset by utime) and refuse if any of it moved by EOF.
                 stat_at_open = None
+                _mode_at_open = None
                 try:
                     _info0 = os.fstat(handle.fileno())
+                    _mode_at_open = getattr(_info0, "st_mode", None)
                     stat_at_open = (_info0.st_dev, _info0.st_ino, _info0.st_size,
                                     _info0.st_mtime_ns, _info0.st_ctime_ns)
                 except (OSError, AttributeError, ValueError):
                     stat_at_open = None
+                if _mode_at_open is not None and not stat.S_ISREG(_mode_at_open):
+                    raise Refused(f"corpus rule {path.name}: not a regular file; "
+                                  "cannot verify rule-id uniqueness")
 
                 def _stat_now():
                     try:

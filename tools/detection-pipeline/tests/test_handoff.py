@@ -513,6 +513,18 @@ class AuthorTests(Case):
         self.assertIn("cannot verify rule-id uniqueness", out)
         self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
 
+    def test_fifo_corpus_rule_refuses_instead_of_blocking(self):
+        # F-88: a FIFO named *.yml must refuse promptly, not block on open.
+        import os
+
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable")
+        os.mkfifo(self.repo / "rules/linux/fifo.yml")
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot verify rule-id uniqueness", out)
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
+
     def test_read_bindings_eloop_is_a_symlink_refusal(self):
         # F-67: ELOOP from a swapped symlink component must say symlink,
         # not the generic cannot-read reason.
