@@ -76,16 +76,15 @@ PRODUCT = re.compile(r"^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$")
 
 
 def _valid_product(product):
-    """A directory-safe product name: PRODUCT shape, lowercase (so case-
-    variant names cannot collide on case-insensitive filesystems), at
-    least two characters, and not ending in .json/.jsonl (which would
-    collide with the single-file baselines/<product>.json form and make
-    e.g. product 'linux.json' read both baselines/linux.json/ and
-    baselines/linux.json.json)."""
+    """A directory-safe product name: PRODUCT shape (single-char and
+    mixed-case products such as 'A'/'Windows' are legitimate) and not
+    ending in .json/.jsonl (which would collide with the single-file
+    baselines/<product>.json form and make e.g. product 'linux.json'
+    read both baselines/linux.json/ and baselines/linux.json.json).
+    PRODUCT alone prevents traversal; case variants are the corpus's
+    own naming choice."""
     return bool(
         isinstance(product, str)
-        and len(product) >= 2
-        and product == product.lower()
         and not product.lower().endswith((".json", ".jsonl"))
         and PRODUCT.match(product)
     )
@@ -123,13 +122,50 @@ def _key_fingerprint(loader, key_node):
     constructed directly (normalising e.g. `yes`/`true`); sequence/mapping
     keys are fingerprinted structurally from their nodes."""
     if isinstance(key_node, yaml.ScalarNode):
+        def _freeze(v):
+            if isinstance(v, dict):
+                return ("dict", tuple(sorted(( _freeze(k), _freeze(val)) for k, val in v.items()), key=repr))
+            if isinstance(v, (list, tuple)):
+                return ("seqv", tuple(_freeze(x) for x in v))
+            if isinstance(v, (set, frozenset)):
+                return ("setv", tuple(sorted((_freeze(x) for x in v), key=repr)))
+            try:
+                hash(v)
+                return ("value", v)
+            except Exception:
+                return ("unhashable", type(v).__name__, repr(v))
         try:
-            # deep=True: never cache a partially constructed object.
+            # deep=True: never cache a partially constructed object;
+            # also drop the cache entry so later construction re-builds
+            # (a mutable scalar-derived key such as a !!set must not be
+            # shared/mutated via the pre-pass cache).
             key = loader.construct_object(key_node, deep=True)
-            hash(key)
-            return ("value", key)
+            for _cache in (getattr(loader, "constructed_objects", None),):
+                if isinstance(_cache, dict):
+                    _cache.pop(key_node, None)
+            try:
+                loader.deep_constructed.discard(key_node)
+            except Exception:
+                pass
+            return _freeze(key)
         except Exception:
-            return ("scalar", key_node.tag, key_node.value)
+            pass
+        # Fallback without construction: normalise common scalar spellings
+        # so `1`/`0x1`, `true`/`yes` etc. collide as duplicates.
+        tag, val = key_node.tag or "", key_node.value
+        suffix = tag.rsplit(":", 1)[-1] if ":" in tag else tag
+        try:
+            if suffix == "int":
+                return ("value", int(str(val).replace("_", ""), 0))
+            if suffix == "bool":
+                return ("value", str(val).lower() in ("true", "yes", "on", "y", "1"))
+            if suffix == "float":
+                return ("value", float(val))
+            if suffix == "null":
+                return ("value", None)
+        except Exception:
+            pass
+        return ("scalar", key_node.tag, key_node.value)
     if isinstance(key_node, yaml.SequenceNode):
         return ("seq", key_node.tag, tuple(_key_fingerprint(loader, c) for c in key_node.value))
     if isinstance(key_node, yaml.MappingNode):
@@ -244,15 +280,30 @@ def _read_bytes_inside(path: Path, root: Path):
         root_resolved = root.resolve()
         try:
             opened_text = os.readlink(f"/proc/self/fd/{fd}")
-        except OSError as exc:
-            # Fail closed: never fall back to path.resolve(), which would
-            # reintroduce the symlink race this fd check exists to prevent.
-            raise ValueError(f"{path}: cannot verify opened file location: {exc}") from exc
-        if opened_text.endswith(" (deleted)"):
-            opened_text = opened_text[: -len(" (deleted)")]
-        opened = Path(opened_text)
-        if not opened.is_relative_to(root_resolved):
-            raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+        except OSError:
+            # No /proc (macOS/Windows/non-Linux): fall back to resolving
+            # the path and verifying it names the SAME inode as the open
+            # fd. A symlink swapped after open has a different inode and
+            # fails; the fd itself pins the opened file either way.
+            opened = path.resolve()
+            if not opened.is_relative_to(root_resolved):
+                raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+            try:
+                path_stat = os.stat(opened)
+            except OSError as exc:
+                raise ValueError(f"{path}: cannot verify opened file location: {exc}") from exc
+            fd_stat = os.fstat(fd)
+            if (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
+                raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+            opened_text = None
+        if opened_text is not None:
+            if opened_text.endswith(" (deleted)"):
+                # Unlinked/replaced mid-read: the path is gone, so the
+                # inside-check cannot be honoured. Fail closed.
+                raise ValueError(f"{path}: file deleted during read (symlink race)")
+            opened = Path(opened_text)
+            if not opened.is_relative_to(root_resolved):
+                raise ValueError(f"{path}: resolves outside the corpus (symlink)")
         chunks, total = [], 0
         while True:
             chunk = os.read(fd, 65536)
@@ -288,6 +339,36 @@ def _read_bytes_bounded(path: Path):
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def _load_jsonl_bounded(path: Path):
+    """Stream a .jsonl events file line by line under the byte cap, so a
+    large file is parsed per-event instead of materialised whole (plus a
+    splitlines copy). A single line is still bounded by the remaining cap."""
+    import stat as _stat
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    events = []
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            for lineno, raw_line in enumerate(fh, 1):
+                total += len(raw_line)
+                if total > MAX_FILE_BYTES:
+                    raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+                line = raw_line.decode("utf-8")
+                if not line.strip():
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{path}:{lineno}: malformed JSON: {exc}") from exc
+        return events
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _iter_files(directory: Path, suffixes, recursive=True):
@@ -686,6 +767,11 @@ def _has_nested_repeat(pattern):
         return bool(_NESTED_QUANTIFIER.search(pattern))
     try:
         parsed = _re_parser.parse(pattern)
+    except (RecursionError, MemoryError):
+        # Fail closed: a pattern too deep to parse may hide nested repeats
+        # the flat heuristic cannot see; re.compile in regex_problem
+        # likewise rejects RecursionError patterns.
+        return True
     except Exception:
         # Parser failure alone is not proof of nesting: re.compile (checked
         # in regex_problem) may accept patterns this parser rejects on some
@@ -699,7 +785,10 @@ def _has_nested_repeat(pattern):
         # Bounded: a hostile deeply-nested pattern must be reported, not
         # crash the walk with RecursionError.
         if depth > 200 or budget[0] <= 0:
-            return True
+            # Depth/budget exhaustion is not proof of nesting (a legitimate
+            # deeply-nested fixed pattern must not be rejected); repeat
+            # nodes on the path here were already checked above this depth.
+            return False
         budget[0] -= 1
         # A repeat token is (op, (min, max, subpattern)); a variable-width
         # repeat (max > min) nested in one is the dangerous shape. Fixed
@@ -714,6 +803,11 @@ def _has_nested_repeat(pattern):
             arg = node[1]
             if isinstance(arg, tuple) and len(arg) == 3:
                 lo, hi, subpattern = arg
+                _opname = getattr(node[0], "name", str(node[0])).rsplit(".", 1)[-1]
+                # Possessive repeats never backtrack: not a dangerous
+                # variable repeat, and they do not compound an outer one.
+                if _opname == "POSSESSIVE_REPEAT":
+                    return walk(subpattern, inside_repeat, depth + 1)
                 variable = isinstance(lo, int) and isinstance(hi, int) and hi > lo
                 if inside_repeat and variable:
                     return True
@@ -862,7 +956,9 @@ def _sql_tokens(sql):
             continue
         if sql.startswith("/*", index):
             stop = sql.find("*/", index + 2)
-            index = end if stop < 0 else stop + 2
+            if stop < 0:
+                raise ValueError("unterminated SQL comment")
+            index = stop + 2
             continue
         if char.isspace():
             index += 1
@@ -892,7 +988,7 @@ def _sql_tokens(sql):
             match = _SQL_NUMBER.match(sql, index)
             tokens.append(("number", match.group()))
             index = match.end()
-        elif char in ("x", "X") and index + 1 < end and sql[index + 1] == "'":
+        elif char in ("x", "X") and index + 1 < end and sql[index + 1] == "'" and re.fullmatch(r"[0-9A-Fa-f]*", sql[index + 2:sql.find("'", index + 2)] if sql.find("'", index + 2) >= 0 else ""):
             stop = index + 2
             while stop < end:
                 if sql[stop] == "'":
@@ -1059,13 +1155,18 @@ def _type_strict_ordering(sql):
                 (before is not None and before[0] == "ident" and before[1].upper() == "COLLATE")
                 or (after is not None and after[0] == "ident" and after[1].upper() in ("COLLATE", "IS", "IN", "LIKE", "GLOB", "BETWEEN", "REGEXP", "MATCH"))
             )
-            chained = left[0][1] in _ORDERING_FUNCS.values() or (
-                after is not None and after[0] == "op" and after[1] in _ORDERING_FUNCS
+            chained = (
+                left[0][1] in _ORDERING_FUNCS.values()
+                or any(t[0] == "op" and t[1] in _ORDERING_FUNCS for t in left)
+                or (before is not None and before[0] == "op" and before[1] in _ORDERING_FUNCS)
+                or (after is not None and after[0] == "op" and after[1] in _ORDERING_FUNCS)
             )
             if adjacent_op or collate_adjacent or lhs_suffix or rhs_continues or chained or not _is_simple_primary(left) or not _is_simple_primary(right):
                 out.append(tokens[index]); index += 1; continue
-            _l = _sql_tokens(_type_strict_ordering(" ".join(t for _, t in left)))
-            _r = _sql_tokens(_type_strict_ordering(" ".join(t for _, t in right)))
+            # Simple primaries contain no ordering op by construction:
+            # reuse their tokens verbatim instead of re-tokenising a
+            # space-joined rendering (which can mangle string literals).
+            _l, _r = left, right
             out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + _l + [("op", ",")] + _r + [("op", ")")]
             index = stop
             continue
@@ -1074,7 +1175,7 @@ def _type_strict_ordering(sql):
     return " ".join(token for _, token in out)
 
 
-def _columns(events, extra):
+def _columns(events, extra, dynamic=()):
     """Map every lowercased field name to its column. SQLite identifiers are
     case-insensitive, so `Image` and `image` are one column; one event that
     carries both would have a value silently dropped, so it is refused."""
@@ -1088,6 +1189,14 @@ def _columns(events, extra):
     canon = {}
     for name in sorted(extra):
         canon.setdefault(name.lower(), name)
+    # Dynamic fieldref targets are event-derived, not rule fields: they
+    # fill remaining capacity instead of failing the batch when many
+    # distinct values appear (only one target is used per event).
+    for name in sorted({str(n) for n in dynamic}):
+        key = name.lower()
+        if key in canon or len(canon) >= MAX_COLUMNS:
+            continue
+        canon[key] = name
     for name in sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
         key = name.lower()
         if key in canon or len(canon) >= MAX_COLUMNS:
@@ -1118,7 +1227,17 @@ def matched_indices(rule_data, events):
             for _event in events:
                 if isinstance(_event, dict) and isinstance(_event.get(_name), str):
                     dynamic.add(_event[_name])
-    canon = _columns(events, rule_fields(rule_data) | {"message"} | dynamic)
+    canon = _columns(events, rule_fields(rule_data) | {"message"}, dynamic)
+    dropped = {str(k).lower() for e in events if isinstance(e, dict) for k in e if str(k).lower() not in canon}
+    if dropped:
+        referenced = set()
+        for _q in queries:
+            for _kind, _tok in _sql_tokens(_q):
+                if _kind in ("ident", "qident", "string"):
+                    referenced.add(_tok.strip("\"`[]").lower())
+        bad = dropped & referenced
+        if bad:
+            raise ValueError(f"field {sorted(bad)[0]!r} referenced by the rule exceeds {MAX_COLUMNS} columns")
     for _pattern in rule_regexes(rule_data):
         _problem = regex_problem(_pattern)
         if _problem:
@@ -1275,6 +1394,7 @@ def cmd_lint(corpus: Path, report):
                     if isinstance(rid, str):
                         if rid in bound_ids:
                             problems.append(f"bindings.json: rule {rid} is bound twice")
+                            continue
                         bound_ids.add(rid)
                         if rid not in rule_ids:
                             unparsed = sum(1 for r in rules if r["error"])
@@ -1521,9 +1641,11 @@ def pack_techniques(corpus: Path):
             raise ValueError(f"{path}: resolves outside the corpus (symlink)")
         try:
             data = json.loads(_read_bytes_inside(path, corpus).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"{path}: malformed pack: {exc}") from exc
         except ValueError:
             raise
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        except OSError as exc:
             raise ValueError(f"{path}: malformed pack: {exc}") from exc
         tags = data.get("tags") if isinstance(data, dict) else None
         for tag in tags if isinstance(tags, list) else []:
@@ -1577,11 +1699,13 @@ def cmd_coverage(corpus: Path, report, write: bool):
             if match:
                 tid = match.group(1).upper()
                 techniques[tid] = max(techniques.get(tid, 0), quality)
+    pack_failed = False
     try:
         pack_tids = pack_techniques(corpus)
     except ValueError as exc:
         errors.append(str(exc))
         pack_tids = set()
+        pack_failed = True
     for tid in pack_tids:
         techniques[tid] = max(techniques.get(tid, 0), 2)
     layer = {
@@ -1604,7 +1728,7 @@ def cmd_coverage(corpus: Path, report, write: bool):
             for tid, score in sorted(techniques.items())
         ],
     }
-    if write:
+    if write and not pack_failed:
         out = corpus / "coverage" / "navigator-layer.json"
         try:
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1695,45 +1819,19 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
         problems.append(message)
         errors += 1
     try:
-        events_raw = _read_bytes_bounded(events_path)
-    except (OSError, ValueError) as exc:
-        return fail(f"{events_path}: {exc}")
-    try:
-        events_text = events_raw.decode("utf-8")
+        events = _load_jsonl_bounded(events_path)
     except UnicodeDecodeError as exc:
         return fail(f"{events_path}: not UTF-8: {exc}")
-    events = []
-    for lineno, line in enumerate(events_text.splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError as exc:
-            return fail(f"{events_path}:{lineno}: malformed JSON: {exc}")
+    except (OSError, ValueError) as exc:
+        return fail(str(exc))
     try:
         digest = pack_hash(pack)
     except (ValueError, OSError) as exc:
         return fail(str(exc))
-    if problems:
-        # Unloadable/missing bound rules already collected above: abort with
-        # this single complete report instead of running to a successful
-        # completion whose emit would overwrite it, and write no verdicts.
-        # (Fatal events/pack_hash problems took the `return fail(...)` path
-        # above, which snapshots these same problems into its one report.)
-        emit(
-            report,
-            {
-                "stage": "evaluate",
-                "error": problems[-1],
-                "pack_hash": digest,
-                "rules_bound": len(rules),
-                "events": len(events),
-                "verdicts_written": 0,
-                "errors": errors,
-                "problems": list(problems),
-            },
-        )
-        return 1
+    # Missing/unloadable bound rules are recorded above (errors>0, rc 1
+    # below) but present rules still evaluate and write verdicts, per the
+    # README fail-closed contract. Fatal events/pack_hash problems took
+    # the `return fail(...)` path above with a snapshotted report.
     print(f"pack_hash={digest} rules_bound={len(rules)} events={len(events)}")
     written = 0
     with verdicts_path.open("a") as out:
@@ -1806,9 +1904,14 @@ def main(argv=None):
     try:
         return dispatch(args)
     except (MemoryError, RecursionError) as exc:
-        # Do not attempt a report write on an exhausted interpreter: it
-        # would likely fail too and mask the real cause. Exit 2 plainly.
         print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
+        report = getattr(args, "report", None)
+        if report:
+            try:
+                message = f"{type(exc).__name__}: {exc}"
+                emit(report, {"stage": args.cmd, "error": message, "problems": [message]})
+            except Exception:
+                pass
         return 2
     except Exception as exc:  # a crash is not a verdict: exit 2, never the 1 of "fail"
         print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")

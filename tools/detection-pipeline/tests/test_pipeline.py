@@ -1171,8 +1171,8 @@ class Round2HardeningTests(PipelineCase):
         self.assertIn(f"binds rule {missing_id}", problems)
         self.assertIn("not UTF-8", problems)
         self.assertFalse(verdicts.exists())
-        # Valid events: missing/unloadable abort (rc 1, complete problems,
-        # no verdicts, no overwriting success report).
+        # Valid events: missing/unloadable recorded (rc 1, complete
+        # problems) but the present rule still writes its verdict.
         events.write_text('{"hit": true}\n')
         rc, _ = run(P.cmd_evaluate, self.corpus, events, verdicts, str(report))
         self.assertEqual(rc, 1)
@@ -1180,8 +1180,8 @@ class Round2HardeningTests(PipelineCase):
         problems = "\n".join(body["problems"])
         self.assertIn("cannot load rule", problems)
         self.assertIn(f"binds rule {missing_id}", problems)
-        self.assertEqual(body["verdicts_written"], 0)
-        self.assertFalse(verdicts.exists())
+        self.assertEqual(body["verdicts_written"], 1)
+        self.assertEqual(len(verdicts.read_text().splitlines()), 1)
 
     def test_evaluate_rejects_duplicate_binding_ids(self):
         self.patch_matcher()
@@ -1334,10 +1334,10 @@ class Round6HardeningTests(PipelineCase):
 
 
 class Round7HardeningTests(PipelineCase):
-    def test_valid_product_rejects_ambiguous_and_case_variant_names(self):
-        for bad in ("a", "Linux", "linux.json", "linux.JSONL", "a.json"):
+    def test_valid_product_rejects_ambiguous_names_but_allows_single_char_and_case(self):
+        for bad in ("linux.json", "linux.JSONL", "a.json"):
             self.assertFalse(P._valid_product(bad), bad)
-        for good in ("linux", "windows10", "a.b", "a-b_c"):
+        for good in ("a", "A", "Windows", "linux", "windows10", "a.b", "a-b_c"):
             self.assertTrue(P._valid_product(good), good)
 
     def test_branch_overlap_first_set_shapes(self):
@@ -1377,6 +1377,48 @@ class Round7HardeningTests(PipelineCase):
             json.loads(report.read_text()),
             {"stage": "lint", "error": "RuntimeError: kaput", "problems": ["RuntimeError: kaput"]},
         )
+
+
+class Round8HardeningTests(PipelineCase):
+    def test_read_bytes_inside_falls_back_without_proc(self):
+        p = self.write("data.txt", "hello")
+        with mock.patch.object(os, "readlink", side_effect=OSError("no proc")):
+            self.assertEqual(P._read_bytes_inside(p, self.corpus), b"hello")
+
+    def test_duplicate_key_different_int_spellings(self):
+        self.write("rules/dup.yml", "title: t\ndetection:\n  s:\n    1: a\n    0x1: b\n  condition: s\n")
+        (rule,) = P.load_rules(self.corpus)
+        self.assertIn("duplicate mapping key", rule["error"] or "")
+
+    def test_possessive_repeat_is_not_flagged(self):
+        import re as _re
+        try:
+            _re.compile(r"(a++)+$")
+        except _re.error:
+            self.skipTest("possessive quantifiers unsupported")
+        self.assertIsNone(P.regex_problem(r"(a++)+$"))
+
+    def test_unterminated_sql_comment_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "unterminated"):
+            P._sql_tokens("SELECT /* >= ")
+
+    def test_malformed_pack_blocks_coverage_write(self):
+        self.rule("r", tags=["attack.t1001"])
+        self.write("packs/bad.json", "{nope")
+        rc, _ = run(P.cmd_coverage, self.corpus, str(self.corpus / "cov.json"), True)
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.corpus / "coverage" / "navigator-layer.json").exists())
+
+    def test_main_recursion_error_writes_report(self):
+        report = self.corpus / "crash.json"
+        with mock.patch.object(P, "cmd_lint", side_effect=RecursionError("deep")):
+            rc, _ = run(P.main, ["lint", str(self.corpus), "--report", str(report)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(report.read_text())["stage"], "lint")
+
+    def test_windows_product_baseline_is_read(self):
+        self.write("baselines/Windows/ev.json", [{"n": 1}])
+        self.assertEqual(P.baseline_events(self.corpus, "Windows"), [{"n": 1}])
 
 
 if __name__ == "__main__":
