@@ -168,6 +168,8 @@ class _BoundedLoader(yaml.SafeLoader):
         # the document root checked, and a root check must make nested
         # construct_mapping-time checks no-ops. Strong refs keep id()s valid.
         self._expanded_checked_roots: dict[int, Any] = {}
+        self._construct_depth = 0
+        self._construction_pending: set[int] = set()
 
     def _check_expanded_size(self, root_node) -> None:
         if id(root_node) in self._expanded_checked_roots:
@@ -205,6 +207,35 @@ class _BoundedLoader(yaml.SafeLoader):
         self._expanded_budget_used += count
         self._expanded_checked = True
         self._expanded_checked_roots[id(root_node)] = root_node
+        _pend = getattr(self, "_construction_pending", None)
+        if _pend is not None:
+            _pend.add(id(root_node))
+
+    def _charge_expanded_again(self, root_node) -> None:
+        # F-100: a disjoint re-construction of an already-checked subtree
+        # expands it again, so charge its full encounter count again
+        # against the cumulative budget (direct _check_expanded_size
+        # stays idempotent for the same pending construction).
+        count = 0
+        stack = [root_node]
+        budget = self._max_expanded_nodes - self._expanded_budget_used
+        while stack:
+            node = stack.pop()
+            count += 1
+            if count > budget:
+                raise Refused(
+                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                    "(alias expansion); refusing to construct it")
+            if isinstance(node, yaml.MappingNode):
+                for key_node, value_node in node.value:
+                    stack.append(key_node)
+                    stack.append(value_node)
+            elif isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+        self._expanded_budget_used += count
+        _pend = getattr(self, "_construction_pending", None)
+        if _pend is not None:
+            _pend.add(id(root_node))
 
     def get_single_node(self):
         node = super().get_single_node()
@@ -251,9 +282,12 @@ class _UniqueKeyLoader(_BoundedLoader):
         """
         visited = self._checked_nodes
         if id(root_node) in visited:
-            # An ancestor (or the document root) already tree-checked this
-            # subtree, which also expanded-size-checked it: do not re-count
-            # it here (F-87). Checked before the expanded-size gate.
+            # Nested construction (depth>0) was counted in the root walk.
+            # A top-level disjoint re-construction (F-100) is not: charge
+            # it again unless a charge is already pending for it.
+            if getattr(self, "_construct_depth", 0) == 0 and \
+                    id(root_node) not in getattr(self, "_construction_pending", set()):
+                self._charge_expanded_again(root_node)
             return
         if id(root_node) not in self._expanded_checked_roots:
             # Entry via construct_mapping without get_single_node: bound this
@@ -297,19 +331,29 @@ class _UniqueKeyLoader(_BoundedLoader):
 
     def construct_mapping(self, node, deep=False):
         self._check_tree(node)
+        if getattr(self, "_construct_depth", 0) == 0:
+            getattr(self, "_construction_pending", set()).discard(id(node))
+        self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
         except yaml.YAMLError as exc:
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+        finally:
+            self._construct_depth -= 1
 
     def construct_sequence(self, node, deep=False):
         # A sequence-rooted document never passes through construct_mapping
         # first; check its subtree (merges/duplicates/expansion) up front.
         self._check_tree(node)
+        if getattr(self, "_construct_depth", 0) == 0:
+            getattr(self, "_construction_pending", set()).discard(id(node))
+        self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_sequence(cast(yaml.SequenceNode, node), deep=deep)
         except yaml.YAMLError as exc:
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+        finally:
+            self._construct_depth -= 1
 
 
 def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str,
@@ -432,7 +476,7 @@ def _in_flow_prefix(prefix: bytes) -> bool:
         if ch in (b"[", b"{"):
             depth += 1
         elif ch in (b"]", b"}"):
-            depth -= 1
+            depth = max(0, depth - 1)  # F-101: stray closers never cancel openers
         i += 1
     return depth > 0
 
@@ -472,7 +516,7 @@ def _flow_depth_before(text: bytes, pos: int) -> int:
         if ch in (b"[", b"{"):
             depth += 1
         elif ch in (b"]", b"}"):
-            depth -= 1
+            depth = max(0, depth - 1)  # F-101: clamp stray closers at zero
         i += 1
     return depth
 
@@ -523,7 +567,7 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
     # F-93: header fullmatch first (cheap), so the O(offset) flow-depth
     # scan is only paid for actual block-header candidates.
     if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()) and \
-            not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) <= 0:
+            not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) == 0:
         if newline < 0:
             return anchor_end, anchor_end
         start = anchor_end + newline + 1
@@ -622,8 +666,8 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
-                else:
-                    stack.extend(re.findall(rb"\*([A-Za-z0-9_-]+)", span))
+                # F-103: follow alias edges even when the span also has UUIDs.
+                stack.extend(re.findall(rb"\*([A-Za-z0-9_-]+)", span))
         cache[name] = found
         return found
 
@@ -687,16 +731,16 @@ def _next_overlap(buffer: bytes) -> bytes:
     # F-134: retain only the *latest* anchor whose span reaches the buffer
     # end (an earlier unrelated/resolved anchor needlessly forces up to
     # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
-    for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer):
+    # F-102: latest qualifying anchor wins -- scan backwards, stop at first.
+    for am in reversed(list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer))):
         if am.start() >= start:
             continue
         if _anchor_value_span_range(buffer, am.start(), am.end())[1] >= len(buffer):
             if len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
-                # F-71: block-span anchor too far back to retain; its UUID
-                # in the next chunk would be silently missed.
                 raise Refused("corpus rule: anchored value exceeds scan retention; "
                               "cannot verify rule-id uniqueness")
             start = am.start()
+            break
     return buffer[start:]
 
 
@@ -755,12 +799,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             if uuids:
                                 anchor_uuids.setdefault(am.group(1), set()).update(
                                     u.decode("ascii").lower() for u in uuids)
-                            else:
-                                targets = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
-                                if targets:
-                                    anchor_aliases.setdefault(am.group(1), []).extend(targets)
-                                elif am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
-                                    anchor_aliases[am.group(1)] = targets
+                            # F-103: alias edges count even with UUIDs present.
+                            targets = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
+                            if targets:
+                                anchor_aliases.setdefault(am.group(1), []).extend(targets)
+                            elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
+                                anchor_aliases[am.group(1)] = targets
 
                     _collect(text)
                     read_total = len(text)
@@ -854,7 +898,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         # uniqueness stays fail-closed on the over-approximation.
         ids.update(_scan_corpus_ids(text))
         if isinstance(data, dict):
-            ids.add(str(data.get("id")))
+            parsed_id = data.get("id")
+            if parsed_id is not None:
+                ids.add(str(parsed_id))
     return ids
 
 
@@ -996,9 +1042,15 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     except OSError as exc:
         raise Refused(f"{anchor.name or anchor}: could not open parent directory ({exc})") from exc
     if expected_anchor is not None:
-        opened = os.fstat(current)
+        try:
+            opened = os.fstat(current)
+        except OSError as exc:  # F-99: raw fstat OSError must become Refused
+            with contextlib.suppress(OSError):
+                os.close(current)
+            raise Refused(f"{anchor.name or anchor}: could not stat parent directory ({exc})") from exc
         if (opened.st_dev, opened.st_ino) != expected_anchor:
-            os.close(current)
+            with contextlib.suppress(OSError):
+                os.close(current)
             raise Refused(f"{anchor.name or anchor}: parent directory changed during admission")
     cursor = anchor
     try:
@@ -1063,7 +1115,8 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                     raise _refuse_open(exc) from exc
             except OSError as exc:
                 raise _refuse_open(exc) from exc
-            os.close(current)
+            with contextlib.suppress(OSError):  # F-99: close must not leak raw OSError
+                os.close(current)
             current = nxt
     except BaseException:
         with contextlib.suppress(OSError):
@@ -1201,9 +1254,36 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # Replacing would silently break the hardlink (F-94).
             raise Refused(f"{path.name}: has multiple hard links")
 
+    def _read_dest_bytes(info, limit):
+        # Bounded content read under parent_fd; None if it exceeds limit.
+        fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused(f"{path.name}: changed concurrently")
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(fd, 64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
     try:
         dest_info = _dest_info()
         _check_dest(dest_info)
+        # F-104: snapshot content so a same-size/mtime-preserving in-place
+        # edit before replace is seen by content, not just metadata.
+        _snapshot_taken, _snapshot = False, None
+        if dest_info is not None and dest_info.st_size <= MAX_BINDINGS_BYTES:
+            _snapshot = _read_dest_bytes(dest_info, MAX_BINDINGS_BYTES)
+            _snapshot_taken = _snapshot is not None
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o600, dir_fd=parent_fd)
         tmp_info = os.fstat(fd)  # F-74: pin temp inode for the mode-refresh re-open
@@ -1288,6 +1368,18 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 _pre is not None and (_pre.st_dev, _pre.st_ino, _pre.st_size, _pre.st_mtime_ns)
                 != (second_info.st_dev, second_info.st_ino, second_info.st_size, second_info.st_mtime_ns)):
             raise Refused(f"{path.name}: changed concurrently")
+        # F-104: content re-verify immediately before replace (metadata
+        # alone misses same-size edits with a reset mtime).
+        _ref_taken, _ref = False, None
+        if expected is not None and expected[0]:
+            _ref_taken, _ref = True, expected[1] or b""
+        elif _snapshot_taken:
+            _ref_taken, _ref = True, _snapshot
+        if _ref_taken:
+            if _pre is None:
+                raise Refused(f"{path.name}: changed concurrently")
+            if _read_dest_bytes(_pre, len(_ref)) != _ref:
+                raise Refused(f"{path.name}: changed concurrently")
         _slot = None
         if replaced is not None:
             _slot = len(replaced)
@@ -1345,8 +1437,8 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
     for path in written:
         _safe_unlink(path, root)
     for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
-        if not directory.name:
-            continue
+        if not directory.name or directory.is_symlink():
+            continue  # F-106: never rmdir through a symlinked intel/deploy
         try:
             parent_fd = _parent_dir_fd(directory.parent, [], root, create=False)
         except (Refused, OSError) as exc:
@@ -1377,6 +1469,8 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
         parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
     except _ParentMissing:
         return False, None
+    except OSError as exc:  # F-99: never leak raw OSError past the snapshot
+        raise Refused(f"{path.name}: cannot read ({exc})") from exc
     try:
         try:
             info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1697,6 +1791,8 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
 
 def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshold: float) -> str:
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
+    if not isinstance(threshold, (int, float)):  # F-105: refuse, never mask as no-crossing
+        raise Refused(f"threshold must be a number, got: {threshold!r}")
     try:
         data = json.loads(clusters_path.read_text())
     except (OSError, ValueError) as exc:  # unreadable, bad JSON/encoding, huge-int digit limit
@@ -1738,8 +1834,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             if isinstance(threshold, float) and math.isinf(threshold):
                 return threshold < 0
             return false_positive > 0
-        except TypeError:
-            return False
+        except TypeError as exc:
+            raise Refused(f"threshold must be a number, got: {threshold!r}") from exc
 
     rows = []
     skipped = 0  # F-66: surfaced in the footer, not only on stdout

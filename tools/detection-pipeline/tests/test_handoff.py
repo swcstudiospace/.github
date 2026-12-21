@@ -550,6 +550,66 @@ class AuthorTests(Case):
             overlap = H._next_overlap(buffer)
             self.assertTrue(overlap.startswith(b"id:"), overlap[:20])
 
+    def test_round8_corpus_expansion_atomic_and_threshold_edges(self):
+        import os
+        import unittest.mock as mock
+        # F-98: mapping without id / non-mapping docs must not add 'None'.
+        self.write("work/rules/linux/noid.yml", "title: x\n")
+        self.write("work/rules/linux/listdoc.yml", "- foo\n")
+        ids = H.corpus_rule_ids(self.repo)
+        self.assertNotIn("None", ids)
+        self.assertIn(OLD_ID, ids)
+        (self.repo / "rules/linux/noid.yml").unlink()
+        (self.repo / "rules/linux/listdoc.yml").unlink()
+        # F-99: raw OSError from the parent-fd layer becomes Refused.
+        with mock.patch.object(H, "_parent_dir_fd", side_effect=OSError("boom")):
+            with self.assertRaises(H.Refused):
+                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        # F-103: alias edges followed even when span also carries a UUID.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &b {RULE_ID}\ny: &a [*b, '{OLD_ID}']\nid: *a\n".encode()), {RULE_ID, OLD_ID})
+        # F-101: stray closer must not cancel a later flow opener.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: ]\ny: [\n&a >\n  {RULE_ID}\n]\nid: *a\n".encode()), set())
+        # F-102: latest anchor whose span reaches buffer end wins.
+        buf = b"x: &a |\n  " + b"y" * 400 + b"\n  z: &b |\n   " + b"w" * 400 + b"\n"
+        self.assertTrue(H._next_overlap(buf).startswith(b"&b |"))
+        # F-100: disjoint re-construction of a checked subtree re-charges.
+        loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
+        try:
+            node = loader.get_single_node()
+            seq = node.value[0][1]
+            loader._max_expanded_nodes = loader._expanded_budget_used + 6
+            loader.construct_sequence(seq)  # first: part of root charge
+            with self.assertRaises(H.Refused):
+                loader.construct_sequence(seq)  # disjoint again: re-charged
+                loader.construct_sequence(seq)
+        finally:
+            loader.dispose()
+        # F-104: same-size, mtime-reset in-place edit before replace refuses.
+        target = self.repo / "deploy/bindings.json"
+        original = target.read_bytes()
+        st = target.stat()
+        real_stat = os.stat
+        calls = {"n": 0}
+        def editing_stat(p, *a, **k):
+            if str(p) == "bindings.json" and k.get("follow_symlinks") is False and "dir_fd" in k:
+                calls["n"] += 1
+                if calls["n"] == 3:
+                    target.write_bytes(b"X" * len(original))
+                    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return real_stat(p, *a, **k)
+        with mock.patch.object(os, "stat", editing_stat):
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        self.assertEqual(target.read_bytes(), b"X" * len(original))
+        target.write_bytes(original)
+        # F-105: non-numeric threshold refuses instead of reading as no-crossing.
+        path = self.write("clusters/clusters.json", {"clusters": []})
+        for bad in ("3", None):
+            with self.assertRaises(H.Refused):
+                H.build_tune_report(path, None, bad)
+
     def test_round5_corpus_overlap_anchor_and_contract_edges(self):
         # F-114: `id:` at offset 0 with ~1MiB filler straddling the first
         # read boundary must be retained in the overlap.
@@ -1340,6 +1400,19 @@ class IntakeTests(Case):
         self.git("commit", "-q", "-m", "symlinked destination")
         self.assertRefused({"drops": [self.drop()]}, "already exists")
         self.assertEqual(json.loads(outside.read_text()), {"id": "untouched"})
+
+    def test_refuses_a_symlinked_intel_directory(self):
+        # F-106: symlinked intel/ refuses and its target stays untouched.
+        outside = self.tmp / "outside-intel"
+        outside.mkdir(exist_ok=True)
+        (self.repo / "intel").symlink_to(outside, target_is_directory=True)
+        self.write("items/new-items.json", self.ITEMS)
+        self.write("drops/drops.json", {"drops": [self.drop()]})
+        with self.assertRaises(H.Refused):
+            H.admit_intake(self.tmp / "items/new-items.json",
+                           self.tmp / "drops/drops.json", self.repo, "2026-12-20")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertTrue((self.repo / "intel").is_symlink())
 
     def test_a_later_existing_destination_files_neither_drop(self):
         self.write("work/intel/2026-12-20-cve-2026-0002.json", {"id": "kept"})
