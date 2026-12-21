@@ -552,18 +552,17 @@ class AuthorTests(Case):
             self.assertRefused("larger than 10 bytes")
 
     def test_failed_admission_removes_a_newly_created_deploy_dir(self):
-        # F-95: a legitimately absent deploy/ is recreated from HEAD
-        # under the pinned fd instead of refusing a first admission.
+        # F-121: a deliberately removed deploy/ parent refuses instead
+        # of silently recreating it with HEAD bindings.
         self.write("work/.gitignore", "tests/\n")
         (self.repo / "deploy/bindings.json").unlink()
         (self.repo / "deploy").rmdir()
         self.git("add", ".gitignore")
         self.git("commit", "-q", "-m", "ignore tests")
         code, out = self.admit()
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("could not remove directory", out)
-        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
-        self.assertIn(NEW_BINDING, bindings["bindings"])
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.repo / "deploy").exists())
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
 
     def test_round10_multiline_anchor_overlap_cpu_and_absent_baseline(self):
         import os

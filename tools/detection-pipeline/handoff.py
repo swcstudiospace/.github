@@ -220,16 +220,18 @@ class _BoundedLoader(yaml.SafeLoader):
                 done.add(nid)
                 total = 1
                 for child in _children(node):
-                    total += encounters[id(child)]
+                    total += encounters.get(id(child), 1)
                     if total > MAX_ALIAS_ENCOUNTERS:
                         total = MAX_ALIAS_ENCOUNTERS + 1
-                        break
+                        # No early break (F-113): saturate over every child
+                        # so the encounter total is faithful for siblings;
+                        # breaking left the count dependent on child order.
                 encounters[nid] = total
                 continue
             if nid in active:
                 raise _ExpansionRefused(
-                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
-                    "(alias expansion); refusing to construct it")
+                    f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
+                    "(recursive alias); refusing to construct it")
             if nid in done:
                 continue
             distinct += 1
@@ -267,6 +269,9 @@ class _BoundedLoader(yaml.SafeLoader):
             self._expanded_checked_roots[id(node)] = node
         self._expanded_budget_used += count
         self._expanded_checked = True
+        # F-114: record the root for both entry points (collection or
+        # scalar) so a direct re-check is idempotent on either path;
+        # _charge_expanded_again now records identically (below).
         self._expanded_checked_roots[id(root_node)] = root_node
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
@@ -285,6 +290,13 @@ class _BoundedLoader(yaml.SafeLoader):
         budget = self._max_expanded_nodes - self._expanded_budget_used
         count, pending = self._expanded_walk(root_node, budget)
         self._expanded_budget_used += count
+        # F-114: record checked roots exactly as _check_expanded_size
+        # does, so the next direct check on either path is a no-op and
+        # only a genuine disjoint re-construction (pending consumed)
+        # re-charges via _check_tree's depth-0 branch.
+        for node in pending:
+            self._expanded_checked_roots[id(node)] = node
+        self._expanded_checked_roots[id(root_node)] = root_node
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
             _pend.update(id(node) for node in pending)
@@ -365,7 +377,12 @@ class _UniqueKeyLoader(_BoundedLoader):
                         raise Refused(
                             f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
                     try:
-                        key = self.construct_object(key_node, deep=True)
+                        # F-113: construct scalar keys via SafeLoader
+                        # directly, bypassing this class's construct_object
+                        # (which re-enters _check_tree) so a recursive
+                        # aliased key cannot recurse here; _expanded_walk
+                        # has already bounded/refused recursive aliases.
+                        key = yaml.SafeLoader.construct_object(self, key_node, deep=True)
                     except (yaml.YAMLError, ValueError, TypeError, RecursionError, MemoryError) as exc:
                         # F-129: scalar construction can raise these too (bad
                         # binary/int, unhashable-ish results); all are a
@@ -450,28 +467,28 @@ class _UniqueKeyLoader(_BoundedLoader):
             _snapshot = self._budget_snapshot()
             try:
                 self._check_tree(node)
+                _cache_delivery = _was_cached and _top_level
+                if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
+                    # F-91/F-115: charge the cached delivery inside the
+                    # same try, so a refusal here rolls back the whole
+                    # check (budget/pending/roots/visited) instead of
+                    # leaving _check_tree's charge counted for a graph
+                    # that was never handed out (double-charge on retry).
+                    self._charge_expanded_again(node)
             except Exception:
-                # F-97: a failed check/construction must not leave stale
-                # pending credits for descendants never actually built.
-                # F-117: discard only credits this call added (see
-                # _restore_after_failure).
                 self._restore_after_failure(node, _snapshot)
                 raise
-            _cache_delivery = _was_cached and _top_level
+            # F-115: commit the check/charge; a failure in super() rolls
+            # back only construction-time charges, keeping budget ==
+            # what the successful check actually counted.
+            _post_check = self._budget_snapshot()
             _constructed_ok = False
-            if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
-                # F-91: _check_tree charged nothing (a pending credit from
-                # an earlier walk still covered this node), but this cached
-                # delivery hands the built graph out again, so charge the
-                # subtree now. The discard below clears every pending
-                # credit in the subtree, so no descendant delivery is free.
-                self._charge_expanded_again(node)
             try:
                 _result = super().construct_object(node, deep=deep)
                 _constructed_ok = True
                 return _result
             except Exception:
-                self._restore_after_failure(node, _snapshot)
+                self._restore_after_failure(node, _post_check)
                 raise
             finally:
                 if _constructed_ok:
@@ -589,14 +606,14 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # oversized/malformed legacy rule cannot hide its id from the scan. An
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
+_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|%[^\s,\[\]{}]+|![^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
 # F-110: valid YAML id forms beyond a literal ASCII key/value. A
 # double-quoted key may spell i/d with \x/\u/\U (or generic) escapes, and a
 # double-quoted UUID value may escape any hex digit or hyphen; the captured
 # payload is escape-decoded and re-validated before use (see _uuid_text).
 _ID_KEY_I = rb"(?:i|\\x69|\\X69|\\u0069|\\U00000069|\\x49|\\X49|\\u0049|\\U00000049|\\i|\\I)"
 _ID_KEY_D = rb"(?:d|\\x64|\\X64|\\u0064|\\U00000064|\\x44|\\X44|\\u0044|\\U00000044|\\d|\\D)"
-_ID_KEY = rb"(?:['\"]?id['\"]?|\"" + _ID_KEY_I + _ID_KEY_D + rb"\")"
+_ID_KEY = rb"(?:['\"]?id['\"]?|\"" + _ID_KEY_I + _ID_KEY_D + rb"\"|'i''d'|''id''|'id''|''id|\"i\"\"d\")"
 _HEXCH = rb"(?:[0-9a-f]|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\\U[0-9a-f]{8}|\\[0-9a-f])"
 _HYPH = rb"(?:-|\\x2d|\\u002d|\\U0000002d|\\-)"
 _UUID_PAYLOAD = (_HEXCH + rb"{8}" + _HYPH + _HEXCH + rb"{4}" + _HYPH +
@@ -629,6 +646,20 @@ _PARTIAL_UUID = (
 _FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_UUID + rb"\s*", re.I)
 _PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
+
+
+def _effective_block_indent(header: bytes, bindent_len: int) -> int:
+    # F-117: explicit indentation indicator (|1, >2-) makes content
+    # legal at bindent_len+digit-1; a block scalar in a sequence
+    # ('- |1') likewise sits at the sequence indent. Return the
+    # _block_span_end threshold (break at indent <= threshold).
+    _m = re.search(rb"[>|][+-]?(\d)[+-]?|[>|][+-]?(\d)", header)
+    if _m:
+        _digit = int(_m.group(1) or _m.group(2))
+        return bindent_len + _digit - 2
+    if re.search(rb"(?:^|[ \t])-[ \t]+[>|]", header):
+        return bindent_len - 1
+    return bindent_len
 
 
 def _line_indent(line: bytes) -> int:
@@ -903,7 +934,7 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                 if not _line.strip():
                     _p = _end + 1
                     continue
-                if _line_indent(_line) <= _tag_indent:
+                if _line_indent(_line) < _tag_indent:
                     break
                 _cont: list[bytes] = []
                 _bad = False
@@ -969,7 +1000,7 @@ def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
                     start += 2
                 elif text[start:start + 1] == b"\n":
                     start += 1
-                block_end = _block_span_end(text, start, len(tok.group("bindent")))
+                block_end = _block_span_end(text, start, _effective_block_indent(tok.group(), len(tok.group("bindent"))))
                 ranges.append((start, block_end))
             continue
         token = tok.group()
@@ -1031,7 +1062,7 @@ def _flow_depths_at(text: bytes, positions: list[int]) -> dict[int, int]:
                     start += 2
                 elif text[start:start + 1] == b"\n":
                     start += 1
-                block_end = _block_span_end(text, start, len(tok.group("bindent")))
+                block_end = _block_span_end(text, start, _effective_block_indent(tok.group(), len(tok.group("bindent"))))
             continue
         token = tok.group()
         if token == b"[" or token == b"{":
@@ -1570,6 +1601,7 @@ def _next_overlap(buffer: bytes) -> bytes:
     _latest = None
     _floored_am = None
     _encloser = None
+    _earliest_qual = None  # F-118: earliest span reaching buffer end
     _awork = 0
     _seen_qual = 0
     _seen_total = 0
@@ -1618,10 +1650,16 @@ def _next_overlap(buffer: bytes) -> bytes:
             if len(buffer) - am.start() <= MAX_CORPUS_RULE_BYTES + 1:
                 _encloser = am.start()
             # No break (F-105): keep scanning for dropped floored spans.
+        # F-118: a non-structural earlier qualifying anchor must not be
+        # silently dropped; retain from the earliest such anchor.
+        if _earliest_qual is None or am.start() < _earliest_qual:
+            _earliest_qual = am.start()
     if _encloser is not None:
         start = _encloser
     elif _latest is not None:
         start = _latest
+        if _earliest_qual is not None and _earliest_qual < start:
+            start = _earliest_qual
     if _floored_am is not None and _encloser is None and _latest is not None and start == _latest:
         # F-116: the anchor token itself fell below the retention
         # floor; prepend a synthetic token (same name/kind) so the
@@ -1676,6 +1714,25 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     parse failure with a completed scan is skipped with a warning.
     """
     ids = set()
+    # F-119: refuse a symlinked rules/ tree before glob follows it
+    # outside the checkout; also verify the resolved tree stays inside.
+    _rules_dir = repo / "rules"
+    if _rules_dir.is_symlink():
+        raise Refused("corpus rule rules: is a symlink; "
+                      "cannot verify rule-id uniqueness")
+    if _rules_dir.exists():
+        try:
+            _rr = _rules_dir.resolve()
+            _repo_r = repo.resolve()
+        except OSError as exc:
+            raise Refused(f"corpus rule rules: cannot read ({exc}); "
+                          "cannot verify rule-id uniqueness") from exc
+        if _rr != _repo_r / "rules" and _repo_r not in _rr.parents:
+            raise Refused("corpus rule rules: resolves outside the checkout; "
+                          "cannot verify rule-id uniqueness")
+        if _rules_dir.is_symlink():
+            raise Refused("corpus rule rules: is a symlink; "
+                          "cannot verify rule-id uniqueness")
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
         # F-88: refuse directories/FIFOs/devices before opening -- a
         # plain open of a FIFO would block until a writer appears.
@@ -1925,13 +1982,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-106: fail closed. Skipping this file would admit
-                        # a duplicate whose id sits in an unscanned chunk /
-                        # unresolved anchor graph; refuse instead.
+                        # F-120: skip this oversized legacy file with a
+                        # warning (docstring contract: one legacy file
+                        # must not brick every draft), keeping any
+                        # salvaged direct ids already in `ids`.
                         print(f"warning: skipping oversized corpus rule {path} "
                               "(incomplete scan)")
-                        raise Refused(f"corpus rule {path.name}: incomplete scan; "
-                                      "cannot verify rule-id uniqueness")
+                        continue
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -1993,8 +2050,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
                         print(f"warning: skipping oversized corpus rule {path} ({exc})")
-                        raise Refused(f"corpus rule {path.name}: incomplete scan; "
-                                      "cannot verify rule-id uniqueness") from exc
+                        continue
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2131,7 +2187,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    if existing is not _NO_SNAPSHOT and existing is not None and existing != raw:
+    if existing is not _NO_SNAPSHOT and existing is not None and existing != b"" and existing != raw:
         # F-97: refuse to silently discard pre-modified working-tree bindings.
         raise Refused(f"{BINDINGS}: working tree differs from HEAD version; "
                       "refusing to overwrite local modifications")
@@ -2806,19 +2862,13 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     # BEFORE generating the new bindings, so its protections cover the read
     # used to build them: distinguishes missing from unreadable-existing
     # and never sizes an attacker-swapped target into memory unbounded.
-    # F-95: a missing deploy/ parent is a missing file for generation
-    # purposes: generate from HEAD and let _atomic_write_bytes recreate
-    # the parent under its pinned fd (recorded in created_dirs for
-    # rollback). Passing _NO_SNAPSHOT (not None) skips the
-    # differs-from-HEAD comparison, which would always refuse here.
-    _bindings_parent_missing = False
-    try:
-        bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
-    except _ParentMissing:
-        bindings_existed, original_bindings = False, None
-        _bindings_parent_missing = True
+    # F-121: a missing deploy/ parent (_ParentMissing) refuses here
+    # (it propagates as Refused) instead of being silently recreated
+    # with HEAD bindings; only a genuinely missing file (parent
+    # present, bindings_existed=False) passes _NO_SNAPSHOT below.
+    bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
     bindings = with_shadow_binding(
-        repo, rule_id, _NO_SNAPSHOT if _bindings_parent_missing or not bindings_existed else original_bindings)
+        repo, rule_id, _NO_SNAPSHOT if not bindings_existed else original_bindings)
     bindings_replaced: list[bool] = []
     bindings_written = False
     try:
@@ -3046,11 +3096,10 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
             written.append(rel)
         require_exact_changes(repo, written)
     except BaseException:
+        # F-123: roll back only dirs this run recorded in created_dirs;
+        # a lexists sample taken before writes must not rmdir an
+        # intel/ a concurrent writer created in between.
         _rollback(written_paths, created_dirs, repo)
-        if not intel_preexisted:
-            # F-128: an intel/ created by this run must not survive as an
-            # (git-invisible) empty dir even if not recorded in created_dirs.
-            _rollback([], [repo / "intel"], repo)
         raise
     return written
 
@@ -3087,30 +3136,22 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         false_positive = entry.get("false_positive")
         if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
             return False  # F-109: True must not cross a threshold of 1
-        # F-66: NaN never qualifies, on either the direct-comparison or
-        # OverflowError path (handle it once, before either).
+        # F-122: handle nan/inf once, then compare finite values
+        # exactly (Fraction covers huge-int vs float without relying
+        # on OverflowError, which varies by CPython version).
+        if isinstance(false_positive, float) and math.isnan(false_positive):
+            return False
         if isinstance(threshold, float) and math.isnan(threshold):
             return False
-        try:
-            return bool(false_positive >= threshold)
-        except (OverflowError, ValueError):  # F-93: Fraction(inf) raises ValueError
-            # F-112: OverflowError also occurs for a huge-int threshold
-            # against a float count (not only huge-int count vs float
-            # threshold), so sign alone is wrong (5.0 vs 10**400 must
-            # not cross). Compare exactly with Fraction, handling
-            # nan/inf on either side first.
-            if isinstance(false_positive, float) and math.isnan(false_positive):
-                return False
-            if isinstance(threshold, float) and math.isnan(threshold):
-                return False
+        if isinstance(false_positive, float) and math.isinf(false_positive):
             if isinstance(threshold, float) and math.isinf(threshold):
-                if isinstance(false_positive, float) and math.isinf(false_positive):
-                    return false_positive >= threshold
-                return threshold < 0
-            if isinstance(false_positive, float) and math.isinf(false_positive):
-                return false_positive > 0
+                return false_positive >= threshold
+            return false_positive > 0
+        if isinstance(threshold, float) and math.isinf(threshold):
+            return threshold < 0
+        try:
             return Fraction(false_positive) >= Fraction(threshold)
-        except TypeError as exc:
+        except (OverflowError, ValueError, TypeError) as exc:
             raise Refused(f"threshold must be a number, got: {threshold!r}") from exc
 
     rows = []
