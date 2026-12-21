@@ -334,15 +334,98 @@ class AuthorTests(Case):
         self.stage(rule=RULE + "extra:\n- {status: live}\n- <<: {id: x}\n")
         self.assertRefused("merge keys")
 
-    def test_refuses_an_oversized_corpus_rule(self):
+    def test_an_oversized_legacy_corpus_rule_does_not_block_admission(self):
+        # F-40: one oversized legacy file is skipped (warned), not a brick.
         self.write("work/rules/linux/huge.yml", f"id: {OLD_ID}\n# " + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + "\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "huge corpus rule")
-        self.assertRefused("larger than")
+        code, out = self.admit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("skipping oversized corpus rule", out)
 
     def test_ensure_parent_refuses_a_parent_outside_root(self):
         with self.assertRaises(H.Refused):
             H._ensure_parent(self.tmp / "elsewhere" / "sub", [], self.repo)
+
+    def test_parent_dir_fd_traversal_wording_and_differently_spelled_root(self):
+        # F-37: a '..' component is traversal, not a symlink.
+        with self.assertRaises(H.Refused) as caught:
+            H._ensure_parent(self.repo / ".." / "work" / "roles", [])
+        self.assertIn("traversal is not allowed", str(caught.exception))
+        self.assertNotIn("symlink", str(caught.exception))
+        # F-38: root spelled with a trailing '..' still contains the parent.
+        H._ensure_parent(self.repo / "sub" / "deep", [], self.repo.parent / "work" / ".." / "work")
+        self.assertTrue((self.repo / "sub" / "deep").is_dir())
+
+    def test_a_failed_bindings_write_with_no_original_leaves_it_absent(self):
+        # F-42/F-47: originally missing != unreadable-existing; a failed
+        # atomic write must not invent or delete the bindings file.
+        import os
+        import unittest.mock as mock
+
+        (self.repo / "deploy/bindings.json").unlink()
+        real_replace = os.replace
+        calls = []
+
+        def flaky(src, dst, *args, **kwargs):
+            if not calls and str(dst) == "bindings.json":
+                calls.append(1)
+                raise OSError("disk full")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", flaky):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.repo / "deploy/bindings.json").exists())
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
+
+    def test_an_unreadable_existing_bindings_file_is_refused_and_preserved(self):
+        # F-42/F-43/F-47: snapshot read failure on an existing file refuses
+        # before any write and leaves the file byte-for-byte intact.
+        import os
+        import unittest.mock as mock
+
+        target = self.repo / "deploy/bindings.json"
+        original = target.read_bytes()
+        real_open = os.open
+
+        def flaky_open(path_arg, flags, mode=0o777, *args, **kwargs):
+            if str(path_arg) == "bindings.json" and not flags & os.O_CREAT:
+                raise PermissionError("unreadable")
+            return real_open(path_arg, flags, mode, *args, **kwargs)
+
+        with mock.patch.object(os, "open", flaky_open):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("bindings.json: cannot read", out)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
+
+    def test_load_yaml_limit_counts_utf8_bytes_for_str_sources(self):
+        # F-46: 10 chars but 20 UTF-8 bytes exceeds a 15-byte limit.
+        with self.assertRaises(H.Refused):
+            H._load_yaml("é" * 10, H.yaml.SafeLoader, "draft rule", limit=15)
+
+    def test_open_new_file_closes_fd_when_fdopen_fails(self):
+        # F-44: no fd leak on the fdopen error path.
+        import os
+        import unittest.mock as mock
+
+        parent_fd = H._parent_dir_fd(self.repo, [], self.repo)
+        seen = {}
+
+        def bad_fdopen(fd, mode="r", *args, **kwargs):
+            seen["fd"] = fd
+            raise OSError("no fdopen")
+
+        try:
+            with mock.patch.object(os, "fdopen", bad_fdopen):
+                with self.assertRaises(OSError):
+                    H._open_new_file(parent_fd, "new-file.txt")
+            with self.assertRaises(OSError):
+                os.fstat(seen["fd"])
+        finally:
+            os.close(parent_fd)
 
     def test_refuses_an_intermediate_symlink_parent(self):
         outside = self.tmp / "outside"
@@ -425,11 +508,14 @@ class AuthorTests(Case):
         self.git("commit", "-q", "-m", "legacy rule")
         self.assertEqual(self.admit()[0], 0)
 
-    def test_malformed_corpus_file_is_a_clean_refusal(self):
+    def test_a_malformed_legacy_corpus_file_does_not_block_admission(self):
+        # F-40: malformed legacy files are skipped, like oversized ones.
         self.write("work/rules/linux/bad.yml", "a: [unclosed\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "malformed corpus")
-        self.assertRefused("corpus rule bad.yml is not valid YAML")
+        code, out = self.admit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("skipping malformed corpus rule", out)
 
     def test_refuses_a_rule_with_an_unhashable_yaml_key(self):
         self.stage(rule=RULE + "? [a, b]\n: value\n")

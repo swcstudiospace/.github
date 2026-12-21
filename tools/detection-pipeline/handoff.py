@@ -35,6 +35,7 @@ import yaml
 MAX_JSON_BYTES = 256 * 1024
 MAX_RULE_BYTES = 64 * 1024
 MAX_CORPUS_RULE_BYTES = 1024 * 1024
+MAX_BINDINGS_BYTES = 8 * 1024 * 1024
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
@@ -202,7 +203,10 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     passes through, yaml.YAMLError becomes a Refused naming `what`.
     `limit` bounds the source size before parsing (OOM guard).
     """
-    if limit is not None and len(source) > limit:
+    # `limit` is in bytes; a str source would count characters, so measure
+    # its UTF-8 encoding (production callers pass bytes, tests may pass str).
+    size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
+    if limit is not None and size > limit:
         raise Refused(f"{what}: larger than {limit} bytes")
     loader = loader_cls(source)
     try:
@@ -221,8 +225,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
     Existing rules predate the strict drafted-rule loader: they may use
     merge keys or duplicate keys (read last-key-wins, as always), so one
-    legacy file must not refuse every new draft. A malformed legacy file
-    is a clean Refused here, matching check_rule's contract.
+    legacy file must not refuse every new draft. The same leniency covers
+    a legacy file that is oversized, unreadable or malformed YAML: skip
+    that one file (with a warning) instead of bricking every admission on
+    pre-existing corpus data.
     """
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
@@ -230,12 +236,18 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             with path.open("rb") as handle:
                 text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
             if len(text) > MAX_CORPUS_RULE_BYTES:
-                raise Refused(f"corpus rule {path.name}: larger than {MAX_CORPUS_RULE_BYTES} bytes")
-        except Refused:
-            raise
+                print(f"warning: skipping oversized corpus rule {path} "
+                      f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+                continue
         except OSError as exc:
-            raise Refused(f"corpus rule {path.name}: cannot read ({exc})") from exc
-        data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}", limit=MAX_CORPUS_RULE_BYTES)
+            print(f"warning: skipping unreadable corpus rule {path} ({exc})")
+            continue
+        try:
+            data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}",
+                              limit=MAX_CORPUS_RULE_BYTES)
+        except Refused as exc:
+            print(f"warning: skipping malformed corpus rule {path} ({exc})")
+            continue
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
     return ids
@@ -293,9 +305,20 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     if root is not None:
         try:
             relative = parent.relative_to(root)
+            anchor = root
         except ValueError:
-            raise Refused(f"{parent.name or parent}: parent directory is outside the checkout") from None
-        anchor, parts = root, relative.parts
+            # Different spelling of the same tree (repo='.', a trailing
+            # '..', a relative vs absolute root): normalize lexically with
+            # abspath (collapses '.'/'..' without resolving symlinks, so
+            # components below the root are still pinned O_NOFOLLOW) and
+            # retry containment against the normalized root.
+            root_abs = Path(os.path.abspath(root))
+            try:
+                relative = Path(os.path.abspath(parent)).relative_to(root_abs)
+            except ValueError:
+                raise Refused(f"{parent.name or parent}: parent directory is outside the checkout") from None
+            anchor = root_abs
+        parts = relative.parts
     elif parent.is_absolute():
         anchor, parts = Path(parent.anchor), parent.parts[1:]
     else:
@@ -316,7 +339,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
             if part in ("", "."):
                 continue
             if part == "..":
-                raise Refused(f"{part}: parent directory is a symlink")
+                raise Refused(f"{part}: parent directory traversal is not allowed")
             cursor = cursor / part
             try:
                 nxt = os.open(part, flags, dir_fd=current)
@@ -362,7 +385,11 @@ def _open_new_file(parent_fd: int, name: str):
         raise Refused(f"{name!r}: not a plain file name")
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                  0o666, dir_fd=parent_fd)
-    return os.fdopen(fd, "wb")
+    try:
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path],
@@ -474,6 +501,56 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
             os.close(parent_fd)
 
 
+def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]:
+    """Snapshot the pre-existing bindings file under its pinned parent fd.
+
+    Returns (False, None) only when the file (or its parent) is genuinely
+    missing, (True, data) for a plain regular file read without following
+    symlinks and bounded by MAX_BINDINGS_BYTES. A symlink, a non-regular
+    file, an oversized file or any other read error on an existing file
+    is a Refused raised before any write, so rollback never has to guess
+    whether 'no snapshot' means 'missing' (unlink) or 'unreadable' (keep).
+    """
+    try:
+        parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
+    except Refused as exc:
+        if "does not exist" in str(exc):
+            return False, None
+        raise
+    try:
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False, None
+        if stat.S_ISLNK(info.st_mode):
+            raise Refused(f"{path.name}: is a symlink")
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{path.name}: is not a plain file")
+        if info.st_size > MAX_BINDINGS_BYTES:
+            raise Refused(f"{path.name}: larger than {MAX_BINDINGS_BYTES} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        try:
+            while True:
+                chunk = os.read(fd, 64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BINDINGS_BYTES:
+                    raise Refused(f"{path.name}: larger than {MAX_BINDINGS_BYTES} bytes")
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        return True, b"".join(chunks)
+    except Refused:
+        raise
+    except OSError as exc:
+        raise Refused(f"{path.name}: cannot read ({exc})") from exc
+    finally:
+        os.close(parent_fd)
+
+
 def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     """Copy a drafted detection from `draft` into the clean checkout `repo`.
 
@@ -521,12 +598,10 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     written: list[Path] = []
     created_dirs: list[Path] = []
     bindings_path = repo / BINDINGS
-    if bindings_path.is_symlink():
-        raise Refused(f"{BINDINGS}: is a symlink")
-    try:
-        original_bindings = bindings_path.read_bytes()
-    except OSError:
-        original_bindings = None
+    # Pinned-fd, symlink-free, bounded snapshot (see _read_existing_bindings):
+    # distinguishes missing from unreadable-existing and never sizes an
+    # attacker-swapped target into memory unbounded.
+    bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
     bindings_written = False
     try:
         for rel, data in staged.items():
@@ -538,23 +613,27 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 raise
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
-        bindings_written = True
         try:
             _atomic_write_bytes(bindings_path, bindings, repo, created_dirs)
         except Refused:
             raise
         except OSError as exc:
             raise Refused(f"could not write {BINDINGS} ({exc})") from exc
+        # Only a completed replace needs rollback; a failed atomic write
+        # already left the previous file (or its absence) intact.
+        bindings_written = True
         require_exact_changes(repo, paths)
     except BaseException:
         # A failure halfway must not leave a partial admission behind.
         _rollback(written, created_dirs, repo)
         if bindings_written:
             try:
-                if original_bindings is not None:
+                if bindings_existed and original_bindings is not None:
                     _atomic_write_bytes(bindings_path, original_bindings, repo, [])
-                else:
+                elif not bindings_existed:
                     _safe_unlink(bindings_path, repo)
+                else:  # existed but no snapshot: never delete a pre-existing file
+                    print(f"warning: could not restore {BINDINGS} (original unreadable)")
             except Exception as exc:  # atomic restore leaves the old file intact on failure
                 print(f"warning: could not restore {BINDINGS} ({exc})")
         raise
@@ -715,7 +794,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             not _numeric(entry, field) for field in ("alerts", "false_positive")
         ) or ("true_positive" in entry and not _numeric(entry, "true_positive")):
             raise Refused(f"cluster entry malformed: {str(entry)[:80]!r}")
-    eligible = {c["rule_id"] for c in clusters if c.get("false_positive", 0) >= threshold}
+    eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
     proposals = []
     if proposals_path is not None:
         payload = untrusted_json(proposals_path, proposals_path.parent)
@@ -734,7 +813,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     lines += [
-        f"| `{c.get('rule_id')}` | {c.get('alerts', 0)} | {c.get('false_positive', 0)} | {c.get('true_positive', 0)} |"
+        f"| `{c.get('rule_id')}` | {c['alerts']} | {c['false_positive']} | {c.get('true_positive', 0)} |"
         for c in clusters
     ]
     if proposals:
