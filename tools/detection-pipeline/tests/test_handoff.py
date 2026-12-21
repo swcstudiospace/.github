@@ -680,15 +680,18 @@ class AuthorTests(Case):
         import types
         import unittest.mock as mock
 
-        # F-108: missing deploy/ parent refuses; nothing is resurrected.
+        # F-89: missing deploy/ bootstraps from HEAD bindings (write recreates it).
         bindings = self.repo / "deploy/bindings.json"
         original = bindings.read_bytes()
         bindings.unlink()
         (self.repo / "deploy").rmdir()
         code, out = self.admit()
-        self.assertEqual(code, 1, out)
-        self.assertFalse((self.repo / "deploy").exists())
-        (self.repo / "deploy").mkdir()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(bindings.exists())
+        # Restore the pre-admission tree for the segments below.
+        for rel in ("rules/linux/evil_shell.yml", "tests/evil_shell/positive/001.json",
+                    "tests/evil_shell/negative/001.json"):
+            (self.repo / rel).unlink(missing_ok=True)
         bindings.write_bytes(original)
         # F-109: disjoint construct_object on a nested subtree re-charges.
         loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
@@ -800,10 +803,29 @@ class AuthorTests(Case):
             f"x: &a {RULE_ID}\ndescription: \"id: *a\"\n".encode()), set())
         self.assertEqual(H._scan_corpus_ids(
             f"'id': {RULE_ID}\n".encode()), {RULE_ID})
-        # F-111: anchor-cap overflow fails closed (was warn-and-keep).
+        # F-88: anchor-cap overflow warns and keeps directly-visible ids.
         text = f"id: {RULE_ID}\n".encode() + b"x: &a0 v\n" * 100_001
-        with self.assertRaises(H.Refused):
-            H._scan_corpus_ids(text)
+        self.assertEqual(H._scan_corpus_ids(text), {RULE_ID})
+
+    def test_round12_f95_f96_f97(self):
+        # F-95: alias prose inside an anchored block scalar is not an edge.
+        self.assertEqual(H._scan_corpus_ids(
+            b"x: &a |\n  *b\ny: &b " + OLD_ID.encode() + b"\nid: *a\n"), set())
+        # F-97: pre-modified working-tree bindings refuse, preserved.
+        target = self.repo / "deploy/bindings.json"
+        target.write_text('{"bindings": []}\n')
+        with self.assertRaises(H.Refused) as caught:
+            H.with_shadow_binding(self.repo, RULE_ID, target.read_bytes())
+        self.assertIn("differs from HEAD", str(caught.exception))
+        target.write_text(json.dumps({"bindings": [OLD_BINDING]}, indent=2) + "\n")
+        # F-96: dirs recorded under a differently-spelled root roll back cleanly.
+        created = []
+        H._ensure_parent(self.repo / "sub96" / "deep", created, self.repo.parent / "work" / ".." / "work")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            H._rollback([], created, self.repo)
+        self.assertNotIn("could not remove directory", buf.getvalue())
+        self.assertFalse((self.repo / "sub96").exists())
 
     def test_round5_corpus_overlap_anchor_and_contract_edges(self):
         # F-114: `id:` at offset 0 with ~1MiB filler straddling the first

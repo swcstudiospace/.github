@@ -329,10 +329,14 @@ class _UniqueKeyLoader(_BoundedLoader):
                         # binary/int, unhashable-ish results); all are a
                         # refused draft, never a raw traceback.
                         raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+                    # F-90: tag the constructed key so 1, True and 1.0 (equal
+                    # and hash-equal in Python, distinct YAML scalars) are
+                    # not false duplicates; '1' vs 1 differ by tag too.
+                    seen_key = (getattr(key_node, "tag", None), key)
                     try:
-                        if key in seen:
+                        if seen_key in seen:
                             raise Refused(f"duplicate YAML key {str(key)[:80]!r}")
-                        seen.add(key)
+                        seen.add(seen_key)
                     except TypeError:
                         raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
                     stack.append(value_node)  # scalar keys have no subtree to walk
@@ -409,15 +413,18 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         # its UTF-8 encoding (production callers pass bytes, tests may pass str).
         # Inside the try (F-112): lone surrogates raise UnicodeEncodeError,
         # which must become Refused like every other load failure.
-        size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
-        if limit is not None and size > limit:
+        # F-91: encode a str source once and hand the loader those exact
+        # bytes, so the size measured is the size parsed (lone surrogates
+        # raise here and become Refused below).
+        encoded = source.encode("utf-8") if isinstance(source, str) else source
+        if limit is not None and len(encoded) > limit:
             raise Refused(f"{what}: larger than {limit} bytes")
         # F-137/F-69: allocate first, then __init__ inside the try. Only a
         # fully-initialised loader is disposed below: dispose() on a loader
         # whose __init__ failed before super().__init__ may itself fail, so
         # it must not be relied on to reclaim a partially-built stream.
         loader = object.__new__(loader_cls)
-        loader_cls.__init__(loader, source)
+        loader_cls.__init__(loader, encoded)
         loader_ready = True
         return loader.get_single_data()
     except Refused:
@@ -889,25 +896,28 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # total span bytes inside the scan (the byte budgets between chunk
     # buffers never bounded work within one _scan_corpus_ids call).
     if len(anchor_matches) > 100_000:
-        # F-111: fail closed -- an aliased id hidden behind this cap would
-        # otherwise drop out of the uniqueness check and a duplicate draft
-        # would be admitted (see corpus_rule_ids).
-        raise Refused("corpus rule anchor scan exceeded anchor cap; "
-                      "cannot verify rule-id uniqueness")
+        # F-88/F-94: warn and keep directly-visible ids instead of refusing
+        # every draft on one legacy anchor-heavy file (the parseable-file
+        # contract before this scan); chunked scans already degrade so.
+        print("warning: skipping corpus anchor scan (anchor cap); "
+              "keeping directly-visible ids")
+        return ids
     _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
     _span_budget = max(len(text) * 20, 1024 * 1024)
     _span_work = 0
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
-            raise Refused("corpus rule anchor scan exceeded anchor cap; "
-                          "cannot verify rule-id uniqueness")
+            print("warning: skipping corpus anchor scan (anchor cap); "
+                  "keeping directly-visible ids")
+            return ids
         _lo, _hi = _anchor_value_span_range(
             text, anchor.start(), anchor.end(), _depths.get(anchor.start()))
         _span_work += _hi - _lo
         if _span_work > _span_budget:
-            raise Refused("corpus rule anchor scan exceeded CPU budget; "
-                          "cannot verify rule-id uniqueness")
-        anchor_spans.setdefault(anchor.group(1), []).append(text[_lo:_hi])
+            print("warning: skipping corpus anchor scan (CPU budget); "
+                  "keeping directly-visible ids")
+            return ids
+        anchor_spans.setdefault(anchor.group(1), []).append((_lo, text[_lo:_hi]))
     cache: dict[bytes, set[str]] = {}
     _resolve_work = [0]
 
@@ -929,26 +939,23 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             if current in visited:
                 continue
             visited.add(current)
-            for span in anchor_spans.get(current, []):
+            for _off, span in anchor_spans.get(current, []):
                 _resolve_work[0] += len(span)
                 if _resolve_work[0] > _span_budget:
-                    raise Refused("corpus rule anchor scan exceeded CPU budget; "
-                                  "cannot verify rule-id uniqueness")
+                    print("warning: skipping corpus anchor scan (CPU budget); "
+                          "keeping directly-visible ids")
+                    cache[name] = found
+                    return found
                 uuids = _UUID_RE.findall(span)
                 if uuids:
                     found.update(u.decode("ascii").lower() for u in uuids)
-                # F-98: alias/anchor tokens inside literal text in the span
-                # (quoted/comment/block content) are prose, not edges.
-                _slit = _literal_ranges(span)
-                _slit_starts = [r[0] for r in _slit]
-                # F-103: follow alias edges even when the span also has UUIDs.
+                # F-98/F-95: alias/anchor tokens inside literal text are
+                # prose, judged by full-text literal ranges at the span's
+                # real offset (a substring re-scan loses block context).
                 stack.extend(m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
-                             if not _in_literal_ranges(m.start(), _slit, _slit_starts))
-                # F-120: a nested anchor definition inside this span is
-                # also an edge (outer -> inner), for chunked scans where
-                # the outer span is truncated at a buffer boundary.
+                             if not _in_literal_ranges(_off + m.start(), _lit, _lit_starts))
                 stack.extend(m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
-                             if not _in_literal_ranges(m.start(), _slit, _slit_starts))
+                             if not _in_literal_ranges(_off + m.start(), _lit, _lit_starts))
         cache[name] = found
         return found
 
@@ -1313,12 +1320,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                     u.decode("ascii").lower() for u in uuids)
                             # F-103: alias edges count even with UUIDs present.
                             # F-120: nested anchor definitions are edges too.
-                            _slit = _literal_ranges(span)
-                            _slit_starts = [r[0] for r in _slit]
+                            # F-95: judge edges by buffer literal ranges at
+                            # the span offset, not a context-free substring.
                             targets = ([m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
-                                         if not _in_literal_ranges(m.start(), _slit, _slit_starts)]
+                                         if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)]
                                        + [m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
-                                          if not _in_literal_ranges(m.start(), _slit, _slit_starts)])
+                                          if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)])
                             if targets:
                                 anchor_aliases.setdefault(am.group(1), []).extend(targets)
                             elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
@@ -1483,7 +1490,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
     rollback, so a pre-modified working-tree file cannot smuggle extra
     bindings into the admission.
     """
-    del existing
+    # `existing` is only compared with HEAD below (F-97).
     # One raw-bytes read (F-91), pinned by OID (F-115): resolve
     # HEAD:BINDINGS to its blob OID first, then size-check and read that
     # OID, so a concurrent HEAD move cannot make the checked size and
@@ -1514,6 +1521,10 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
+    if existing is not None and existing != raw:
+        # F-97: refuse to silently discard pre-modified working-tree bindings.
+        raise Refused(f"{BINDINGS}: working tree differs from HEAD version; "
+                      "refusing to overwrite local modifications")
     try:
         doc = json.loads(raw)
     except (ValueError, RecursionError) as exc:  # F-97: deep nesting -> Refused
@@ -1556,6 +1567,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                 raise Refused(f"{parent.name or parent}: parent directory is outside the checkout") from None
             anchor = root_abs
         parts = relative.parts
+        anchor = Path(os.path.abspath(anchor))  # F-96: recorded dirs match rollback spelling
     elif parent.is_absolute():
         # Lexically collapse '.'/'..' in an absolute parent (F-92): a legit
         # /tmp/x/../repo must not refuse as traversal. Relative '..' parts
@@ -1850,7 +1862,8 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # before writing content; an fchmod failure must not silently
             # leave the temp world-readable -- warn and refuse (finally
             # unlinks the temp, destination untouched).
-            desired_mode = stat.S_IMODE(dest_info.st_mode) if dest_info is not None else 0o600
+            desired_mode = ((stat.S_IMODE(dest_info.st_mode) & 0o600) or 0o600) \
+                if dest_info is not None else 0o600  # F-92: never keep world bits
             if hasattr(os, "fchmod"):
                 try:
                     os.fchmod(handle.fileno(), desired_mode)
@@ -2136,7 +2149,12 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     # BEFORE generating the new bindings, so its protections cover the read
     # used to build them: distinguishes missing from unreadable-existing
     # and never sizes an attacker-swapped target into memory unbounded.
-    bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
+    try:
+        bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
+    except _ParentMissing:
+        # F-89: a missing deploy/ bootstraps from HEAD bindings; the write
+        # path below recreates the directory (rollback removes it again).
+        bindings_existed, original_bindings = False, None
     bindings = with_shadow_binding(repo, rule_id, original_bindings)
     bindings_replaced: list[bool] = []
     bindings_written = False
@@ -2408,7 +2426,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             return False
         try:
             return bool(false_positive >= threshold)
-        except OverflowError:
+        except (OverflowError, ValueError):  # F-93: Fraction(inf) raises ValueError
             # F-112: OverflowError also occurs for a huge-int threshold
             # against a float count (not only huge-int count vs float
             # threshold), so sign alone is wrong (5.0 vs 10**400 must
