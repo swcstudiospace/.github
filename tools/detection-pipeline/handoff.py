@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import uuid
@@ -216,9 +217,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
         try:
-            if path.stat().st_size > MAX_CORPUS_RULE_BYTES:
+            with path.open("rb") as handle:
+                text = handle.read(MAX_CORPUS_RULE_BYTES + 1)
+            if len(text) > MAX_CORPUS_RULE_BYTES:
                 raise Refused(f"corpus rule {path.name}: larger than {MAX_CORPUS_RULE_BYTES} bytes")
-            text = path.read_bytes()
         except Refused:
             raise
         except OSError as exc:
@@ -290,7 +292,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
         anchor, parts = Path("."), parent.parts
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        current = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        current = os.open(anchor, flags)
     except OSError as exc:
         raise Refused(f"{anchor.name or anchor}: could not open parent directory ({exc})") from exc
     cursor = anchor
@@ -305,7 +307,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                 nxt = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
                 if not create:
-                    raise Refused(f"{part}: parent directory is a symlink") from None
+                    raise Refused(f"{part}: parent directory does not exist") from None
                 try:
                     os.mkdir(part, dir_fd=current)
                 except FileExistsError:
@@ -335,13 +337,14 @@ def _ensure_parent(parent: Path, created_dirs: list[Path], root: Path | None = N
 def _open_new_file(parent_fd: int, name: str):
     """Exclusive ('xb'-equivalent) new file in a held-open directory.
 
-    Through /proc/self/fd where available so the create resolves against the
-    pinned dir_fd, never a re-walked path; dir_fd os.open otherwise. O_EXCL
-    (plus O_NOFOLLOW where offered) refuses a pre-existing or symlinked name.
+    Always os.open relative to the pinned dir_fd (never a re-walked path or
+    a /proc/self/fd re-open, whose semantics differ), with O_EXCL plus
+    O_NOFOLLOW where offered refusing a pre-existing or symlinked name.
+    `name` must be a plain basename so it cannot escape the pinned directory.
     """
-    proc_fd = Path("/proc/self/fd")
-    if proc_fd.is_dir():
-        return (proc_fd / str(parent_fd) / name).open("xb")
+    if not name or name in (".", "..") or "/" in name or (os.sep != "/" and os.sep in name) \
+            or (os.altsep and os.altsep in name):
+        raise Refused(f"{name!r}: not a plain file name")
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                  0o666, dir_fd=parent_fd)
     return os.fdopen(fd, "wb")
@@ -371,11 +374,21 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
     A failure partway leaves the previous file intact (the temp is dropped);
     the destination itself must not be a symlink.
     """
-    if path.is_symlink():
-        raise Refused(f"{path.name}: is a symlink")
     parent_fd = _parent_dir_fd(path.parent, created_dirs, root)
     tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+
+    def _dest_is_symlink() -> bool:
+        # lstat by name under the pinned dir_fd: no pathname re-walk, so a
+        # swap after any earlier pathname check is still seen here.
+        try:
+            mode = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return False
+        return stat.S_ISLNK(mode)
+
     try:
+        if _dest_is_symlink():
+            raise Refused(f"{path.name}: is a symlink")
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o666, dir_fd=parent_fd)
         with os.fdopen(fd, "wb") as handle:
@@ -383,6 +396,8 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             handle.flush()
             with contextlib.suppress(OSError):
                 os.fsync(handle.fileno())
+        if _dest_is_symlink():
+            raise Refused(f"{path.name}: is a symlink")
         os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
     finally:
         with contextlib.suppress(OSError):
@@ -390,39 +405,56 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         os.close(parent_fd)
 
 
-def _safe_unlink(path: Path) -> None:
-    """Unlink `path` by name under an O_NOFOLLOW parent fd (never through a swapped symlink)."""
+def _safe_unlink(path: Path, root: Path | None = None) -> bool:
+    """Unlink `path` by name under an O_NOFOLLOW parent fd (never through a swapped symlink).
+
+    Anchored at `root` when given, symmetric with the write path, so a
+    symlinked ancestor above the checkout does not refuse rollback. A
+    failure is warned on stdout (like the bindings-restore warning) rather
+    than swallowed, since a partial admission left behind must be visible.
+    """
     try:
-        parent_fd = _parent_dir_fd(path.parent, [], None, create=False)
-    except (Refused, OSError):
-        return
+        parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
+    except (Refused, OSError) as exc:
+        print(f"warning: could not remove {path} ({exc})")
+        return False
     try:
-        with contextlib.suppress(OSError):
-            os.unlink(path.name, dir_fd=parent_fd)
+        os.unlink(path.name, dir_fd=parent_fd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        print(f"warning: could not remove {path} ({exc})")
+        return False
     finally:
         os.close(parent_fd)
 
 
-def _rollback(written: list[Path], created_dirs: list[Path]) -> None:
+def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None = None) -> None:
     """Undo a partial multi-file write: remove files we wrote, then dirs we made.
 
     Files another writer created meanwhile are never in `written`, so a
     concurrent winner's file survives; only our own writes are removed, and
-    removal is by dir_fd so a parent swapped for a symlink cannot redirect
-    the unlink outside the checkout.
+    removal is by dir_fd anchored at `root` so a parent swapped for a
+    symlink cannot redirect the unlink outside the checkout. Failures are
+    warned on stdout, not silently swallowed.
     """
     for path in written:
-        _safe_unlink(path)
+        _safe_unlink(path, root)
     for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
         if not directory.name:
             continue
         try:
-            parent_fd = _parent_dir_fd(directory.parent, [], None, create=False)
-        except (Refused, OSError):
+            parent_fd = _parent_dir_fd(directory.parent, [], root, create=False)
+        except (Refused, OSError) as exc:
+            print(f"warning: could not remove directory {directory} ({exc})")
             continue
         try:
-            with contextlib.suppress(OSError):
-                os.rmdir(directory.name, dir_fd=parent_fd)
+            os.rmdir(directory.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"warning: could not remove directory {directory} ({exc})")
         finally:
             os.close(parent_fd)
 
@@ -501,13 +533,13 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
         require_exact_changes(repo, paths)
     except BaseException:
         # A failure halfway must not leave a partial admission behind.
-        _rollback(written, created_dirs)
+        _rollback(written, created_dirs, repo)
         if bindings_written:
             try:
                 if original_bindings is not None:
                     _atomic_write_bytes(bindings_path, original_bindings, repo, [])
                 else:
-                    _safe_unlink(bindings_path)
+                    _safe_unlink(bindings_path, repo)
             except Exception as exc:  # atomic restore leaves the old file intact on failure
                 print(f"warning: could not restore {BINDINGS} ({exc})")
         raise
@@ -638,7 +670,7 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
             written.append(rel)
         require_exact_changes(repo, written)
     except BaseException:
-        _rollback(written_paths, created_dirs)
+        _rollback(written_paths, created_dirs, repo)
         raise
     return written
 
@@ -668,7 +700,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             not _numeric(entry, field) for field in ("alerts", "false_positive")
         ) or ("true_positive" in entry and not _numeric(entry, "true_positive")):
             raise Refused(f"cluster entry malformed: {str(entry)[:80]!r}")
-    eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
+    eligible = {c["rule_id"] for c in clusters if c.get("false_positive", 0) >= threshold}
     proposals = []
     if proposals_path is not None:
         payload = untrusted_json(proposals_path, proposals_path.parent)
@@ -687,7 +719,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     lines += [
-        f"| `{c['rule_id']}` | {c['alerts']} | {c['false_positive']} | {c.get('true_positive', 0)} |"
+        f"| `{c.get('rule_id')}` | {c.get('alerts', 0)} | {c.get('false_positive', 0)} | {c.get('true_positive', 0)} |"
         for c in clusters
     ]
     if proposals:

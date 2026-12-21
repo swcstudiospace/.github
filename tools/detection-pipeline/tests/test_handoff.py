@@ -59,22 +59,60 @@ class _PartialWriteHandle:
         return False
 
     def write(self, data):
-        self._real.write(data[:1])
+        chunk = data[:1]
+        written = self._real.write(chunk)
+        while written < len(chunk):
+            more = self._real.write(chunk[written:])
+            if not more:
+                raise OSError("short write")
+            written += more
         self._real.flush()
         raise OSError("disk full")
 
 
 def _partial_open(needle):
+    """Fail writes to a newly-created file whose name contains `needle`.
+
+    Patches os.open/os.fdopen, the path _open_new_file now uses (dir_fd +
+    O_EXCL), instead of Path.open's former /proc/self/fd 'xb' path.
+    """
+    import os
     import unittest.mock as mock
 
-    real_open = Path.open
+    real_open, real_fdopen = os.open, os.fdopen
+    pending = {"partial": False}
 
-    def flaky(self_path, mode="r", *args, **kwargs):
-        if mode == "xb" and needle in str(self_path):
-            return _PartialWriteHandle(real_open(self_path, mode, *args, **kwargs))
-        return real_open(self_path, mode, *args, **kwargs)
+    def flaky_open(path_arg, flags, mode=0o777, *args, **kwargs):
+        fd = real_open(path_arg, flags, mode, *args, **kwargs)
+        pending["partial"] = bool(flags & os.O_CREAT) and needle in str(path_arg)
+        return fd
 
-    return mock.patch.object(Path, "open", flaky)
+    def flaky_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
+        if pending["partial"] and "w" in mode:
+            pending["partial"] = False
+            return _PartialWriteHandle(handle)
+        return handle
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(os, "open", flaky_open))
+    stack.enter_context(mock.patch.object(os, "fdopen", flaky_fdopen))
+    return stack
+
+
+def _failing_open(needle):
+    """Make creating a file whose name contains `needle` fail with OSError."""
+    import os
+    import unittest.mock as mock
+
+    real_open = os.open
+
+    def flaky_open(path_arg, flags, mode=0o777, *args, **kwargs):
+        if flags & os.O_CREAT and needle in str(path_arg):
+            raise OSError("disk full")
+        return real_open(path_arg, flags, mode, *args, **kwargs)
+
+    return mock.patch.object(os, "open", flaky_open)
 
 
 class Case(unittest.TestCase):
@@ -257,6 +295,40 @@ class AuthorTests(Case):
         self.git("commit", "-q", "-m", "symlinked bindings")
         self.assertRefused("bindings.json: is a symlink")
         self.assertEqual(json.loads(outside.read_text()), {"bindings": [OLD_BINDING]})
+
+    def test_atomic_write_refuses_a_symlink_under_the_pinned_fd(self):
+        outside = self.write("outside-bindings.json", {"bindings": [OLD_BINDING]})
+        target = self.repo / "deploy/bindings.json"
+        target.unlink()
+        target.symlink_to(outside)
+        with self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [])
+        self.assertEqual(json.loads(outside.read_text()), {"bindings": [OLD_BINDING]})
+        self.assertTrue(target.is_symlink())
+
+    def test_safe_unlink_warns_instead_of_silently_skipping_a_symlinked_parent(self):
+        sub = self.repo / "sub"
+        sub.mkdir()
+        filed = sub / "file.json"
+        filed.write_text("{}")
+        real = self.tmp / "real-sub"
+        sub.rename(real)
+        sub.symlink_to(real, target_is_directory=True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            removed = H._safe_unlink(filed, self.repo)
+        self.assertFalse(removed)
+        self.assertIn("warning: could not remove", buf.getvalue())
+        self.assertTrue((real / "file.json").exists())
+
+    def test_open_new_file_refuses_a_name_with_a_separator(self):
+        parent_fd = H._parent_dir_fd(self.repo, [], self.repo)
+        try:
+            with self.assertRaises(H.Refused):
+                H._open_new_file(parent_fd, "../evil")
+        finally:
+            import os
+            os.close(parent_fd)
 
     def test_refuses_a_merge_key_nested_in_a_sequence_of_maps(self):
         self.stage(rule=RULE + "extra:\n- {status: live}\n- <<: {id: x}\n")
@@ -505,15 +577,7 @@ class IntakeTests(Case):
         self.assertFalse((self.repo / "intel/2026-12-20-cve-2026-0002.json").exists())
 
     def test_a_write_failure_after_the_first_drop_rolls_back(self):
-        import unittest.mock as mock
-        real_open = Path.open
-
-        def flaky(self_path, mode="r", *args, **kwargs):
-            if mode == "xb" and "cve-2026-0002" in str(self_path):
-                raise OSError("disk full")
-            return real_open(self_path, mode, *args, **kwargs)
-
-        with mock.patch.object(Path, "open", flaky):
+        with _failing_open("cve-2026-0002"):
             code, out = self.admit({"drops": [self.drop(), self.drop(id="CVE-2026-0002", indicators=[])]})
         self.assertEqual(code, 1, out)
         self.assertIn("could not write", out)
