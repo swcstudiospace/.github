@@ -159,6 +159,10 @@ class _BoundedLoader(yaml.SafeLoader):
     def __init__(self, stream):
         super().__init__(stream)
         self._expanded_checked = False
+        # Cumulative expanded nodes charged by disjoint roots on this loader
+        # (F-68): direct construct_mapping entry must not get a fresh MAX
+        # budget per subtree.
+        self._expanded_budget_used = 0
         # Roots already expanded-size-checked, separate from _UniqueKeyLoader's
         # tree-visited set (F-87/F-100): a nested subtree check must not mark
         # the document root checked, and a root check must make nested
@@ -166,26 +170,31 @@ class _BoundedLoader(yaml.SafeLoader):
         self._expanded_checked_roots: dict[int, Any] = {}
 
     def _check_expanded_size(self, root_node) -> None:
+        if id(root_node) in self._expanded_checked_roots:
+            return
         count = 0
         stack = [root_node]
+        budget = self._max_expanded_nodes - self._expanded_budget_used
         while stack:
             node = stack.pop()
             count += 1
-            if count > self._max_expanded_nodes:
+            if count > budget:
                 raise Refused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
-            # F-124/F-135: exact count only, and record every distinct node
-            # counted here so a nested construct_mapping/_check_tree for a
-            # subtree of this root does not recount it as a fresh root (the
-            # cap stays per-document, not per-subtree-call).
-            self._expanded_checked_roots[id(node)] = node
+            # F-124/F-135/F-68: record only collection nodes (the only
+            # possible _check_tree roots) so nested calls skip recounting;
+            # scalar leaves need no strong ref / root entry. The cap stays
+            # per-document: disjoint roots charged cumulatively above.
+            if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
+                self._expanded_checked_roots[id(node)] = node
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     stack.append(key_node)
                     stack.append(value_node)
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
+        self._expanded_budget_used += count
         self._expanded_checked = True
         self._expanded_checked_roots[id(root_node)] = root_node
 
@@ -307,6 +316,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     `limit` bounds the source size before parsing (OOM guard).
     """
     loader = None
+    loader_ready = False
     try:
         # `limit` is in bytes; a str source would count characters, so measure
         # its UTF-8 encoding (production callers pass bytes, tests may pass str).
@@ -315,11 +325,13 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
         if limit is not None and size > limit:
             raise Refused(f"{what}: larger than {limit} bytes")
-        # F-137: allocate first, then __init__ inside the try, so a loader
-        # whose __init__ raises (e.g. MemoryError) is still disposable in
-        # the finally instead of leaking a partially-built stream holder.
+        # F-137/F-69: allocate first, then __init__ inside the try. Only a
+        # fully-initialised loader is disposed below: dispose() on a loader
+        # whose __init__ failed before super().__init__ may itself fail, so
+        # it must not be relied on to reclaim a partially-built stream.
         loader = object.__new__(loader_cls)
         loader_cls.__init__(loader, source)
+        loader_ready = True
         return loader.get_single_data()
     except Refused:
         raise
@@ -330,10 +342,10 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        if loader is not None:
-            # F-129: MemoryError (an Exception subclass) from dispose must
-            # not mask a successful/Refused load either.
-            with contextlib.suppress(Exception, MemoryError):
+        if loader is not None and loader_ready:
+            # F-129/F-69: suppress(Exception) already covers MemoryError;
+            # never dispose a partially-initialised loader.
+            with contextlib.suppress(Exception):
                 loader.dispose()
 
 
@@ -566,21 +578,36 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
 def _scan_corpus_ids(text: bytes) -> set[str]:
     """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
     ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
+    # F-72: index anchor spans once (O(n)) instead of searching the whole
+    # text per recursive alias step (O(n^2)); memoise positive resolutions
+    # and bound the anchor count so CPU stays bounded with the byte cap.
+    anchor_spans: dict[bytes, list[bytes]] = {}
+    for anchor in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text):
+        if len(anchor_spans) > 20_000:
+            raise Refused("corpus rule: too many anchors to scan; "
+                          "cannot verify rule-id uniqueness")
+        anchor_spans.setdefault(anchor.group(1), []).append(
+            _anchor_value_span(text, anchor.start(), anchor.end()))
+    cache: dict[bytes, str] = {}
 
     def _resolve(name: bytes, seen: frozenset[bytes]) -> str | None:
         # F-121/F-126: follow alias-to-alias chains (&a [*b], &b <uuid>)
         # transitively instead of only a direct UUID in &a's own span.
+        if name in cache:
+            return cache[name]
         if name in seen:
             return None
         seen = seen | {name}
-        for anchor in re.finditer(rb"&" + re.escape(name) + rb"(?![0-9A-Za-z_-])", text):
-            span = _anchor_value_span(text, anchor.start(), anchor.end())
+        for span in anchor_spans.get(name, []):
             uuid_match = _UUID_RE.search(span)
             if uuid_match:
-                return uuid_match.group(1).decode("ascii").lower()
+                found = uuid_match.group(1).decode("ascii").lower()
+                cache[name] = found
+                return found
             for target in re.findall(rb"\*([A-Za-z0-9_-]+)", span):
                 found = _resolve(target, seen)
                 if found:
+                    cache[name] = found
                     return found
         return None
 
@@ -628,10 +655,15 @@ def _next_overlap(buffer: bytes) -> bytes:
         # F-114: retention cap is MAX+1 bytes (the first read is MAX+1), so
         # an `id:` at offset 0 with ~1MiB of filler must not be skipped by
         # a floor of len-MAX (=1 on the first buffer).
-        if m.start() >= tail or len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
+        if m.start() >= tail:
             continue
         suffix = buffer[m.end():]
         if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
+            if len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
+                # F-71: filler runs past the retention cap; the UUID in the
+                # next chunk would be silently missed -- fail closed.
+                raise Refused("corpus rule: id filler exceeds scan retention; "
+                              "cannot verify rule-id uniqueness")
             start = m.start()
             break
     # F-126: also retain from an anchor whose value span runs to the buffer
@@ -642,9 +674,14 @@ def _next_overlap(buffer: bytes) -> bytes:
     # end (an earlier unrelated/resolved anchor needlessly forces up to
     # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
     for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer):
-        if am.start() >= start or len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
+        if am.start() >= start:
             continue
         if _anchor_value_span_range(buffer, am.start(), am.end())[1] >= len(buffer):
+            if len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
+                # F-71: block-span anchor too far back to retain; its UUID
+                # in the next chunk would be silently missed.
+                raise Refused("corpus rule: anchored value exceeds scan retention; "
+                              "cannot verify rule-id uniqueness")
             start = am.start()
     return buffer[start:]
 
@@ -695,24 +732,37 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             pending_aliases.add(m.group(1))
                         for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf):
-                            if am.group(1) not in anchor_uuids:
-                                span = _anchor_value_span(buf, am.start(), am.end())
-                                um = _UUID_RE.search(span)
-                                if um:
-                                    anchor_uuids[am.group(1)] = um.group(1).decode("ascii").lower()
-                                else:
-                                    # F-126: alias-to-alias (&a [*b]) edges,
-                                    # resolved transitively after all chunks.
-                                    anchor_aliases[am.group(1)] = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
+                            # F-70: last complete definition wins (YAML anchor
+                            # redefinition); a truncated/empty later span in
+                            # an overlapping buffer must not overwrite an
+                            # already-resolved entry with [].
+                            span = _anchor_value_span(buf, am.start(), am.end())
+                            um = _UUID_RE.search(span)
+                            if um:
+                                anchor_uuids[am.group(1)] = um.group(1).decode("ascii").lower()
+                                anchor_aliases.pop(am.group(1), None)
+                            else:
+                                targets = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
+                                if targets:
+                                    # F-126: alias-to-alias (&a [*b]) edges.
+                                    anchor_aliases[am.group(1)] = targets
+                                    anchor_uuids.pop(am.group(1), None)
+                                elif am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
+                                    anchor_aliases[am.group(1)] = targets
 
                     _collect(text)
                     read_total = len(text)
+                    scanned_total = len(text)  # F-72: overlap-rescan CPU budget
                     while size_at_open is None or read_total < size_at_open:
                         chunk = handle.read(64 * 1024)
                         if not chunk:
                             break
                         read_total += len(chunk)
                         buffer = overlap + chunk
+                        scanned_total += len(buffer)
+                        if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
+                            raise Refused(f"corpus rule {path.name}: scan exceeded CPU budget; "
+                                          "cannot verify rule-id uniqueness")
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
@@ -999,7 +1049,8 @@ def _open_new_file(parent_fd: int, name: str):
             os.fchmod(fd, 0o600)
         return os.fdopen(fd, "wb")
     except BaseException:
-        os.close(fd)
+        with contextlib.suppress(OSError):  # F-75: close must not mask the failure
+            os.close(fd)
         # The exclusive create already made the (empty) file; remove it so
         # a fdopen failure does not leave a partial admission that blocks
         # retry. We created it, so unlinking by name under the pinned
@@ -1032,7 +1083,8 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
         try:
             written.append(dest)
         except BaseException:
-            handle.close()
+            with contextlib.suppress(OSError):  # F-75: must not mask the failure
+                handle.close()
             with contextlib.suppress(OSError):
                 os.unlink(dest.name, dir_fd=parent_fd)
             raise
@@ -1096,6 +1148,7 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         _check_dest(dest_info)
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o600, dir_fd=parent_fd)
+        tmp_info = os.fstat(fd)  # F-74: pin temp inode for the mode-refresh re-open
         with os.fdopen(fd, "wb") as handle:
             # Preserve an existing destination's mode instead of widening
             # it to the temp's umask-based 0o666 (F-94). F-111: restrict
@@ -1121,6 +1174,9 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # temp's mode from the fresh check instead of the stale one.
             tmp_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
             try:
+                opened_tmp = os.fstat(tmp_fd)
+                if (opened_tmp.st_dev, opened_tmp.st_ino) != (tmp_info.st_dev, tmp_info.st_ino):
+                    raise Refused(f"{path.name}: changed concurrently")
                 os.fchmod(tmp_fd, stat.S_IMODE(second_info.st_mode))
             except OSError as exc:
                 print(f"warning: could not set mode on {path.name} ({exc})")
@@ -1160,8 +1216,11 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         # and pre-record the slot so setting it after replace allocates
         # nothing and cannot fail like append-after-replace could.
         _pre = _dest_info()
+        # F-74: also compare size/mtime so an in-place concurrent edit
+        # (same inode, expected=None callers) is seen, not just a swap.
         if (_pre is None) != (second_info is None) or (
-                _pre is not None and (_pre.st_dev, _pre.st_ino) != (second_info.st_dev, second_info.st_ino)):
+                _pre is not None and (_pre.st_dev, _pre.st_ino, _pre.st_size, _pre.st_mtime_ns)
+                != (second_info.st_dev, second_info.st_ino, second_info.st_size, second_info.st_mtime_ns)):
             raise Refused(f"{path.name}: changed concurrently")
         _slot = None
         if replaced is not None:
@@ -1285,6 +1344,10 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
     except Refused:
         raise
     except OSError as exc:
+        # F-67: ELOOP (symlink swap) is a symlink refusal, not a generic
+        # cannot-read; genuine ENOENT already returned (False, None) above.
+        if exc.errno == errno.ELOOP:
+            raise Refused(f"{path.name}: is a symlink ({exc})") from exc
         raise Refused(f"{path.name}: cannot read ({exc})") from exc
     finally:
         with contextlib.suppress(OSError):
@@ -1408,9 +1471,14 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 # absent; deleting a pre-existing bindings file would lose
                 # the original content -- leave the new file visible instead.
                 written.append(bindings_path)
+                print(f"warning: could not restore {BINDINGS}; removing the new bindings file")
             elif not restored:
                 print(f"warning: could not restore {BINDINGS}; leaving the new bindings file in place")
         _rollback(written, created_dirs, repo)
+        # F-76: surface in the report that a failed restore left partial
+        # state behind (the original refusal already sets exit 1).
+        if bindings_written and not restored and os.path.lexists(bindings_path):
+            print(f"warning: partial admission remains at {BINDINGS} after failed rollback")
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
             "summary": clean(verdict.get("summary"))}
@@ -1588,6 +1656,10 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         false_positive = entry.get("false_positive")
         if not isinstance(false_positive, (int, float)):
             return False
+        # F-66: NaN never qualifies, on either the direct-comparison or
+        # OverflowError path (handle it once, before either).
+        if isinstance(threshold, float) and math.isnan(threshold):
+            return False
         try:
             return bool(false_positive >= threshold)
         except OverflowError:
@@ -1604,8 +1676,10 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             return False
 
     rows = []
+    skipped = 0  # F-66: surfaced in the footer, not only on stdout
     for entry in clusters:
         if not isinstance(entry, dict):
+            skipped += 1
             print(f"warning: skipping malformed cluster entry {str(entry)[:80]!r}")
             continue
         rows.append(entry)
@@ -1661,6 +1735,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         lines += ["", "A rule crossed the false-positive threshold but has no usable (string) rule_id."]
     else:
         lines += ["", "No rule crossed the false-positive threshold this cycle."]
+    if skipped:
+        lines += ["", f"{skipped} malformed cluster entries were skipped."]
     if data.get("truncated"):
         lines += ["", "> The alert list hit the 200-issue cap: counts are a lower bound."]
     return "\n".join(lines) + "\n"

@@ -82,8 +82,10 @@ def _partial_open(needle):
     real_open, real_fdopen = os.open, os.fdopen
     pending: dict[int, bool] = {}
 
-    def flaky_open(path_arg, flags, mode=0o777, *args, **kwargs):
-        fd = real_open(path_arg, flags, mode, *args, **kwargs)
+    def flaky_open(path_arg, flags, *args, **kwargs):
+        # F-80: forward the caller's mode/default exactly instead of
+        # forcing an explicit 0o777 mode argument.
+        fd = real_open(path_arg, flags, *args, **kwargs)
         # Key by fd (F-84): an unrelated O_CREAT open without fdopen must
         # not leak its verdict onto the next fdopen of another handle.
         pending[fd] = bool(flags & os.O_CREAT) and needle in str(path_arg)
@@ -445,9 +447,11 @@ class AuthorTests(Case):
         H._write_new_file(dest, b"x", self.repo, [], [])
         self.assertEqual(dest.read_bytes(), b"x")
 
-    def test_post_replace_close_failure_still_restores_bindings(self):
-        # F-49: replace completed inside _atomic_write_bytes, then the
-        # finally-close raises; bindings must still be restored.
+    def test_post_replace_close_failure_is_suppressed_on_success(self):
+        # F-49/F-79: replace completed (temp was fsync'd before replace),
+        # then the finally dir-fd close raises; suppression must not mask
+        # the success into a spurious undo. Restore-on-failure itself is
+        # covered by the rollback tests below.
         import os
         import unittest.mock as mock
 
@@ -498,6 +502,25 @@ class AuthorTests(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("cannot verify rule-id uniqueness", out)
         self.assertFalse((self.repo / "rules/linux/evil_shell.yml").exists())
+
+    def test_read_bindings_eloop_is_a_symlink_refusal(self):
+        # F-67: ELOOP from a swapped symlink component must say symlink,
+        # not the generic cannot-read reason.
+        import errno
+        import os
+        import unittest.mock as mock
+
+        real_stat = os.stat
+
+        def bad_stat(path_arg, *args, **kwargs):
+            if str(path_arg) == "bindings.json":
+                raise OSError(errno.ELOOP, "too many levels of symbolic links")
+            return real_stat(path_arg, *args, **kwargs)
+
+        with mock.patch.object(os, "stat", bad_stat):
+            with self.assertRaises(H.Refused) as ctx:
+                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        self.assertIn("symlink", str(ctx.exception))
 
     def test_oversized_bindings_refused_by_snapshot_before_generation(self):
         # F-51: snapshot bounds the read that generates new bindings.
@@ -722,6 +745,7 @@ class AuthorTests(Case):
                           '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
         self.assertIn(huge, H.build_tune_report(path, None, 3.0))
         self.assertIn("No rule crossed", H.build_tune_report(path, None, 10 ** 400))
+        self.assertIn("No rule crossed", H.build_tune_report(path, None, float("nan")))  # F-66
         # F-98: huge false_positive int vs a float threshold (OverflowError path).
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": 1, "false_positive": ' + huge + '}]}')
@@ -1248,6 +1272,7 @@ class TuneTests(Case):
         self.assertIn("| `y` | 5.0 | 0 | 0 |", body)
         self.assertIn("| `z` | 5 | 4 | 0 |", body)
         self.assertNotIn("junk", body)
+        self.assertIn("2 malformed cluster entries were skipped.", body)  # F-66
 
     def test_rule_id_cannot_break_the_markdown_table(self):
         # F-77: pipe/backtick/newline in a (non-string) rule_id is escaped.
