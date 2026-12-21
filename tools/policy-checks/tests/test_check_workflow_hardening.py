@@ -133,6 +133,22 @@ jobs:
           GH_TOKEN: literal-value
 """
 
+FORK_ONLY_ENV_DUMP = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: printenv
+        env:
+          SESSION: ${{ github.token }}
+"""
+
 FORK_ONLY_GH_AUTH = """name: bad
 on:
   pull_request:
@@ -201,6 +217,7 @@ class HardeningGuardTests(unittest.TestCase):
         for name, body in (("run", FORK_ONLY_TOKEN_RUN),
                            ("workflow env", FORK_ONLY_WORKFLOW_ENV_TOKEN),
                            ("step env", FORK_ONLY_STEP_ENV_TOKEN),
+                           ("env dump", FORK_ONLY_ENV_DUMP),
                            ("gh auth", FORK_ONLY_GH_AUTH)):
             with self.subTest(name=name):
                 p = run_guard({"bad.yml": body})

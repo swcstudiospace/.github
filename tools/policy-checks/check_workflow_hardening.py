@@ -63,7 +63,8 @@ SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))", re.I)
 # prose (echo "GH_TOKEN is required") are not flagged.
 TOKEN_ENV_KEY_RE = re.compile(r"gh_token|github_token", re.I)
 RUN_TOKEN_RE = re.compile(
-    r"\$[{]?(?:GH_TOKEN|GITHUB_TOKEN)\b|\$\{\{\s*(?:secrets\.|github\.token)|\bgh\s+auth\s+token\b", re.I)
+    r"\$[{]?(?:GH_TOKEN|GITHUB_TOKEN)\b|\$\{\{\s*(?:secrets\.|github\.token)|\bgh\s+auth\s+token\b"
+    r"|\bprintenv\b|\bdeclare\s+-x\b|\bcompgen\s+-e\b|\bexport\s+-p\b", re.I)
 FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth)\b", re.I)
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
