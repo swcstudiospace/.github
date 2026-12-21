@@ -1816,7 +1816,8 @@ class TuneTests(Case):
         # through as before; nan never qualifies, inf does.
         for bad, eligible in ((float("nan"), False), (float("inf"), True), (float("-inf"), False)):
             self.write("clusters/clusters.json",
-                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": %s}]}' % (bad, bad))
+                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": %s}]}'
+                       % (json.dumps(bad), json.dumps(bad)))  # F-115: Infinity/-Infinity/NaN spellings
             body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
             self.assertIn(str(bad), body)
             self.assertEqual("crossed the false-positive threshold" in body and "No rule" not in body, eligible)

@@ -18,6 +18,7 @@ Exit 0 = admitted. Exit 1 = refused (reason on stdout). Exit 2 = usage.
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import contextlib
 import errno
@@ -451,15 +452,35 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
+# F-110: valid YAML id forms beyond a literal ASCII key/value. A
+# double-quoted key may spell i/d with \x/\u/\U (or generic) escapes, and a
+# double-quoted UUID value may escape any hex digit or hyphen; the captured
+# payload is escape-decoded and re-validated before use (see _uuid_text).
+_ID_KEY_I = rb"(?:i|\\x69|\\X69|\\u0069|\\U00000069|\\x49|\\X49|\\u0049|\\U00000049|\\i|\\I)"
+_ID_KEY_D = rb"(?:d|\\x64|\\X64|\\u0064|\\U00000064|\\x44|\\X44|\\u0044|\\U00000044|\\d|\\D)"
+_ID_KEY = rb"(?:['\"]?id['\"]?|\"" + _ID_KEY_I + _ID_KEY_D + rb"\")"
+_HEXCH = rb"(?:[0-9a-f]|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\\U[0-9a-f]{8}|\\[0-9a-f])"
+_HYPH = rb"(?:-|\\x2d|\\u002d|\\U0000002d|\\-)"
+_UUID_PAYLOAD = (_HEXCH + rb"{8}" + _HYPH + _HEXCH + rb"{4}" + _HYPH +
+                 _HEXCH + rb"{4}" + _HYPH + _HEXCH + rb"{12}")
+# F-110: YAML anchor/alias names are ns-anchor-chars (any non-white,
+# non-flow-indicator byte, including non-ASCII and leading punctuation),
+# not just [A-Za-z0-9_-].
+_ANCHOR_NAME = rb"[^\s,\[\]{}]+"
+_ANCHOR_RE = re.compile(rb"&(" + _ANCHOR_NAME + rb")")
+_ALIAS_TOKEN_RE = re.compile(rb"\*(" + _ANCHOR_NAME + rb")")
 _CORPUS_ID_RE = re.compile(
-    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
-    rb"*['\"]?(" + _UUID + rb")['\"]?")
+    rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
+    rb"(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
+    rb"*['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
 _CORPUS_ID_PREFIX_RE = re.compile(
-    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:")
+    rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY + rb"(?![0-9A-Za-z_-])\s*:")
 _CORPUS_ALIAS_RE = re.compile(
-    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*"
-    rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+)*\*([A-Za-z0-9_-]+)")
+    rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
+    rb"(?![0-9A-Za-z_-])\s*:\s*"
+    rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
+_UUID_ESC_RE = re.compile(rb"(" + _UUID_PAYLOAD + rb")", re.I)
 _FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
 # A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
 # followed by its first bytes still retains the unmatched `id:` prefix.
@@ -579,6 +600,142 @@ _FLOW_TOKEN_RE = re.compile(
 )
 
 
+def _decode_dq(content: bytes) -> bytes:
+    """Decode YAML double-quoted escapes in `content` (fail-closed scan)."""
+    _map = {b"0": b"\x00", b"a": b"\x07", b"b": b"\x08", b"t": b"\t", b"\t": b"\t",
+            b"n": b"\n", b"v": b"\x0b", b"f": b"\x0c", b"r": b"\r", b"e": b"\x1b",
+            b" ": b" ", b'"': b'"', b"/": b"/", b"\\": b"\\", b"N": b"\xc2\x85",
+            b"_": b"\xc2\xa0", b"L": b"\xe2\x80\xa8", b"P": b"\xe2\x80\xa9"}
+    out = bytearray()
+    i = 0
+    while i < len(content):
+        ch = content[i:i + 1]
+        if ch != b"\\" or i + 1 >= len(content):
+            out += ch
+            i += 1
+            continue
+        nxt = content[i + 1:i + 2]
+        if nxt in (b"x", b"u", b"U"):
+            width = 2 if nxt == b"x" else 4 if nxt == b"u" else 8
+            hexpart = content[i + 2:i + 2 + width]
+            try:
+                out += chr(int(hexpart, 16)).encode("utf-8")
+            except (ValueError, UnicodeEncodeError):
+                out += nxt + hexpart
+            i += 2 + width
+            continue
+        if nxt == b"\n":
+            i += 2
+            continue
+        out += _map.get(nxt, nxt)
+        i += 2
+    return bytes(out)
+
+
+def _uuid_text(raw: bytes) -> str | None:
+    """A captured (possibly escaped) UUID payload as canonical text, or None."""
+    decoded = (_decode_dq(raw) if b"\\" in raw else raw).strip()
+    if re.fullmatch(_UUID, decoded, re.I):
+        return decoded.decode("ascii").lower()
+    return None
+
+
+def _is_id_key_token(token: bytes) -> bool:
+    """True for a quoted token that decodes to the key `id` (any case)."""
+    if len(token) < 2 or token[:1] not in (b"'", b'"') or token[-1:] != token[:1]:
+        return False
+    inner = token[1:-1]
+    if token[:1] == b"'":
+        inner = inner.replace(b"''", b"'")
+    else:
+        inner = _decode_dq(inner)
+    return inner.lower() == b"id"
+
+
+def _quoted_token_closed(token: bytes) -> bool:
+    """True only if `token` really ends at its closing quote (F-111).
+
+    An unterminated quoted token running to EOF can end in an escaped
+    `\"` or a doubled `''`, whose last byte equals the opening quote;
+    scanning with YAML escape rules distinguishes those from a close.
+    """
+    if len(token) < 2:
+        return False
+    quote = token[:1]
+    i = 1
+    while i < len(token):
+        ch = token[i:i + 1]
+        if quote == b'"' and ch == b"\\" and i + 1 < len(token):
+            i += 2
+            continue
+        if ch == quote:
+            if quote == b"'" and token[i + 1:i + 2] == b"'":
+                i += 2
+                continue
+            return i == len(token) - 1
+        i += 1
+    return False
+
+
+def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
+    """UUIDs carried by `!!binary` values in `data` (F-110).
+
+    The base64 payload (inline token, or the indented lines of a block
+    scalar) decodes to the UUID text; anything that does not decode to
+    exactly a UUID is ignored.
+    """
+    found: set[str] = set()
+    for m in re.finditer(rb"!!binary(?![A-Za-z0-9+/=])", data):
+        if lit is not None and _in_literal_ranges(m.start(), lit, lit_starts):
+            continue
+        pos = m.end()
+        line_end = data.find(b"\n", pos)
+        if line_end < 0:
+            line_end = len(data)
+        first = data[pos:line_end].split(b"#", 1)[0].strip()
+        tokens: list[bytes] = []
+        if first[:1] in (b">", b"|") or not first:
+            p = line_end + 1
+            while p < len(data):
+                nxt = data.find(b"\n", p)
+                end = len(data) if nxt < 0 else nxt
+                line = data[p:end].strip()
+                if not line:
+                    p = end + 1
+                    continue
+                if re.fullmatch(rb"[A-Za-z0-9+/=]+", line):
+                    tokens.append(line)
+                    p = end + 1
+                    continue
+                break
+        else:
+            tok = first.split()[0].strip(b"\"',")
+            if re.fullmatch(rb"[A-Za-z0-9+/=]+", tok):
+                tokens = [tok]
+        if not tokens:
+            continue
+        payload = b"".join(tokens)
+        payload += b"=" * (-len(payload) % 4)
+        try:
+            decoded = base64.b64decode(payload, validate=True).strip()
+        except ValueError:
+            continue
+        if re.fullmatch(_UUID, decoded, re.I):
+            found.add(decoded.decode("ascii").lower())
+    return found
+
+
+def _span_uuids(span: bytes) -> set[str]:
+    """Every UUID in an anchor span: literal, escaped-quoted, or !!binary."""
+    found = {u.decode("ascii").lower() for u in _UUID_RE.findall(span)}
+    for m in _UUID_ESC_RE.finditer(span):
+        value = _uuid_text(m.group(1))
+        if value is not None:
+            found.add(value)
+    found.update(_binary_uuids(span))
+    return found
+
+
 def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
     """Ranges whose bytes are literal text, not YAML structure (F-98):
     closed quoted scalars, comments, and block-scalar content lines.
@@ -604,7 +761,12 @@ def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
             continue
         token = tok.group()
         if token[:1] in (b"'", b'"'):
-            if len(token) >= 2 and token[-1:] == token[:1] and token not in (b"'id'", b'"id"'):
+            # F-111: only a genuinely closed quote is literal text; an
+            # unterminated token ending in an escaped/doubled quote is
+            # not, so its tail still counts (fail closed). F-110: a
+            # quoted `id` key token (escaped spellings included) stays
+            # structural.
+            if len(token) >= 2 and _quoted_token_closed(token) and not _is_id_key_token(token):
                 ranges.append((tok.start(), tok.end()))
             continue
         if token[:1] == b"#":
@@ -882,13 +1044,19 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
     _lit = _literal_ranges(text)
     _lit_starts = [r[0] for r in _lit]
-    ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)
-           if not _in_literal_ranges(m.start(), _lit, _lit_starts)}
+    ids = set()
+    for m in _CORPUS_ID_RE.finditer(text):
+        if _in_literal_ranges(m.start(), _lit, _lit_starts):
+            continue
+        _v = _uuid_text(m.group(1))
+        if _v is not None:
+            ids.add(_v)
+    ids.update(_binary_uuids(text, _lit, _lit_starts))  # F-110: !!binary id values
     # F-72: index anchor spans once (O(n)) instead of searching the whole
     # text per recursive alias step (O(n^2)); memoise positive resolutions
     # and bound the anchor count so CPU stays bounded with the byte cap.
     anchor_spans: dict[bytes, list[bytes]] = {}
-    anchor_matches = [m for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", text)
+    anchor_matches = [m for m in _ANCHOR_RE.finditer(text)
                       if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
     # F-121: cap total occurrences (not just distinct names -- a file
     # repeating `&a >` has one distinct name and paid O(offset) flow
@@ -940,15 +1108,15 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                 if _resolve_work[0] > _span_budget:
                     raise Refused("corpus anchor scan exceeds the CPU budget; "
                                   "cannot verify rule-id uniqueness")
-                uuids = _UUID_RE.findall(span)
+                uuids = _span_uuids(span)
                 if uuids:
-                    found.update(u.decode("ascii").lower() for u in uuids)
+                    found.update(uuids)
                 # F-98/F-95: alias/anchor tokens inside literal text are
                 # prose, judged by full-text literal ranges at the span's
                 # real offset (a substring re-scan loses block context).
-                stack.extend(m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
+                stack.extend(m.group(1) for m in _ALIAS_TOKEN_RE.finditer(span)
                              if not _in_literal_ranges(_off + m.start(), _lit, _lit_starts))
-                stack.extend(m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
+                stack.extend(m.group(1) for m in _ANCHOR_RE.finditer(span)
                              if not _in_literal_ranges(_off + m.start(), _lit, _lit_starts))
         cache[name] = found
         return found
@@ -1075,7 +1243,7 @@ def _next_overlap(buffer: bytes) -> bytes:
     # end (an earlier unrelated/resolved anchor needlessly forces up to
     # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
     # F-102: latest qualifying anchor wins -- scan backwards, stop at first.
-    _anchor_matches = list(re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer))
+    _anchor_matches = list(_ANCHOR_RE.finditer(buffer))
     _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
 
     def _structural(am) -> bool:
@@ -1159,10 +1327,20 @@ def _next_overlap(buffer: bytes) -> bytes:
             return combined if len(combined) <= MAX_CORPUS_RULE_BYTES + 1 else prefix + compressed_filler
         if compressed_filler is not None and compressed_start is not None and compressed_start >= start:
             return prefix + compressed_filler
+        if compressed_filler is not None and compressed_start is not None:
+            # F-112: the retained anchor start lies after the id: the
+            # compressed filler must still lead, or the next chunk loses
+            # the direct-id context and misses the UUID.
+            combined = prefix + compressed_filler + buffer[_retain_from:]
+            return combined if len(combined) <= MAX_CORPUS_RULE_BYTES + 1 else prefix + compressed_filler
         return prefix + buffer[_retain_from:]
     if compressed_filler is not None and compressed_start is not None:
         if start == compressed_start:
             return compressed_filler
+        if start > compressed_start:
+            # F-112: keep the id: context ahead of the retained anchor tail.
+            combined = compressed_filler + buffer[start:]
+            return combined if len(combined) <= MAX_CORPUS_RULE_BYTES + 1 else compressed_filler
         if start < compressed_start:
             # F-114: an earlier qualifying anchor must not discard the
             # compressed filler; keep anchor prefix + compressed tail
@@ -1318,8 +1496,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     anchor_aliases: dict[bytes, list[bytes]] = {}
                     _collect_work = [0]
                     _collect_budget = max(size_at_open or len(text), MAX_CORPUS_RULE_BYTES) * 20
-                    # F-100: over-budget chunked scans warn and keep the ids
-                    # already collected instead of refusing every draft.
+                    # F-113: over-budget chunked scans fail closed (below):
+                    # an incomplete anchor graph must never be resolved.
                     _collect_exceeded = [False]
                     _scan_incomplete = False
 
@@ -1332,7 +1510,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             if not _in_literal_ranges(m.start(), _clit, _clit_starts):
                                 pending_aliases.add(m.group(1))
-                        _matches = [m for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf)
+                        _matches = [m for m in _ANCHOR_RE.finditer(buf)
                                     if not _in_literal_ranges(m.start(), _clit, _clit_starts)]
                         _cdepths = _flow_depths_at(buf, [x.start() for x in _matches])
                         for am in _matches:
@@ -1344,25 +1522,22 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                 buf, am.start(), am.end(), _cdepths.get(am.start()))
                             _collect_work[0] += _hi - _lo
                             if _collect_work[0] > _collect_budget:
-                                # F-106: warn-and-keep as the comment above
-                                # claims, not a propagating Refused.
-                                _collect_exceeded[0] = True
-                                _scan_incomplete = True
-                                print(f"warning: skipping oversized corpus rule {path} "
-                                      "(anchor scan exceeds the CPU budget)")
-                                return
+                                # F-113: fail closed. Returning early (and
+                                # resolving the incomplete graph) silently
+                                # drops cross-chunk aliased ids.
+                                raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
+                                              "cannot verify rule-id uniqueness")
                             span = buf[_lo:_hi]
-                            uuids = _UUID_RE.findall(span)
+                            uuids = _span_uuids(span)
                             if uuids:
-                                anchor_uuids.setdefault(am.group(1), set()).update(
-                                    u.decode("ascii").lower() for u in uuids)
+                                anchor_uuids.setdefault(am.group(1), set()).update(uuids)
                             # F-103: alias edges count even with UUIDs present.
                             # F-120: nested anchor definitions are edges too.
                             # F-95: judge edges by buffer literal ranges at
                             # the span offset, not a context-free substring.
-                            targets = ([m.group(1) for m in re.finditer(rb"\*([A-Za-z0-9_-]+)", span)
+                            targets = ([m.group(1) for m in _ALIAS_TOKEN_RE.finditer(span)
                                          if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)]
-                                       + [m.group(1) for m in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", span)
+                                       + [m.group(1) for m in _ANCHOR_RE.finditer(span)
                                           if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)])
                             if targets:
                                 anchor_aliases.setdefault(am.group(1), []).extend(targets)
@@ -1391,14 +1566,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # leaves a tail the size_at_open-bounded loop never
                     # scans -- fail closed on either change instead of
                     # admitting on a partial corpus view.
-                    if not _scan_incomplete and size_at_open is not None and read_total != size_at_open:
+                    if size_at_open is not None and read_total != size_at_open:  # F-113: never skipped
                         raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                       "cannot verify rule-id uniqueness")
                     # F-94: the loop stops at size_at_open, so an append
                     # during the scan leaves read_total == size_at_open
                     # while the file is now longer. Recheck size/EOF
                     # under the same handle and refuse any change.
-                    if not _scan_incomplete and size_at_open is not None:
+                    if size_at_open is not None:  # F-113: never skipped
                         try:
                             current_size = handle.seek(0, 2)
                         except OSError:
@@ -1442,6 +1617,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             stack.extend(edges)
                         return found
 
+                    if _scan_incomplete:  # F-113: never resolve an incomplete graph
+                        raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
+                                      "cannot verify rule-id uniqueness")
                     ids.update(_resolve_chunked())
                     continue
         except OSError as exc:
@@ -1894,8 +2072,14 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             _snapshot_taken = True
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o600, dir_fd=parent_fd)
-        tmp_info = os.fstat(fd)  # F-74: pin temp inode for the mode-refresh re-open
-        with os.fdopen(fd, "wb") as handle:
+        try:  # F-114: own the raw fd until fdopen succeeds (or close it here)
+            tmp_info = os.fstat(fd)  # F-74: pin temp inode for the mode-refresh re-open
+            _handle = os.fdopen(fd, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with _handle as handle:
             # Preserve an existing destination's mode instead of widening
             # it to the temp's umask-based 0o666 (F-94). F-111: restrict
             # before writing content; an fchmod failure must not silently
