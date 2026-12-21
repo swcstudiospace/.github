@@ -96,6 +96,8 @@ def check_inbox(mtime, now, max_age_minutes, producer_shows=None, **kwargs):
 
 
 def check_verdict_growth(previous_lines, current_lines, max_delta):
+    if previous_lines is not None and (isinstance(previous_lines, bool) or not isinstance(previous_lines, int)):
+        previous_lines = None
     if previous_lines is None:
         return True, f"baseline recorded ({current_lines} lines)"
     delta = current_lines - previous_lines
@@ -165,10 +167,13 @@ def main(argv=None):
     now = datetime.now(timezone.utc)
     results = {}
 
-    show = subprocess.run(
-        ["systemctl", "show", args.evaluator_unit, "--timestamp=unix", "-p", "Result", "-p", "ExecMainExitTimestamp"],
-        capture_output=True, text=True, timeout=30,
-    ).stdout
+    try:
+        show = subprocess.run(
+            ["systemctl", "show", args.evaluator_unit, "--timestamp=unix", "-p", "Result", "-p", "ExecMainExitTimestamp"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        show = ""
     results["evaluator"] = check_evaluator(show, now, args.evaluator_max_age_minutes)
 
     if args.inbox:
@@ -192,6 +197,8 @@ def main(argv=None):
         try:
             previous = json.loads(args.state_file.read_text()).get("verdict_lines")
         except (ValueError, AttributeError):
+            previous = None
+        if previous is not None and (isinstance(previous, bool) or not isinstance(previous, int)):
             previous = None
     current = line_count(args.verdicts) if args.verdicts.is_file() else 0
     results["verdicts"] = check_verdict_growth(previous, current, args.max_verdict_delta)

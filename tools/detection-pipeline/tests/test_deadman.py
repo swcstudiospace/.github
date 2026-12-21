@@ -66,12 +66,18 @@ class MainTests(unittest.TestCase):
         self.verdicts = self.dir / "verdicts.jsonl"
         self.verdicts.write_text("{}\n" * 3)
 
-    def run_main(self, evaluator_show, extra=()):
+    def run_main(self, evaluator_show, extra=(), producer_shows=None, run_side_effect=None):
         argv = ["--verdicts", str(self.verdicts), "--state-file", str(self.dir / "state.json"),
                 "--status-file", str(self.dir / "status.json"), *extra]
-        completed = mock.Mock(stdout=evaluator_show)
+
+        def fake_run(cmd, **kwargs):
+            unit = cmd[2] if len(cmd) > 2 else ""
+            if producer_shows is not None and unit in producer_shows:
+                return mock.Mock(stdout=producer_shows[unit])
+            return mock.Mock(stdout=evaluator_show)
+
         buf = io.StringIO()
-        with mock.patch.object(D.subprocess, "run", return_value=completed), \
+        with mock.patch.object(D.subprocess, "run", side_effect=run_side_effect or fake_run), \
                 mock.patch.object(D, "datetime", wraps=datetime) as dt, contextlib.redirect_stdout(buf):
             dt.now.return_value = NOW
             dt.fromtimestamp = datetime.fromtimestamp
@@ -97,6 +103,63 @@ class MainTests(unittest.TestCase):
         rc, out = self.run_main(show(10), ["--disk-max-percent", "101", "--max-verdict-delta", "200"])
         self.assertEqual(rc, 1)
         self.assertIn("FAIL verdicts", out)
+
+    JOURNAL = "detections-journal-producer.service"
+    ACTIONS = "detections-actions-producer.service"
+
+    def run_with_inbox(self, producer_shows):
+        return self.run_main(show(10), ["--disk-max-percent", "101", "--inbox", str(self.dir / "events.jsonl")],
+                             producer_shows=producer_shows)
+
+    def test_inbox_healthy_default_producers_pass(self):
+        rc, out = self.run_with_inbox({self.JOURNAL: show(5), self.ACTIONS: show(5)})
+        self.assertEqual(rc, 0)
+        self.assertIn("OK  inbox", out)
+        status = json.loads((self.dir / "status.json").read_text())
+        self.assertTrue(status["checks"]["inbox"]["ok"])
+        self.assertIn(self.JOURNAL, status["checks"]["inbox"]["detail"])
+        self.assertIn(self.ACTIONS, status["checks"]["inbox"]["detail"])
+
+    def test_inbox_stale_actions_producer_fails(self):
+        rc, out = self.run_with_inbox({self.JOURNAL: show(5), self.ACTIONS: show(600)})
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL inbox", out)
+        status = json.loads((self.dir / "status.json").read_text())
+        self.assertFalse(status["checks"]["inbox"]["ok"])
+        self.assertIn(self.ACTIONS, status["checks"]["inbox"]["detail"])
+
+    def test_inbox_failed_actions_producer_fails(self):
+        rc, out = self.run_with_inbox({self.JOURNAL: show(5), self.ACTIONS: show(5, result="exit-code")})
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL inbox", out)
+        status = json.loads((self.dir / "status.json").read_text())
+        self.assertFalse(status["checks"]["inbox"]["ok"])
+        self.assertIn("exit-code", status["checks"]["inbox"]["detail"])
+
+    def test_inbox_never_run_actions_producer_fails(self):
+        rc, out = self.run_with_inbox({self.JOURNAL: show(5), self.ACTIONS: "Result=success\nExecMainExitTimestamp=@0\n"})
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL inbox", out)
+        self.assertFalse(json.loads((self.dir / "status.json").read_text())["checks"]["inbox"]["ok"])
+
+    def test_evaluator_systemctl_timeout_fails_closed_and_writes_status(self):
+        boom = D.subprocess.TimeoutExpired(cmd="systemctl show", timeout=30)
+        rc, out = self.run_main(show(10), ["--disk-max-percent", "101"], run_side_effect=boom)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL evaluator", out)
+        status = json.loads((self.dir / "status.json").read_text())
+        self.assertFalse(status["ok"])
+        self.assertFalse(status["checks"]["evaluator"]["ok"])
+
+    def test_malformed_previous_verdict_lines_fall_back_to_baseline_and_repair_state(self):
+        for bad in ("many", ["x"], {"lines": 3}, True, 1.5):
+            with self.subTest(bad=bad):
+                (self.dir / "state.json").write_text(json.dumps({"verdict_lines": bad}))
+                rc, out = self.run_main(show(10), ["--disk-max-percent", "101"])
+                self.assertEqual(rc, 0)
+                self.assertIn("OK  verdicts", out)
+                self.assertIn("baseline", out)
+                self.assertEqual(json.loads((self.dir / "state.json").read_text())["verdict_lines"], 3)
 
 
 if __name__ == "__main__":

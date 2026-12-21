@@ -161,6 +161,32 @@ class JournalMainTests(TmpCase):
         self.assertIn("appended=0", out)
         self.assertEqual(len(self.lines()), 2)
 
+    def run_journalctl(self, entries, code, extra=()):
+        fresh = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+        entries = [{**e, "__REALTIME_TIMESTAMP": str(fresh)} for e in entries]
+        proc = mock.Mock()
+        proc.stdout = io.StringIO("".join(json.dumps(e) + "\n" for e in entries))
+        proc.stderr = io.StringIO("boom")
+        proc.wait.return_value = code
+        with mock.patch.object(journal, "journal_lines", return_value=proc):
+            rc_out = quiet(journal.main, ["--inbox", str(self.inbox), "--cursor-file", str(self.dir / "cur"), *extra])
+        return rc_out, proc
+
+    def test_partial_journalctl_failure_ingests_but_returns_1(self):
+        (rc, out), _ = self.run_journalctl(
+            [jentry(cursor="c1", message="Failed password for a from 1.2.3.4 port 1")], code=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("::error::journalctl exited 1: boom", out)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual((self.dir / "cur").read_text().strip(), "c1")
+
+    def test_max_scan_termination_is_tolerated(self):
+        entries = [jentry(cursor=f"c{i}", message="Failed password for a from 1.2.3.4 port 1") for i in range(3)]
+        (rc, out), proc = self.run_journalctl(entries, code=-15, extra=["--max-scan", "2"])
+        self.assertEqual(rc, 0)
+        proc.terminate.assert_called_once()
+        self.assertEqual(len(self.lines()), 2)
+
     def test_cursor_does_not_advance_when_the_inbox_write_fails(self):
         with mock.patch.object(journal.inbox_mod, "append_events", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):

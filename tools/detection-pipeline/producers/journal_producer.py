@@ -128,19 +128,24 @@ def main(argv=None):
     finally:
         if args.input and args.input != "-":
             lines.close()
+    journal_failed = False
     if proc is not None:
         if scanned >= args.max_scan:
             proc.terminate()
         stderr = proc.stderr.read()
         code = proc.wait()
-        if code not in (0, -15) and scanned == 0:
+        # Only the deliberate max-scan termination case (scanned >= max_scan,
+        # where we terminate() journalctl ourselves) is tolerated; any other
+        # non-zero exit is a partial read. Ingest what was emitted (below)
+        # but carry the failure out, like actions_producer's partial failure.
+        if code != 0 and scanned < args.max_scan:
             print(f"::error::journalctl exited {code}: {stderr.strip()[:300]}")
-            return 1
+            journal_failed = True
     appended, trimmed = inbox_mod.append_events(args.inbox, events, args.retain_hours)
     if last_cursor:  # only after the inbox write: a failed write re-reads, never skips
         inbox_mod.atomic_write(args.cursor_file, last_cursor + "\n")
     print(f"scanned={scanned} matched={len(events)} appended={appended} trimmed={trimmed}")
-    return 0
+    return 1 if journal_failed else 0
 
 
 if __name__ == "__main__":
