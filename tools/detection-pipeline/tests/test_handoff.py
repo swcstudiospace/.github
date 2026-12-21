@@ -2560,6 +2560,63 @@ class TuneTests(Case):
         finally:
             (self.repo / "rules/linux/hugeanchors.yml").unlink(missing_ok=True)
 
+    def test_round3_f121_f122_f123_f124(self):
+        import os
+        import unittest.mock as mock
+        # F-123: per-token scan charge is reachable (40k tiny anchors
+        # in 200k bytes: 2*len + 32*anchors > max(8*len, 1MiB)), well
+        # under the 100k anchor cap that previously produced refusal.
+        with self.assertRaises(H.Refused):
+            H._next_overlap(b"&a x\n" * 40_000)
+        # F-124: flat pairs beyond budget*20 but under the absolute
+        # ceiling pass when the distinct walk fits the budget.
+        _keys = ", ".join(f"k{i}: 1" for i in range(100))
+        _doc124 = ("b: &b {" + _keys + "}\n"
+                   + "a1: &a1 {" + ", ".join(["<<: *b"] * 20) + "}\n"
+                   + "a2: &a2 {" + ", ".join(["<<: *a1"] * 20) + "}\n")
+        _bl124 = H._BoundedLoader(_doc124)
+        try:
+            _root124 = _bl124.get_single_node()
+            _bl124._flat_pairs_used = 0
+            _bl124._expanded_walk(_root124.value[2][1], 300)
+        finally:
+            _bl124.dispose()
+        # F-122: a symlinked subdir is refused by name on the walk,
+        # before anything under it is enumerated/read.
+        _outside = self.tmp / "outside122dir"
+        _outside.mkdir(exist_ok=True)
+        (_outside / "secret.yml").write_text(f"id: {RULE_ID}\n")
+        (_outside / "secret.yml").chmod(0o000)
+        _link = self.repo / "rules/linux/linkdir122"
+        _link.symlink_to(_outside, target_is_directory=True)
+        try:
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
+            self.assertIn("linkdir122", str(caught.exception))
+        finally:
+            _link.unlink()
+            (_outside / "secret.yml").chmod(0o644)
+        # F-121: append landing after the final EOF read of an empty
+        # expected file is caught by the extra probe read. Empty
+        # reads before it: snapshot + probe, forward check + probe,
+        # then the final re-verify read (5th).
+        _target = self.repo / "deploy/bindings.json"
+        _target.write_bytes(b"")
+        _real_read = os.read
+        _empty = {"n": 0}
+
+        def _appending_read(fd, n):
+            _chunk = _real_read(fd, n)
+            if not _chunk:
+                _empty["n"] += 1
+                if _empty["n"] == 5:
+                    _target.write_bytes(b"x")
+            return _chunk
+
+        with mock.patch.object(os, "read", _appending_read):
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(_target, b"{}", self.repo, [], expected=(True, b""))
+
     def test_truncation_is_stated(self):
         self.assertIn("lower bound", self.report(truncated=True))
 

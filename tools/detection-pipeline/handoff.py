@@ -215,9 +215,15 @@ class _BoundedLoader(yaml.SafeLoader):
         flat_counts: dict[int, int] = {}
         _flat_before = getattr(self, "_flat_pairs_used", 0)
         _flat_ceiling = max(self._max_expanded_nodes * 20, MAX_ALIAS_ENCOUNTERS)
-        # F-95: cumulative across disjoint roots and scaled to the
-        # remaining distinct budget, not a fresh per-walk ceiling.
-        _flat_limit = min(_flat_ceiling, _flat_before + max(budget, 0) * 20)
+        # F-95/F-124: cumulative across disjoint roots against the
+        # absolute ceiling, NOT scaled to the remaining distinct
+        # budget: as _expanded_budget_used nears the cap, budget
+        # shrinks toward 0 and before+budget*20 saturates merges of a
+        # legitimately shared subtree whose distinct walk is within
+        # budget (flat pairs per distinct node can exceed 20 via
+        # repeated merges). The cumulative total still bounds copy
+        # work per document.
+        _flat_limit = _flat_ceiling
         _flat_total = [_flat_before]
         stack: list[tuple[Any, bool]] = [(root_node, False)]
 
@@ -1925,7 +1931,11 @@ def _next_overlap(buffer: bytes) -> bytes:
         _anchor_matches = [m for m in _raw_anchor_matches
                            if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
         _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
-        _scan_charge = 2 * len(buffer)
+        # F-123: charge per anchor/literal token (each drives literal
+        # filtering, flow-depth and span work beyond the byte scan),
+        # not bytes only: 2*len could never exceed max(8*len, 1MiB),
+        # so this refusal was dead code.
+        _scan_charge = 2 * len(buffer) + 32 * (len(_raw_anchor_matches) + len(_lit))
         if _scan_charge > max(len(buffer) * 8, 1024 * 1024):
             raise Refused("corpus anchor scan exceeds the CPU budget; "
                           "cannot verify rule-id uniqueness")
@@ -2113,7 +2123,42 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         if _rules_dir.is_symlink():
             raise Refused("corpus rule rules: is a symlink; "
                           "cannot verify rule-id uniqueness")
-    for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
+    # F-122: walk rules/ manually instead of repo.glob(...), which
+    # follows symlinked subdirectories and enumerates (stats/opens)
+    # outside the checkout before any per-file symlink check. Refuse
+    # a symlinked directory (or .yml/.yaml entry) on sight, without
+    # descending into or following it; other entries are never
+    # followed here and still pass the per-file checks below.
+    _rule_paths: list[Path] = []
+    if _rules_dir.is_dir():
+        _stack = [_rules_dir]
+        while _stack:
+            _dir = _stack.pop()
+            try:
+                with os.scandir(_dir) as _it:
+                    _entries = sorted(_it, key=lambda e: e.name)
+            except OSError as exc:
+                raise Refused(f"corpus rule rules: cannot read ({exc}); "
+                              "cannot verify rule-id uniqueness") from exc
+            for _entry in _entries:
+                _epath = Path(_entry.path)
+                try:
+                    _is_link = _entry.is_symlink()
+                    _is_dir = _entry.is_dir(follow_symlinks=False) if not _is_link else _entry.is_dir()
+                except OSError as exc:
+                    raise Refused(f"corpus rule {_entry.name}: cannot read ({exc}); "
+                                  "cannot verify rule-id uniqueness") from exc
+                if _is_link and (_is_dir or _entry.name.endswith((".yml", ".yaml"))):
+                    raise Refused(f"corpus rule {_entry.name}: is a symlink; "
+                                  "cannot verify rule-id uniqueness")
+                if _is_dir:
+                    if _entry.name.endswith((".yml", ".yaml")):
+                        _rule_paths.append(_epath)
+                    _stack.append(_epath)
+                elif _entry.name.endswith((".yml", ".yaml")):
+                    _rule_paths.append(_epath)
+        _rule_paths.sort()
+    for path in _rule_paths:
         # F-88: refuse directories/FIFOs/devices before opening -- a
         # plain open of a FIFO would block until a writer appears.
         try:
@@ -2965,6 +3010,14 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             while True:
                 chunk = os.read(fd, 64 * 1024)
                 if not chunk:
+                    # F-121: one extra EOF probe, mirroring the
+                    # expected-check above: an append landing right
+                    # after this empty read (notably the first read
+                    # of an empty expected file) must mismatch
+                    # (None) instead of returning the truncated
+                    # prefix and letting replace clobber it.
+                    if os.read(fd, 1):
+                        return None
                     break
                 total += len(chunk)
                 if total > limit:
