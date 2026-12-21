@@ -826,6 +826,43 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._next_overlap(buf)
 
+    def test_round6_f121_f122_f123(self):
+        import base64
+        # F-123: uppercase \X hex escapes decode in a quoted payload/key.
+        self.assertEqual(H._decode_dq(b"\\X41\\x42"), b"AB")
+        self.assertEqual(H._scan_corpus_ids(
+            b'id: "\\X31' + RULE_ID[1:].encode() + b'"\n'), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            b'"\\X69\\X64": ' + RULE_ID.encode() + b"\n"), {RULE_ID})
+        # F-122: binary ids decode from bytes; verbatim/%TAG spellings scan.
+        _b64 = base64.b64encode(RULE_ID.encode()).decode()
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: !<tag:yaml.org,2002:binary> {_b64}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"%TAG !b! tag:yaml.org,2002:binary\n---\nid: !b! {_b64}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"%TAG !b! tag:yaml.org,2002:\n---\nid: !b!binary {_b64}\n".encode()), {RULE_ID})
+        self.write("work/rules/linux/binid.yml", f"id: !<tag:yaml.org,2002:binary> {_b64}\ntitle: x\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/binid.yml").unlink()
+        self.write("work/rules/linux/binid2.yml", f"%TAG !b! tag:yaml.org,2002:\n---\nid: !b!binary {_b64}\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/binid2.yml").unlink()
+        self.write("work/rules/linux/binid3.yml", f"id: !!binary {_b64}\ntitle: x\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/binid3.yml").unlink()
+        # F-121: fake anchors in a header comment / block content are
+        # not the latest qualifying anchor in _next_overlap.
+        buf = b"x: &real | # &fake\n  " + b"y" * 400 + b"\n"
+        self.assertTrue(H._next_overlap(buf).startswith(b"&real"), H._next_overlap(buf)[:40])
+        buf2 = b"x: &real |\n  &fake\n  " + b"y" * 400 + b"\n"
+        self.assertTrue(H._next_overlap(buf2).startswith(b"&real"), H._next_overlap(buf2)[:40])
+        pad = "# " + "x" * (H.MAX_CORPUS_RULE_BYTES - 2000) + "\n"
+        block = "".join("  " + "y" * 100 + "\n" for _ in range(1200))
+        content = pad + f"id: *real\nx: &real |\n  &fake\n{block}  {RULE_ID}\n"
+        self.write("work/rules/linux/huge121.yml", content)
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
         self.assertEqual(H._scan_corpus_ids(

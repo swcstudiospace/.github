@@ -640,8 +640,8 @@ def _decode_dq(content: bytes) -> bytes:
             i += 1
             continue
         nxt = content[i + 1:i + 2]
-        if nxt in (b"x", b"u", b"U"):
-            width = 2 if nxt == b"x" else 4 if nxt == b"u" else 8
+        if nxt in (b"x", b"X", b"u", b"U"):
+            width = 2 if nxt in (b"x", b"X") else 4 if nxt == b"u" else 8
             hexpart = content[i + 2:i + 2 + width]
             try:
                 out += chr(int(hexpart, 16)).encode("utf-8")
@@ -710,7 +710,16 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
     exactly a UUID is ignored.
     """
     found: set[str] = set()
-    for m in re.finditer(rb"!!binary(?![A-Za-z0-9+/=])", data):
+    # F-122: also the verbatim spelling and named (%TAG) handles, which
+    # resolve to the same binary tag; candidates are still only kept
+    # when their payload decodes to exactly a UUID.
+    _cand: dict[int, re.Match] = {}
+    for _pat in (rb"!!binary(?![A-Za-z0-9+/=])",
+                 rb"!<tag:yaml\.org,2002:binary>",
+                 rb"![A-Za-z0-9_-]+![^\s,\[\]{}#\"']*"):
+        for _m in re.finditer(_pat, data):
+            _cand.setdefault(_m.start(), _m)
+    for m in sorted(_cand.values(), key=lambda _m: _m.start()):
         if lit is not None and _in_literal_ranges(m.start(), lit, lit_starts):
             continue
         pos = m.end()
@@ -775,6 +784,11 @@ def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
         if tok.start() < block_end:
             continue
         if tok.lastgroup == "bindent":
+            # F-121: a comment on the block-header line is literal too
+            # (a fake &anchor there must not count as structural).
+            _cm = re.search(rb"[>|][+-]?\d*[+-]?[ \t]*(#)", tok.group())
+            if _cm:
+                ranges.append((tok.start() + _cm.start(1), tok.end()))
             if depth == 0:
                 start = tok.end()
                 if text[start:start + 2] == b"\r\n":
@@ -1279,7 +1293,14 @@ def _next_overlap(buffer: bytes) -> bytes:
     # end (an earlier unrelated/resolved anchor needlessly forces up to
     # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
     # F-102: latest qualifying anchor wins -- scan backwards, stop at first.
-    _anchor_matches = list(_ANCHOR_RE.finditer(buffer))
+    # F-121: ignore anchor tokens in literal text (comments, quoted or
+    # block-scalar content), as _scan_corpus_ids/_collect do; a fake
+    # anchor there must not become the latest qualifying anchor and
+    # orphan the real block anchor's continuation.
+    _lit = _literal_ranges(buffer)
+    _lit_starts = [r[0] for r in _lit]
+    _anchor_matches = [m for m in _ANCHOR_RE.finditer(buffer)
+                       if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
     _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
 
     def _structural(am) -> bool:
@@ -1700,8 +1721,17 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             parsed_id = data.get("id")
             if parsed_id is not None:
                 # A block-scalar id parses with a trailing newline; strip
-                # it so the parsed view can match the draft id.
-                ids.add(str(parsed_id).strip())
+                # it so the parsed view can match the draft id. A
+                # !!binary id parses to bytes (F-122): decode it instead
+                # of storing the b'...' repr, which never matches.
+                if isinstance(parsed_id, bytes):
+                    try:
+                        _pid = parsed_id.decode("ascii")
+                    except UnicodeDecodeError:
+                        _pid = parsed_id.decode("utf-8", errors="ignore")
+                    ids.add(_pid.strip())
+                else:
+                    ids.add(str(parsed_id).strip())
     return ids
 
 
