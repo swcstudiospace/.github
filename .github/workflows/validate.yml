@@ -45,6 +45,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The guards parse YAML (PyYAML ships with the hash-locked detection
+      # toolchain), so it must be installed before they run.
+      - name: Install detection toolchain
+        run: python3 -m pip install --disable-pip-version-check -q -r tools/detection-pipeline/requirements.txt
+
       - name: SHA-pin policy guard
         run: python3 tools/policy-checks/check_action_pins.py .
 
