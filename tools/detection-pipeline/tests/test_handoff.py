@@ -2495,6 +2495,58 @@ class TuneTests(Case):
                 self.assertIn(
     "1 rule(s) crossed the false-positive threshold; no usable proposal", self.report(payload))
 
+    def test_round_f112_to_f117_degrade_and_bounds(self):
+        import subprocess
+        import unittest.mock as mock
+        # F-112: legacy bool/string counts, numeric rule_id, non-dict entry degrade.
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": 123, "alerts": true, '
+                          '"false_positive": "4", "true_positive": "0"}, "junk"]}')
+        body = H.build_tune_report(path, None, 1.0)
+        self.assertIn("| `` | 0 | 0 | 0 |", body)
+        self.assertIn("1 malformed cluster entries were skipped.", body)
+        self.assertIn("No rule crossed", body)
+        # F-117: git timeout/failure is Refused (exit 1) for every caller.
+        with mock.patch.object(H.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(cmd="git", timeout=60)):
+            with self.assertRaises(H.Refused):
+                H.git(self.repo, "status")
+            with self.assertRaises(H.Refused):
+                H.require_exact_changes(self.repo, [])
+        # F-116: dispose is attempted even when __init__ fails before super().
+        class EarlyFail(H.yaml.SafeLoader):
+            disposed = False
+
+            def __init__(self, stream):
+                self._owned_stream = stream
+                raise H.yaml.YAMLError("early failure")
+
+            def dispose(self):
+                type(self).disposed = True
+
+        with self.assertRaises(H.Refused):
+            H._load_yaml(b"a: 1", EarlyFail, "draft rule")
+        self.assertTrue(EarlyFail.disposed)
+        # F-114: sequence-merge flattening is charged analytically, not flat 1.
+        lines = ["a0: &a0 {" + ", ".join(f"p{i}: {i}" for i in range(10)) + "}"]
+        for i in range(1, 25):
+            lines.append(f"a{i}: &a{i} {{<<: [*a{i - 1}, *a{i - 1}], q{i}: {i}}}")
+        with self.assertRaises(H.Refused):
+            H._load_yaml("\n".join(lines) + "\n", H._CorpusLoader, "corpus rule")
+        # F-113: missing parent is gone for unlink; snapshot writes never recreate it.
+        self.assertTrue(H._safe_unlink(self.repo / "gone" / "x.json", self.repo))
+        with self.assertRaises(H.Refused):
+            H._atomic_write_bytes(self.repo / "gone" / "x.json", b"{}",
+                                  self.repo, [], expected=(False, None))
+        self.assertFalse((self.repo / "gone").exists())
+        # F-115: oversized legacy file over the anchor cap skips, salvaging ids.
+        self.write("work/rules/linux/hugeanchors.yml",
+                   f"id: {OLD_ID}\n" + "&a x\n" * 110_000 + "# " + "x" * H.MAX_CORPUS_RULE_BYTES + "\n")
+        try:
+            self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+        finally:
+            (self.repo / "rules/linux/hugeanchors.yml").unlink(missing_ok=True)
+
     def test_truncation_is_stated(self):
         self.assertIn("lower bound", self.report(truncated=True))
 

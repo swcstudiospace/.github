@@ -143,17 +143,28 @@ def untrusted_json(path: Path, root: Path) -> Any:
         raise Refused(f"{path.name}: not valid JSON ({exc})") from exc
 
 
+def _run_git(repo: Path, args: tuple[str, ...], text: bool):
+    # F-117: every git failure (non-zero exit, timeout, missing binary) is
+    # a Refused (exit 1), never a raw traceback (exit 2), for all callers.
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], text=text, capture_output=True, check=True, timeout=60
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        detail = ""
+        _err = getattr(exc, "stderr", None) or getattr(exc, "output", None)
+        if _err:
+            detail = f": {str(_err).strip()[:200]}"
+        raise Refused(f"git {' '.join(args)} failed ({exc}){detail}") from exc
+
+
 def git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], text=True, capture_output=True, check=True, timeout=60
-    ).stdout
+    return _run_git(repo, args, True)
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
     """git output as raw bytes: no text decoding or newline translation."""
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, check=True, timeout=60
-    ).stdout
+    return _run_git(repo, args, False)
 
 
 # --- author -----------------------------------------------------------------
@@ -221,6 +232,56 @@ class _BoundedLoader(yaml.SafeLoader):
                 return list(node.value)
             return []
 
+        def _merge_targets(_v):
+            if isinstance(_v, yaml.MappingNode):
+                return [_v]
+            if isinstance(_v, yaml.SequenceNode):
+                return list(_v.value)
+            return []
+
+        def _ensure_flat(root_m) -> int:
+            # F-114: compute a mapping's flattened pair count analytically
+            # (memoised, saturated) on demand, so a merge target reached
+            # via a sequence before its DFS exit is never undercounted
+            # with a flat 1/len fallback.
+            if id(root_m) in flat_counts:
+                return flat_counts[id(root_m)]
+            _stk: list[tuple[Any, bool]] = [(root_m, False)]
+            _inprog: set[int] = set()
+            while _stk:
+                _n, _exiting = _stk.pop()
+                _nid = id(_n)
+                if not _exiting:
+                    if _nid in flat_counts:
+                        continue
+                    if _nid in _inprog:
+                        flat_counts[_nid] = _flat_limit + 1
+                        continue
+                    _inprog.add(_nid)
+                    _stk.append((_n, True))
+                    for _k, _v in _n.value:
+                        if getattr(_k, "tag", None) == "tag:yaml.org,2002:merge":
+                            for _t in _merge_targets(_v):
+                                if isinstance(_t, yaml.MappingNode) and id(_t) not in flat_counts:
+                                    _stk.append((_t, False))
+                else:
+                    _inprog.discard(_nid)
+                    _fc = 0
+                    for _k, _v in _n.value:
+                        if getattr(_k, "tag", None) == "tag:yaml.org,2002:merge":
+                            for _t in _merge_targets(_v):
+                                _fc += flat_counts.get(id(_t), len(_t.value)) \
+                                    if isinstance(_t, yaml.MappingNode) else 1
+                                if _fc > _flat_limit:
+                                    break
+                        else:
+                            _fc += 1
+                        if _fc > _flat_limit:
+                            _fc = _flat_limit + 1
+                            break
+                    flat_counts[_nid] = _fc
+            return flat_counts.get(id(root_m), _flat_limit + 1)
+
         while stack:
             node, exiting = stack.pop()
             nid = id(node)
@@ -247,14 +308,13 @@ class _BoundedLoader(yaml.SafeLoader):
                     _fcount = 0
                     for _k, _v in node.value:
                         if getattr(_k, "tag", None) == "tag:yaml.org,2002:merge":
-                            if isinstance(_v, yaml.MappingNode):
-                                _fcount += flat_counts.get(id(_v), len(_v.value))
-                            elif isinstance(_v, yaml.SequenceNode):
-                                for _e in _v.value:
-                                    _fcount += flat_counts.get(id(_e), 1) if isinstance(_e, yaml.MappingNode) else 1
-                                    if _fcount > _flat_cap:
-                                        break
-                            else:
+                            # F-114: analytic flattened count per target,
+                            # never a flat 1/len fallback for sequence merges.
+                            for _t in _merge_targets(_v):
+                                _fcount += _ensure_flat(_t) if isinstance(_t, yaml.MappingNode) else 1
+                                if _fcount > _flat_cap:
+                                    break
+                            if not isinstance(_v, (yaml.MappingNode, yaml.SequenceNode)):
                                 _fcount += 1
                         else:
                             _fcount += 1
@@ -685,12 +745,12 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         # other programming errors from loader code propagate loudly.
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        if loader is not None and (loader_ready or hasattr(loader, "constructed_objects")
-                                   or hasattr(loader, "stream")):
-            # F-129/F-69/F-98: attempt dispose even after a partial
-            # __init__ (suppressed: a loader that never reached
-            # super().__init__ has no stream to close); a fully-built
-            # stream must not leak just because __init__ raised late.
+        if loader is not None:
+            # F-116: always attempt dispose, even when __init__ raised
+            # before super().__init__ set stream/constructed_objects --
+            # a partially allocated stream must not leak. suppress()
+            # already guards a dispose that itself fails on an
+            # uninitialised loader, so gating on hasattr only leaks.
             with contextlib.suppress(Exception):
                 loader.dispose()
 
@@ -2344,12 +2404,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-103/F-104: an incomplete oversized scan (cap,
-                        # budget, or overlap failure) can hide a duplicate
-                        # id in the unscanned tail -- fail closed instead
-                        # of skipping the file with salvaged ids.
-                        raise Refused(f"corpus rule {path.name}: incomplete oversized scan; "
-                                      "cannot verify rule-id uniqueness")
+                        # F-115: an oversized legacy file whose chunked scan
+                        # cannot finish within caps is skipped with the
+                        # warning already printed (salvaged partial ids
+                        # kept), never refusing every draft. Non-oversized
+                        # scans still fail closed below/outside this branch.
+                        continue
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -2410,10 +2470,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     try:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
-                        # F-104: incomplete resolution cannot prove the
-                        # aliased id absent -- fail closed.
-                        raise Refused(f"corpus rule {path.name}: {exc}; "
-                                      "cannot verify rule-id uniqueness") from exc
+                        # F-115: oversized scan that cannot finish resolving
+                        # within caps skips this file with a warning (see
+                        # corpus_rule_ids docstring), it must not brick admission.
+                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
+                        continue
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2801,7 +2862,7 @@ def _open_new_file(parent_fd: int, name: str):
 
 
 def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path],
-                    written: list[Path]) -> None:
+                    written: list[Path], create_parent: bool = True) -> None:
     """Create `dest` exclusively under a pinned parent fd and write `data`.
 
     `dest` joins `written` only after we created it and before writing, so a
@@ -2813,7 +2874,9 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
     # if recording it in `written` itself fails.
     _dirs_start = len(created_dirs)
     try:
-        parent_fd = _parent_dir_fd(dest.parent, created_dirs, root)
+        # F-113: create_parent=False gives direct callers missing-parent
+        # protection instead of silently recreating a removed tree.
+        parent_fd = _parent_dir_fd(dest.parent, created_dirs, root, create=create_parent)
     except BaseException:
         _rollback([], created_dirs[_dirs_start:], root)
         del created_dirs[_dirs_start:]
@@ -2848,7 +2911,8 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
 
 def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path],
                         replaced: list[bool] | None = None,
-                        expected: tuple[bool, bytes | None] | None = None) -> None:
+                        expected: tuple[bool, bytes | None] | None = None,
+                        create_parent: bool = True) -> None:
     """Write `path` via a same-directory temp file + replace, under a pinned fd.
 
     A failure partway leaves the previous file intact (the temp is dropped);
@@ -2861,7 +2925,12 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
     completed write that rollback must undo, not inferred from a clean
     return that such a failure would prevent.
     """
-    parent_fd = _parent_dir_fd(path.parent, created_dirs, root)
+    # F-113: a caller-supplied snapshot (expected) proves the parent
+    # existed when taken; a parent removed since must refuse
+    # (_ParentMissing), never be silently recreated by this write --
+    # this also covers direct callers bypassing admit_author's snapshot.
+    parent_fd = _parent_dir_fd(path.parent, created_dirs, root,
+                               create=create_parent and expected is None)
     tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
 
     def _dest_info():
@@ -3098,6 +3167,8 @@ def _safe_unlink(path: Path, root: Path | None = None) -> bool:
     """
     try:
         parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
+    except _ParentMissing:
+        return True  # F-113: parent gone => the file is gone; unlink succeeded-by-absence
     except (Refused, OSError) as exc:
         print(f"warning: could not remove {path} ({exc})")
         return False
@@ -3140,6 +3211,8 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
             continue  # F-106: never rmdir through a symlinked intel/deploy
         try:
             parent_fd = _parent_dir_fd(directory.parent, [], root, create=False)
+        except _ParentMissing:
+            continue  # F-113: parent (hence this dir under it) already gone
         except (Refused, OSError) as exc:
             print(f"warning: could not remove directory {directory} ({exc})")
             continue
@@ -3561,17 +3634,17 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     # exactly as before instead of breaking the report.
     def _count(entry: dict, field: str) -> Any:
         value = entry.get(field, 0)
-        # F-110: a present non-numeric (incl. bool) count is a producer
-        # bug: refuse loudly instead of silently rendering 0. A missing
-        # field keeps the legacy 0 default.
+        # F-112: degrade, never refuse, on legacy counts: missing,
+        # bool or non-numeric (e.g. true_positive='0', alerts=true)
+        # renders 0, as existing producers have always been read.
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise Refused(f"cluster {field} must be a number, got: {value!r}")
+            return 0
         return value
 
     def _over_threshold(entry: dict) -> bool:
         false_positive = entry.get("false_positive")
         if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
-            raise Refused(f"cluster false_positive must be a number, got: {false_positive!r}")
+            return False  # F-112: legacy non-numeric/bool/missing never qualifies
         # F-101: threshold is guaranteed finite above; non-finite counts
         # use legacy >= semantics directly (nan>=x False, +inf>=x True,
         # -inf>=x False) and never reach Fraction(), which raises on them.
@@ -3583,9 +3656,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     skipped = 0
     for entry in clusters:
         if not isinstance(entry, dict):
-            # F-110: malformed entries refuse instead of silently altering
-            # the report contract with only a footer count.
-            raise Refused(f"cluster entry must be an object, got: {str(entry)[:80]!r}")
+            skipped += 1  # F-112: legacy non-dict entries degrade (skipped), not refused
+            continue
         rows.append(entry)
     eligible = {c["rule_id"] for c in rows
                 if isinstance(c.get("rule_id"), str) and _over_threshold(c)}
@@ -3616,9 +3688,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         if value is None:
             return "None"
         if not isinstance(value, str):
-            # F-110: refuse instead of silently rendering empty (legacy
-            # rendering was str(rule_id)); producer bugs must surface.
-            raise Refused(f"cluster rule_id must be a string, got: {str(value)[:80]!r}")
+            return ""  # F-112: legacy numeric/other rule_id renders empty, not refused
         return clean(value).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
 
     lines += [
