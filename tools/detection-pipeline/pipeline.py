@@ -318,9 +318,10 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
             for alternative in arg[1]:
                 if _sequence_is_catastrophic(alternative):
                     return True
-        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
-            if _sequence_is_catastrophic(_wrapped_subpattern(arg)):
-                return True
+        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP) and _sequence_is_catastrophic(
+            _wrapped_subpattern(arg)
+        ):
+            return True
     return False
 
 
