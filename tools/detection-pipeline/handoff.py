@@ -237,7 +237,10 @@ class _UniqueKeyLoader(_BoundedLoader):
                         # anchor, may be recursive; never construct them here.
                         raise Refused(
                             f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
-                    key = self.construct_object(key_node, deep=True)
+                    try:
+                        key = self.construct_object(key_node, deep=True)
+                    except yaml.YAMLError as exc:
+                        raise Refused(f"draft rule is not valid YAML ({exc})") from exc
                     try:
                         if key in seen:
                             raise Refused(f"duplicate YAML key {key!r}")
@@ -288,6 +291,8 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         return loader.get_single_data()
     except Refused:
         raise
+    except MemoryError:
+        raise  # do not mask OOM (or allocate more) by converting it to Refused
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
@@ -320,8 +325,55 @@ _PARTIAL_UUID = (
     rb"[0-9a-f]{1,8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}"
     rb"(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?"
 )
-_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_UUID, re.I)
+_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_UUID + rb"\s*", re.I)
+_PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
+
+
+def _block_span_end(text: bytes, start: int, indent: int) -> int:
+    pos = start
+    while pos < len(text):
+        line_end = text.find(b"\n", pos)
+        if line_end < 0:
+            line_end = len(text)
+        line = text[pos:line_end]
+        if line.strip() and len(line) - len(line.lstrip(b" ")) <= indent:
+            break
+        pos = line_end + 1
+    return pos
+
+
+def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes:
+    """Bytes of the anchored value only (F-74), not a fixed 512-byte window.
+
+    A same-line scalar/flow value ends at a flow delimiter or comment; a
+    block scalar or a value on following indented lines runs to the first
+    dedented line, however far away. Searching one fixed window after `&a`
+    both borrowed a neighbouring field's UUID and missed a definition more
+    than 512 bytes past the anchor token.
+    """
+    line_start = text.rfind(b"\n", 0, anchor_start) + 1
+    anchor_line = text[line_start:anchor_start]
+    indent = len(anchor_line) - len(anchor_line.lstrip(b" "))
+    rest = text[anchor_end:]
+    newline = rest.find(b"\n")
+    first = rest if newline < 0 else rest[:newline]
+    if first.lstrip(b" \t")[:1] in (b">", b"|"):
+        if newline < 0:
+            return b""
+        start = anchor_end + newline + 1
+        return text[start:_block_span_end(text, start, indent)]
+    if first.strip():
+        end = len(first)
+        for delim in (b",", b"}", b"]", b" #"):
+            idx = first.find(delim)
+            if idx >= 0:
+                end = min(end, idx)
+        return first[:end]
+    if newline >= 0:
+        start = anchor_end + newline + 1
+        return text[start:_block_span_end(text, start, indent)]
+    return b""
 
 
 def _scan_corpus_ids(text: bytes) -> set[str]:
@@ -329,11 +381,31 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
     for m in _CORPUS_ALIAS_RE.finditer(text):
         for anchor in re.finditer(rb"&" + re.escape(m.group(1)) + rb"(?![0-9A-Za-z_-])", text):
-            uuid_match = _UUID_RE.search(text[anchor.end():anchor.end() + 512])
+            uuid_match = _UUID_RE.search(_anchor_value_span(text, anchor.start(), anchor.end()))
             if uuid_match:
                 ids.add(uuid_match.group(1).decode("ascii").lower())
                 break
     return ids
+
+
+def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
+    """True if `suffix` is only filler, or filler ending in a partial UUID.
+
+    A comment is filler (`#...` to end of line) and the UUID may sit on
+    the next line or be followed by the chunk-ending newline, so besides
+    the whole-suffix fullmatch, split a trailing partial UUID off and
+    require everything before it to be filler (F-73).
+    """
+    if _FILLER_ONLY_RE.fullmatch(suffix) or _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix):
+        return True
+    if _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix.rstrip(b" \t\r\n")):
+        return True
+    m = _PARTIAL_END_RE.search(suffix)
+    if m:
+        prefix = suffix[:m.start()]
+        if _FILLER_ONLY_RE.fullmatch(prefix):
+            return True
+    return False
 
 
 def _next_overlap(buffer: bytes) -> bytes:
@@ -343,17 +415,19 @@ def _next_overlap(buffer: bytes) -> bytes:
     a partial UUID cut by this boundary -- so a UUID after a >256-byte
     gap straddling a chunk boundary still has its `id:` prefix. Retention
     is capped at MAX_CORPUS_RULE_BYTES."""
-    start = max(0, len(buffer) - _SCAN_OVERLAP)
+    tail = max(0, len(buffer) - _SCAN_OVERLAP)
+    start = tail
     floor = max(0, len(buffer) - MAX_CORPUS_RULE_BYTES)
-    for m in _CORPUS_ID_PREFIX_RE.finditer(buffer):
-        if m.start() >= start or m.start() < floor:
+    # The retained prefix is the last qualifying `id:` (later matches
+    # overwrote earlier ones), so scan candidates backwards and stop at
+    # the first that qualifies instead of fitting every suffix (F-78).
+    for m in reversed(list(_CORPUS_ID_PREFIX_RE.finditer(buffer))):
+        if m.start() >= tail or m.start() < floor:
             continue
         suffix = buffer[m.end():]
-        if not _UUID_RE.search(suffix) and (
-            _FILLER_ONLY_RE.fullmatch(suffix)
-            or _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix)
-        ):
+        if not _UUID_RE.search(suffix) and _suffix_is_filler_or_partial(suffix):
             start = m.start()
+            break
     return buffer[start:]
 
 
@@ -393,8 +467,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         chunk = handle.read(64 * 1024)
                         if not chunk:
                             break
-                        ids.update(_scan_corpus_ids(overlap + chunk))
-                        overlap = _next_overlap(overlap + chunk)
+                        buffer = overlap + chunk
+                        ids.update(_scan_corpus_ids(buffer))
+                        overlap = _next_overlap(buffer)
             except OSError as exc:
                 raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
                               "cannot verify rule-id uniqueness") from exc
@@ -456,7 +531,14 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if size > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
+    try:
+        raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        # ValueError covers UnicodeDecodeError from git()'s text decoding
+        # of a non-UTF-8 blob, which previously escaped as a traceback (F-82).
+        raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
+    if len(raw) > MAX_BINDINGS_BYTES:
+        raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
     try:
         doc = json.loads(raw)
     except ValueError as exc:
@@ -515,9 +597,13 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     # symlinked root matches, since stat follows it to its target here too.
     expected_anchor = None
     if root is not None:
-        with contextlib.suppress(OSError):
+        # Fail closed: an unpinned anchor open (stat failed, open raced a
+        # swap) must not proceed (F-75); a missing root refuses here too.
+        try:
             info = os.stat(anchor)
-            expected_anchor = (info.st_dev, info.st_ino)
+        except OSError as exc:
+            raise Refused(f"{anchor.name or anchor}: could not stat parent directory ({exc})") from exc
+        expected_anchor = (info.st_dev, info.st_ino)
     try:
         current = os.open(anchor, anchor_flags)
     except OSError as exc:
@@ -638,7 +724,10 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
     """Write `path` via a same-directory temp file + replace, under a pinned fd.
 
     A failure partway leaves the previous file intact (the temp is dropped);
-    the destination itself must not be a symlink. On a completed replace,
+    the destination itself must not be a symlink. The check-to-replace race
+    cannot redirect the write: rename replaces a swapped symlink/hardlink
+    directory entry itself rather than following it to its target (F-76).
+    On a completed replace,
     `replaced` (when given) gains True immediately -- before the finally
     clause's close -- so a post-replace failure is still recorded as a
     completed write that rollback must undo, not inferred from a clean
@@ -862,15 +951,25 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
         if bindings_replaced:
             bindings_written = True
         if bindings_written:
-            try:
+            def _restore_bindings() -> bool:
                 if bindings_existed and original_bindings is not None:
-                    _atomic_write_bytes(bindings_path, original_bindings, repo, [])
-                elif not bindings_existed:
-                    _safe_unlink(bindings_path, repo)
-                else:  # existed but no snapshot: never delete a pre-existing file
-                    print(f"warning: could not restore {BINDINGS} (original unreadable)")
-            except Exception as exc:  # atomic restore leaves the old file intact on failure
-                print(f"warning: could not restore {BINDINGS} ({exc})")
+                    _atomic_write_bytes(bindings_path, original_bindings, repo, created_dirs)
+                    return True
+                if not bindings_existed:
+                    return _safe_unlink(bindings_path, repo)
+                print(f"warning: could not restore {BINDINGS} (original unreadable)")
+                return False
+
+            restored = False
+            for _attempt in range(2):  # one retry: a transient restore failure must not leave the new bindings (F-80)
+                try:
+                    restored = _restore_bindings()
+                except Exception as exc:
+                    print(f"warning: could not restore {BINDINGS} ({exc})")
+                if restored:
+                    break
+            if not restored and not bindings_existed:
+                written.append(bindings_path)  # _rollback retries the unlink below
         _rollback(written, created_dirs, repo)
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
@@ -954,6 +1053,8 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     `items_path` is the fetch job's own output (the workflow checks its digest);
     `drops_path` is the model's.
     """
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+        raise Refused(f"date must be YYYY-MM-DD, got: {today!r}")
     known = {str(item["id"]): item for item in json.loads(items_path.read_text())}
     payload = untrusted_json(drops_path, drops_path.parent)
     drops = payload.get("drops") if isinstance(payload, dict) else None
@@ -1063,8 +1164,14 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| Rule | Alerts | False-positive | True-positive |",
         "| --- | --- | --- | --- |",
     ]
+    def _rule_cell(entry: dict) -> str:
+        # A rule_id is table/code-span content: collapse whitespace and
+        # escape backtick/pipe so it cannot break the row or inject
+        # markdown, for string and non-string/missing values alike (F-77).
+        return clean(str(entry.get("rule_id"))).replace("`", "'").replace("|", "\\|")
+
     lines += [
-        f"| `{c.get('rule_id')}` | {_count(c, 'alerts')} | {_count(c, 'false_positive')} | {_count(c, 'true_positive')} |"
+        f"| `{_rule_cell(c)}` | {_count(c, 'alerts')} | {_count(c, 'false_positive')} | {_count(c, 'true_positive')} |"
         for c in rows
     ]
     if proposals:
@@ -1076,7 +1183,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         ]
         for p in proposals:
             lines += [
-                f"### `{p['rule_id']}`", "",
+                f"### `{p['rule_id'].replace(chr(96), chr(39))}`", "",
                 f"- Mechanism: {p['mechanism']}",
                 f"- Proposed change: {p['change']}",
                 f"- Blinding risk: {p['risk']}", "",

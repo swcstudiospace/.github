@@ -80,17 +80,18 @@ def _partial_open(needle):
     import unittest.mock as mock
 
     real_open, real_fdopen = os.open, os.fdopen
-    pending = {"partial": False}
+    pending: dict[int, bool] = {}
 
     def flaky_open(path_arg, flags, mode=0o777, *args, **kwargs):
         fd = real_open(path_arg, flags, mode, *args, **kwargs)
-        pending["partial"] = bool(flags & os.O_CREAT) and needle in str(path_arg)
+        # Key by fd (F-84): an unrelated O_CREAT open without fdopen must
+        # not leak its verdict onto the next fdopen of another handle.
+        pending[fd] = bool(flags & os.O_CREAT) and needle in str(path_arg)
         return fd
 
     def flaky_fdopen(fd, mode="r", *args, **kwargs):
         handle = real_fdopen(fd, mode, *args, **kwargs)
-        if pending["partial"] and "w" in mode:
-            pending["partial"] = False
+        if pending.pop(fd, False) and "w" in mode:
             return _PartialWriteHandle(handle)
         return handle
 
@@ -493,6 +494,83 @@ class AuthorTests(Case):
         self.assertEqual(code, 1, out)
         self.assertNotIn("could not remove directory", out)
         self.assertFalse((self.repo / "deploy").exists())
+
+    def test_next_overlap_retains_id_after_comment_and_partial_uuid(self):
+        # F-73: comment filler + newline + partial UUID at the boundary,
+        # and a partial followed by the boundary newline.
+        for suffix in (b" # " + b"x" * 300 + b"\n" + RULE_ID[:10].encode(),
+                       b" " * 300 + RULE_ID[:10].encode() + b"\n"):
+            buffer = b"id:" + suffix
+            overlap = H._next_overlap(buffer)
+            self.assertTrue(overlap.startswith(b"id:"), overlap[:20])
+
+    def test_corpus_alias_scan_uses_only_the_anchored_value(self):
+        # F-74: a neighbouring field's UUID is not the aliased id, and a
+        # block-scalar definition >512 bytes past the anchor is found.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a foo\nother: {RULE_ID}\nid: *a\n".encode()), set())
+        long_block = ("x: &a |\n  " + "x" * 600 + "\n  " + RULE_ID + "\nid: *a\n").encode()
+        self.assertEqual(H._scan_corpus_ids(long_block), {RULE_ID})
+
+    def test_bad_scalar_key_and_shadow_binding_decode_become_refused(self):
+        # F-79/F-82: local Refused, not raw YAMLError/UnicodeDecodeError.
+        import unittest.mock as mock
+        loader = H._UniqueKeyLoader('? !!binary "!!!"\n: v\n')
+        try:
+            node = loader.get_single_node()
+            with self.assertRaises(H.Refused):
+                loader._check_tree(node)
+        finally:
+            loader.dispose()
+        def fake_git(repo, *args):
+            if "cat-file" in args:
+                return "10"
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        with mock.patch.object(H, "git", fake_git):
+            with self.assertRaises(H.Refused):
+                H.with_shadow_binding(self.repo, RULE_ID)
+
+    def test_bindings_restore_is_retried_once(self):
+        # F-80: require_exact_changes fails (ignored tests/), the first
+        # restore replace fails, the retry restores the original.
+        import os
+        import unittest.mock as mock
+        self.write("work/.gitignore", "tests/\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "ignore tests")
+        real_replace = os.replace
+        calls = []
+        def flaky(src, dst, *args, **kwargs):
+            if str(dst) == "bindings.json":
+                calls.append(1)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+            return real_replace(src, dst, *args, **kwargs)
+        original = (self.repo / "deploy/bindings.json").read_bytes()
+        with mock.patch.object(os, "replace", flaky):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.changed(), [])
+        self.assertEqual((self.repo / "deploy/bindings.json").read_bytes(), original)
+
+    def test_parent_dir_fd_refuses_when_anchor_stat_fails_and_load_yaml_memoryerror_propagates(self):
+        # F-75/F-83.
+        import os
+        import unittest.mock as mock
+        real_stat = os.stat
+        anchor = str(self.repo)
+        def bad_stat(path, *args, **kwargs):
+            if str(path) == anchor:
+                raise OSError("no stat")
+            return real_stat(path, *args, **kwargs)
+        with mock.patch.object(os, "stat", bad_stat):
+            with self.assertRaises(H.Refused):
+                H._parent_dir_fd(self.repo, [], self.repo)
+        class OomLoader(H.yaml.SafeLoader):
+            def get_single_data(self):
+                raise MemoryError("oom")
+        with self.assertRaises(MemoryError):
+            H._load_yaml(b"a: 1", OomLoader, "draft rule")
 
     def test_huge_int_cluster_counts_format_through(self):
         # F-70: counts above int64 / huge thresholds degrade by formatting
@@ -925,6 +1003,15 @@ class IntakeTests(Case):
     def test_a_bad_drop_after_a_good_one_files_neither(self):
         self.assertRefused({"drops": [self.drop(), self.drop(id="CVE-1999-9999")]}, "is not a fetched item")
 
+    def test_admit_intake_refuses_a_traversing_date(self):
+        # F-81: the date is validated in admit_intake itself, not only CLI.
+        self.write("items/new-items.json", self.ITEMS)
+        self.write("drops/drops.json", {"drops": [self.drop()]})
+        with self.assertRaises(H.Refused):
+            H.admit_intake(self.tmp / "items/new-items.json", self.tmp / "drops/drops.json",
+                           self.repo, "../evil")
+        self.assertEqual(self.changed(), [])
+
     def test_refuses_a_symlinked_drop_destination(self):
         outside = self.write("outside.json", {"id": "untouched"})
         dest = self.repo / "intel" / "2026-12-20-cve-2026-0001.json"
@@ -1012,6 +1099,16 @@ class TuneTests(Case):
         self.assertIn("| `y` | 5.0 | 0 | 0 |", body)
         self.assertIn("| `z` | 5 | 4 | 0 |", body)
         self.assertNotIn("junk", body)
+
+    def test_rule_id_cannot_break_the_markdown_table(self):
+        # F-77: pipe/backtick/newline in a (non-string) rule_id is escaped.
+        self.write("clusters/clusters.json", {"clusters": [
+            {"rule_id": "x|y\n`z`", "alerts": 1, "false_positive": 0},
+            {"alerts": 2, "false_positive": 0}]})
+        body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+        self.assertIn("x\\|y 'z'", body)
+        self.assertIn("| `None` | 2 | 0 | 0 |", body)
+        self.assertEqual(body.count("\n| `"), 2)
 
     def test_non_finite_cluster_counts_format_through(self):
         # F-70: non-finite sentinels from existing producers format
