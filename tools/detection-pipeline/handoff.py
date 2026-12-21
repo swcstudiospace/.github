@@ -175,9 +175,11 @@ class _BoundedLoader(yaml.SafeLoader):
                 raise Refused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
-            # F-124: exact count only -- the former count+len(stack)+pending
-            # lookahead double-counted nodes already queued, refusing
-            # legitimate documents near (but under) the cap.
+            # F-124/F-135: exact count only, and record every distinct node
+            # counted here so a nested construct_mapping/_check_tree for a
+            # subtree of this root does not recount it as a fresh root (the
+            # cap stays per-document, not per-subtree-call).
+            self._expanded_checked_roots[id(node)] = node
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     stack.append(key_node)
@@ -313,7 +315,11 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         size = len(source.encode("utf-8")) if isinstance(source, str) else len(source)
         if limit is not None and size > limit:
             raise Refused(f"{what}: larger than {limit} bytes")
-        loader = loader_cls(source)
+        # F-137: allocate first, then __init__ inside the try, so a loader
+        # whose __init__ raises (e.g. MemoryError) is still disposable in
+        # the finally instead of leaking a partially-built stream holder.
+        loader = object.__new__(loader_cls)
+        loader_cls.__init__(loader, source)
         return loader.get_single_data()
     except Refused:
         raise
@@ -411,6 +417,46 @@ def _in_flow_prefix(prefix: bytes) -> bool:
     return depth > 0
 
 
+def _flow_depth_before(text: bytes, pos: int) -> int:
+    """Unclosed `[`/`{` depth before `pos` across lines (F-139).
+
+    `_in_flow_prefix` sees only the anchor's own line; a flow collection
+    opened on a previous line (`x: [\\n  &a >`) makes a lone `>` a plain
+    scalar, not a block header. Only consulted for that block-header
+    candidate, so the prefix scan is not paid for every anchor.
+    """
+    depth = 0
+    i = 0
+    while i < pos:
+        ch = text[i:i + 1]
+        if ch in (b"'", b'"'):
+            quote = ch
+            i += 1
+            while i < pos:
+                c = text[i:i + 1]
+                if quote == b'"' and c == b"\\" and i + 1 < pos:
+                    i += 2
+                    continue
+                if c == quote:
+                    if quote == b"'" and text[i + 1:i + 2] == b"'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == b"#":
+            newline = text.find(b"\n", i, pos)
+            i = pos if newline < 0 else newline + 1
+            continue
+        if ch in (b"[", b"{"):
+            depth += 1
+        elif ch in (b"]", b"}"):
+            depth -= 1
+        i += 1
+    return depth
+
+
 def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
     """End of an indentless block sequence anchored on the previous line:
     `- item` lines may sit at the key's own indent (F-115), but a
@@ -454,7 +500,7 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
     # e.g. `&a >foo`, is a same-line value, not a block scalar (F-89).
     # Inside a flow collection a lone >/| is a plain scalar, not a block
     # header, so following lines must not be borrowed (F-115).
-    if not _in_flow_prefix(anchor_line) and \
+    if not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) <= 0 and \
             re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
         if newline < 0:
             return anchor_end, anchor_end
@@ -464,6 +510,7 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
         # End at a flow delimiter/comment outside any quoted scalar, so a
         # comma/brace inside quotes does not truncate a borrowed UUID in.
         end = len(first)
+        depth = 0  # F-138: commas/closers inside nested flow do not end the span
         i = 0
         while i < len(first):
             ch = first[i:i + 1]
@@ -483,7 +530,14 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
                         break
                     i += 1
                 continue
-            if ch in (b",", b"}", b"]"):
+            if ch in (b"[", b"{"):
+                depth += 1
+            elif ch in (b"]", b"}"):
+                if depth == 0:
+                    end = i
+                    break
+                depth -= 1
+            elif ch == b"," and depth == 0:
                 end = i
                 break
             if ch == b" " and first[i:i + 2] == b" #":
@@ -584,12 +638,14 @@ def _next_overlap(buffer: bytes) -> bytes:
     # end (block scalar / following-line value split across chunks), so the
     # next chunk rescans the whole span instead of only continuation lines
     # with no `&anchor` token to attach them to. Earliest such anchor wins.
+    # F-134: retain only the *latest* anchor whose span reaches the buffer
+    # end (an earlier unrelated/resolved anchor needlessly forces up to
+    # MAX bytes of overlap -- rescanned every 64KiB chunk -- for each chunk).
     for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buffer):
         if am.start() >= start or len(buffer) - am.start() > MAX_CORPUS_RULE_BYTES + 1:
             continue
         if _anchor_value_span_range(buffer, am.start(), am.end())[1] >= len(buffer):
             start = am.start()
-            break
     return buffer[start:]
 
 
@@ -660,6 +716,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
+                    # F-134: a file that shrank mid-scan truncates the scan
+                    # silently -- fail closed instead of admitting on a
+                    # partial corpus view. (Growth is bounded by size_at_open.)
+                    if size_at_open is not None and read_total < size_at_open:
+                        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                      "cannot verify rule-id uniqueness")
                     def _resolve_chunked(name: bytes, seen: frozenset[bytes]) -> str | None:
                         if name in anchor_uuids:
                             return anchor_uuids[name]
@@ -955,10 +1017,25 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
     partial write is rolled back while a winner's pre-existing file (open
     raises FileExistsError) is never recorded -- and thus never unlinked.
     """
-    parent_fd = _parent_dir_fd(dest.parent, created_dirs, root)
+    # F-140/F-142: undo dirs made by a failed _parent_dir_fd here (direct
+    # callers have no admit_* rollback), and never leak the created file/fd
+    # if recording it in `written` itself fails.
+    _dirs_start = len(created_dirs)
+    try:
+        parent_fd = _parent_dir_fd(dest.parent, created_dirs, root)
+    except BaseException:
+        _rollback([], created_dirs[_dirs_start:], root)
+        del created_dirs[_dirs_start:]
+        raise
     try:
         handle = _open_new_file(parent_fd, dest.name)
-        written.append(dest)
+        try:
+            written.append(dest)
+        except BaseException:
+            handle.close()
+            with contextlib.suppress(OSError):
+                os.unlink(dest.name, dir_fd=parent_fd)
+            raise
         with handle:
             # F-119: write-all loop (a partial write must not silently
             # truncate) plus flush/fsync before close, like the atomic path.
@@ -1078,9 +1155,26 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                         os.close(cur_fd)
                 if cur != want:
                     raise Refused(f"{path.name}: changed concurrently")
-        os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        # F-141/F-142: re-verify dest identity immediately before replace
+        # (narrows, cannot eliminate, the check-to-replace TOCTOU window),
+        # and pre-record the slot so setting it after replace allocates
+        # nothing and cannot fail like append-after-replace could.
+        _pre = _dest_info()
+        if (_pre is None) != (second_info is None) or (
+                _pre is not None and (_pre.st_dev, _pre.st_ino) != (second_info.st_dev, second_info.st_ino)):
+            raise Refused(f"{path.name}: changed concurrently")
+        _slot = None
         if replaced is not None:
-            replaced.append(True)
+            _slot = len(replaced)
+            replaced.append(False)
+        try:
+            os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except BaseException:
+            if _slot is not None:
+                del replaced[_slot]
+            raise
+        if _slot is not None:
+            replaced[_slot] = True
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name, dir_fd=parent_fd)
@@ -1309,10 +1403,13 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                     print(f"warning: could not restore {BINDINGS} ({exc})")
                 if restored:
                     break
-            if not restored:
-                # _rollback retries the unlink so the new bindings are not
-                # silently left in place as a partial admission (F-97).
+            if not restored and not bindings_existed:
+                # F-144: only unlink-to-remove when bindings were originally
+                # absent; deleting a pre-existing bindings file would lose
+                # the original content -- leave the new file visible instead.
                 written.append(bindings_path)
+            elif not restored:
+                print(f"warning: could not restore {BINDINGS}; leaving the new bindings file in place")
         _rollback(written, created_dirs, repo)
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
@@ -1558,6 +1655,10 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             ]
     elif eligible:
         lines += ["", f"{len(eligible)} rule(s) crossed the false-positive threshold; no usable proposal was drafted."]
+    elif any(_over_threshold(c) for c in rows):
+        # F-146: a threshold-crossing row with a non-string rule_id is not
+        # eligible for a proposal, but must not read as "no rule crossed".
+        lines += ["", "A rule crossed the false-positive threshold but has no usable (string) rule_id."]
     else:
         lines += ["", "No rule crossed the false-positive threshold this cycle."]
     if data.get("truncated"):
