@@ -272,18 +272,18 @@ class InboxPrivacyTests(TmpCase):
     def mode(self, path):
         return stat.S_IMODE(path.stat().st_mode)
 
-    def test_inbox_and_lock_are_created_for_their_owner_only(self):
+    def test_inbox_and_lock_are_created_at_the_shared_state_mode(self):
         inbox.append_events(self.inbox, [stamped("a", 1)], now=NOW)
-        self.assertEqual((self.mode(self.inbox), self.mode(self.lock)), (0o600, 0o600))
+        self.assertEqual((self.mode(self.inbox), self.mode(self.lock)), (0o660, 0o660))
 
     def test_world_readable_inbox_is_tightened_by_an_append_and_by_a_trim(self):
         self.inbox.write_text(json.dumps(stamped("old", 500)) + "\n")
         self.inbox.chmod(0o644)
         inbox.append_events(self.inbox, [stamped("a", 1)], retain_hours=1000, now=NOW)  # plain append
-        self.assertEqual(self.mode(self.inbox), 0o600)
+        self.assertEqual(self.mode(self.inbox), 0o660)
         self.inbox.chmod(0o644)
         self.assertEqual(inbox.append_events(self.inbox, [], now=NOW), (0, 1))  # trims "old": a rewrite
-        self.assertEqual(self.mode(self.inbox), 0o600)
+        self.assertEqual(self.mode(self.inbox), 0o660)
 
     def test_symlink_at_the_lock_or_inbox_path_is_refused_and_its_target_left_alone(self):
         target = self.dir / "elsewhere"

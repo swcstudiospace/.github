@@ -4,10 +4,12 @@ After=detections-canary.service
 
 [Service]
 Type=oneshot
-# GH_TOKEN: a token that can write issues (Issues: read and write, Metadata: read)
-# on the repository named by --publish-repo, and nothing else.
-# Put it in this file as `GH_TOKEN=...`, mode 0600 root; never in the unit.
-EnvironmentFile=/etc/detections-evaluator/soak-report.env
+# Optional GH_TOKEN file (Issues: read and write on --publish-repo, nothing else).
+# When absent, root's stored `gh` login is used. Never put the token in the unit.
+EnvironmentFile=-/etc/detections-evaluator/soak-report.env
+# gh reads its login under the invoking user's home, and systemd sets no HOME
+# for a unit without User=.
+Environment=HOME=/root
 ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/soak_report.py --corpus /opt/detections --inbox /var/lib/detections-evaluator/events.jsonl --verdicts /var/lib/detections-evaluator/verdicts.jsonl --deadman-history /var/lib/detections-evaluator/deadman-history.jsonl --out /var/lib/detections-evaluator/soak-report.json --publish-repo swcstudiospace/detections
 TimeoutStartSec=300
 NoNewPrivileges=yes
