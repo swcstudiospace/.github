@@ -1502,6 +1502,58 @@ class AuthorTests(Case):
                 H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
 
+    def test_round2_f94_f95_f96_f97_f98_f99(self):
+        import unittest.mock as mock
+        # F-94/F-97: non-oversized file, seek and fstat both fail -> refuse
+        # instead of parsing a possibly truncated prefix.
+        _data = f"id: {RULE_ID}\n".encode()
+        class _NoSeekSmall:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def seek(self, *a, **k): raise OSError("no seek")
+            def fileno(self): raise OSError("no fileno")
+            def read(self, size=-1): return _data if size is None or size < 0 else _data[:size]
+        with mock.patch.object(Path, "open", lambda self, *a, **k: _NoSeekSmall()):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
+        # F-95: flattened-pair charge is cumulative across walks on one loader.
+        _doc = "b: &b {k0: 1, k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1}\n" + \
+               "a: &a {" + ", ".join(["<<: *b"] * 15) + "}\n"
+        _bl = H._BoundedLoader(_doc)
+        try:
+            _root = _bl.get_single_node()
+            _a = _root.value[1][1]
+            _before = _bl._flat_pairs_used
+            _bl._expanded_walk(_a, 10_000)
+            self.assertGreaterEqual(_bl._flat_pairs_used - _before, 150)
+            _bl._flat_pairs_used = H.MAX_ALIAS_ENCOUNTERS - 100
+            with self.assertRaises(H.Refused):
+                _bl._expanded_walk(_a, 10_000)
+        finally:
+            _bl.dispose()
+        # F-96: a subtree built during a failed super() is evicted from
+        # constructed_objects, so its retry is re-charged, not free.
+        _ul = H._UniqueKeyLoader('good: &g [1, 2, 3]\nbad: !!binary "!!!"\n')
+        try:
+            _uroot = _ul.get_single_node()
+            _good = _uroot.value[0][1]
+            with self.assertRaises(Exception):
+                _ul.construct_object(_uroot, deep=True)
+            self.assertNotIn(_good, _ul.constructed_objects)
+            _used = _ul._expanded_budget_used
+            _ul.construct_object(_good, deep=True)
+            self.assertGreater(_ul._expanded_budget_used, _used)
+        finally:
+            _ul.dispose()
+        # F-98: many harmless id: lines on distinct lines still scan fine
+        # under the cumulative folded-work budget.
+        self.assertEqual(H._scan_corpus_ids(b"id: x\n" * 5000), set())
+        # F-99: anchors whose span scan walks a long following block but
+        # returns a short span are charged for the scanned extent.
+        _buf = b"x: [" + b" ".join(b"&a%d >" % i for i in range(300)) + b"]\n  " + b"y" * 4000 + b"\n"
+        with self.assertRaises(H.Refused):
+            H._next_overlap(_buf)
+
     def test_round7_redefined_anchor_alias_depth_oversized_growth_and_bindings(self):
         import unittest.mock as mock
         # F-91: every span of a redefined anchor contributes its UUID.

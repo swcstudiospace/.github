@@ -185,6 +185,8 @@ class _BoundedLoader(yaml.SafeLoader):
         self._expanded_checked_roots: dict[int, Any] = {}
         self._construct_depth = 0
         self._construction_pending: set[int] = set()
+        # Cumulative flattened merge pairs charged by disjoint roots (F-95).
+        self._flat_pairs_used = 0
 
     def _expanded_walk(self, root_node, budget: int):
         # Distinct-node DFS (F-116): PyYAML caches constructed objects per
@@ -200,7 +202,12 @@ class _BoundedLoader(yaml.SafeLoader):
         active: set[int] = set()
         encounters: dict[int, int] = {}
         flat_counts: dict[int, int] = {}
-        _flat_total = [0]
+        _flat_before = getattr(self, "_flat_pairs_used", 0)
+        _flat_ceiling = max(self._max_expanded_nodes * 20, MAX_ALIAS_ENCOUNTERS)
+        # F-95: cumulative across disjoint roots and scaled to the
+        # remaining distinct budget, not a fresh per-walk ceiling.
+        _flat_limit = min(_flat_ceiling, _flat_before + max(budget, 0) * 20)
+        _flat_total = [_flat_before]
         stack: list[tuple[Any, bool]] = [(root_node, False)]
 
         def _children(node) -> list[Any]:
@@ -236,8 +243,7 @@ class _BoundedLoader(yaml.SafeLoader):
                     # Charge each distinct mapping's flattened pair count
                     # (memoised per source, per-occurrence for merges)
                     # against a cumulative cap bounding total copy work.
-                    _flat_limit = max(self._max_expanded_nodes * 20,
-                                      MAX_ALIAS_ENCOUNTERS)
+                    _flat_cap = max(_flat_limit - _flat_total[0], 0)
                     _fcount = 0
                     for _k, _v in node.value:
                         if getattr(_k, "tag", None) == "tag:yaml.org,2002:merge":
@@ -246,14 +252,14 @@ class _BoundedLoader(yaml.SafeLoader):
                             elif isinstance(_v, yaml.SequenceNode):
                                 for _e in _v.value:
                                     _fcount += flat_counts.get(id(_e), 1) if isinstance(_e, yaml.MappingNode) else 1
-                                    if _fcount > _flat_limit:
+                                    if _fcount > _flat_cap:
                                         break
                             else:
                                 _fcount += 1
                         else:
                             _fcount += 1
-                        if _fcount > _flat_limit:
-                            _fcount = _flat_limit + 1
+                        if _fcount > _flat_cap:
+                            _fcount = _flat_cap + 1
                             break
                     flat_counts[nid] = _fcount
                     _flat_total[0] += _fcount
@@ -289,6 +295,7 @@ class _BoundedLoader(yaml.SafeLoader):
         # shared DAGs (30x shared subtree) whose encounter total passed
         # MAX_ALIAS_ENCOUNTERS while distinct stayed tiny. Distinct-node
         # budget above and recursive-alias refusal still bound the work.
+        self._flat_pairs_used = _flat_total[0]
         return distinct, pending
 
     def _check_expanded_size(self, root_node) -> None:
@@ -450,10 +457,15 @@ class _UniqueKeyLoader(_BoundedLoader):
                 stack.extend(node.value)
 
     def _budget_snapshot(self):
+        # F-96: snapshot constructed_objects too; PyYAML caches deferred
+        # subtrees during a failed super() call, and restoring only the
+        # budget would let a retry deliver that cached object for free.
         return (getattr(self, "_expanded_budget_used", 0),
                 set(getattr(self, "_construction_pending", set())),
                 set(getattr(self, "_expanded_checked_roots", {})),
-                set(getattr(self, "_checked_nodes", {})))
+                set(getattr(self, "_checked_nodes", {})),
+                getattr(self, "_flat_pairs_used", 0),
+                dict(getattr(self, "constructed_objects", {})))
 
     def _restore_after_failure(self, root_node, snapshot) -> None:
         # F-117: roll back only this call's budget charge and discard only
@@ -464,8 +476,14 @@ class _UniqueKeyLoader(_BoundedLoader):
         # F-96: also roll back checked-roots/visited entries this call
         # added -- budget restored but roots still marked would make a
         # retry of the subtree free, bypassing MAX_EXPANDED_NODES.
-        used, pending_before, roots_before, checked_before = snapshot
+        used, pending_before, roots_before, checked_before, flat_before, constructed_before = snapshot
         self._expanded_budget_used = used
+        self._flat_pairs_used = flat_before
+        _constructed = getattr(self, "constructed_objects", None)
+        if _constructed is not None:
+            for _k in [k for k in _constructed if k not in constructed_before]:
+                del _constructed[_k]
+            _constructed.update(constructed_before)
         _roots = getattr(self, "_expanded_checked_roots", None)
         if _roots is not None:
             for _nid in [n for n in _roots if n not in roots_before]:
@@ -1494,14 +1512,11 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                 raise _exc
         _nl_idx = bisect.bisect_left(_fold_nl, m.start())
         _ls = _fold_nl[_nl_idx - 1] + 1 if _nl_idx else 0
-        # F-88: charge folded work per distinct line containing an `id:`
-        # prefix, resetting on a new line. Charging across all matches
-        # bricked every admission for a legacy file with many harmless
-        # `id:` mentions on separate lines; scoping per line still
-        # bounds the many-prefixes-on-one-long-line quadratic (F-111).
-        if _ls != _fold_line:
-            _fold_line = _ls
-            _fold_work = 0
+        # F-98: folded work is cumulative across lines. Resetting per
+        # distinct line wiped even the one-time len(text) newline-index
+        # charge, so each line could spend up to the full budget anew
+        # (remainder + up to 2048 continuation bytes), summing to
+        # O(lines * budget) within the corpus cap.
         _kindent = _fold_indents.get(_ls)
         if _kindent is None:
             _kindent = 0
@@ -1872,7 +1887,23 @@ def _next_overlap(buffer: bytes) -> bytes:
         if am.start() >= start:
             continue
         _lo, _hi = _anchor_value_span_range(buffer, am.start(), am.end(), _adepths.get(am.start()))
-        _awork += _hi - _lo
+        # F-99: charge the scanned extent, not just the returned span:
+        # _anchor_value_span_range may walk following lines (continuation
+        # / block / blank-run scans) and then return a short span, e.g.
+        # a plain value discarded in flow context after the walk.
+        _scan_end = _hi
+        _nb = _nonblank_starts(buffer)
+        _nbi = bisect.bisect_left(_nb, _hi)
+        _aind = _line_indent(buffer[buffer.rfind(b"\n", 0, am.start()) + 1:am.start()])
+        while _nbi < len(_nb):
+            _ls2 = _nb[_nbi]
+            _le2 = buffer.find(b"\n", _ls2)
+            _le2 = len(buffer) if _le2 < 0 else _le2
+            _scan_end = max(_scan_end, _le2)
+            if _line_indent(buffer[_ls2:_le2]) <= _aind:
+                break
+            _nbi += 1
+        _awork += _scan_end - am.start()
         if _awork > max(len(buffer) * 8, 1024 * 1024):
             # F-119: fail closed like the other corpus caps; breaking
             # would never examine earlier encloser/floored anchors.
@@ -2077,6 +2108,27 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     if (_pnow.st_dev, _pnow.st_ino) != (_pdev, _pino) or stat.S_ISLNK(_pnow.st_mode):
                         raise Refused(f"corpus rule {path.name}: changed during scan; "
                                       "cannot verify rule-id uniqueness")
+                # F-94/F-97: with no size from seek or fstat, a short or
+                # empty read cannot be told from EOF, and the non-oversized
+                # path would parse a truncated prefix as a complete rule
+                # (hiding ids past the cut) -- fail closed like the
+                # oversized branch already did. Use `is not None`: size 0
+                # (empty file) is a known size, not a missing one.
+                if size_at_open is None and stat_at_open is not None:
+                    size_at_open = stat_at_open[2]
+                if size_at_open is None:
+                    raise Refused(f"corpus rule {path.name}: cannot stat during scan; "
+                                  "cannot verify rule-id uniqueness")
+                if _mode_at_open is not None and stat.S_ISREG(_mode_at_open):
+                    # Verified regular: O_NONBLOCK (only against a FIFO
+                    # swap at open) can make reads return spuriously
+                    # short/empty on slow filesystems; clear it so reads
+                    # run to real EOF.
+                    with contextlib.suppress(Exception):
+                        import fcntl
+                        _fd = handle.fileno()
+                        _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
+                        fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
 
                 def _stat_now():
                     try:
@@ -2177,7 +2229,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     anchor_uuids: dict[bytes, set[str]] = {}
                     anchor_aliases: dict[bytes, list[bytes]] = {}
                     _collect_work = [0]
-                    _collect_budget = max(size_at_open or len(text), MAX_CORPUS_RULE_BYTES) * 20
+                    _collect_budget = max(size_at_open if size_at_open is not None else len(text), MAX_CORPUS_RULE_BYTES) * 20
                     # F-93: no incomplete-scan flag is needed -- _collect
                     # raises on budget excess and _try_collect/_scan_failed
                     # skip this oversized file (F-92); an incomplete graph
@@ -2252,7 +2304,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         read_total += len(chunk)
                         buffer = overlap + chunk
                         scanned_total += len(buffer) * 4  # F-119: see above
-                        if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
+                        if scanned_total > max(size_at_open if size_at_open is not None else read_total, MAX_CORPUS_RULE_BYTES) * 20:
                             _scan_failed_warn(Refused(
                                 f"corpus rule {path.name}: scan exceeds the CPU budget"))
                             break
