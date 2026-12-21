@@ -513,6 +513,31 @@ def _block_span_end(text: bytes, start: int, indent: int) -> int:
     return pos
 
 
+def _following_value_span_end(text: bytes, start: int, indent: int) -> int:
+    # Like _block_span_end, but comment-only separator lines do not end
+    # the span (F-120): a value on following indented lines may sit after
+    # a comment at (or below) the anchor indent.
+    pos = start
+    while pos < len(text):
+        line_end = text.find(b"\n", pos)
+        if line_end < 0:
+            line_end = len(text)
+        line = text[pos:line_end]
+        stripped = line.strip()
+        if stripped and not stripped.startswith(b"#") and _line_indent(line) <= indent:
+            break
+        pos = line_end + 1
+    return pos
+
+
+def _quote_is_scalar_start(text: bytes, pos: int) -> bool:
+    # F-118: a quote only opens a quoted scalar at a scalar-start
+    # position (start of text, or after whitespace/a flow separator),
+    # as the other quote scans require; an apostrophe inside a plain
+    # scalar (`don't ... can't`) does not.
+    return pos == 0 or text[pos - 1:pos] in b" \t\r\n,[]{}:-?"
+
+
 def _in_flow_prefix(prefix: bytes) -> bool:
     """True if `prefix` (bytes before an anchor on its line) opens a flow
     collection that is still unclosed, ignoring quoted scalars."""
@@ -590,10 +615,10 @@ _FLOW_TOKEN_RE = re.compile(
     rb"(?:(?:&[^\s\[\]{}#,]+|!!?[^\s\[\]{}#,]+)[ \t]+)*"
     rb"[>|][+-]?\d*[+-]?"
     rb"[ \t]*(?:#[^\n]*)?(?=(?:\r?\n)|\Z)"
-    rb'|"(?:\\.|[^"\\])*"'
-    rb'|"(?:\\.|[^"\\]*)'
-    rb"|'(?:[^']|'')*'"
-    rb"|'(?:[^']|'')*"
+    rb'|(?<![A-Za-z0-9_])"(?:\\.|[^"\\])*"'
+    rb'|(?<![A-Za-z0-9_])"(?:\\.|[^"\\]*)'
+    rb"|(?<![A-Za-z0-9_])'(?:[^']|'')*'"
+    rb"|(?<![A-Za-z0-9_])'(?:[^']|'')*"
     rb"|#[^\n]*"
     rb"|[\[\]{}]",
     re.S,
@@ -766,7 +791,8 @@ def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
             # not, so its tail still counts (fail closed). F-110: a
             # quoted `id` key token (escaped spellings included) stays
             # structural.
-            if len(token) >= 2 and _quoted_token_closed(token) and not _is_id_key_token(token):
+            if len(token) >= 2 and _quote_is_scalar_start(text, tok.start()) \
+                    and _quoted_token_closed(token) and not _is_id_key_token(token):
                 ranges.append((tok.start(), tok.end()))
             continue
         if token[:1] == b"#":
@@ -843,7 +869,7 @@ def _block_sequence_span_end(text: bytes, start: int, indent: int) -> int:
             line_end = len(text)
         line = text[pos:line_end]
         stripped = line.strip()
-        if stripped:
+        if stripped and not stripped.startswith(b"#"):
             line_indent = _line_indent(line)
             if line_indent < indent:
                 break
@@ -1026,12 +1052,22 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
         start = anchor_end + newline + 1
         # An indentless block sequence under the anchor line (F-115) starts
         # with `-` at the key indent; _block_span_end would stop there.
-        probe = start
-        while probe < len(text) and text[probe:probe + 1] in (b" ", b"\t", b"\r", b"\n"):
-            probe += 1
-        if text[probe:probe + 1] == b"-" and _line_indent(text[start:text.find(b"\n", start) if text.find(b"\n", start) >= 0 else len(text)]) == indent:
+        # F-120: blank/comment separator lines may precede the `-` line.
+        _is_seq = False
+        _probe = start
+        while _probe < len(text):
+            _le = text.find(b"\n", _probe)
+            _le = len(text) if _le < 0 else _le
+            _line = text[_probe:_le]
+            _stripped = _line.strip()
+            if not _stripped or _stripped.startswith(b"#"):
+                _probe = _le + 1
+                continue
+            _is_seq = _stripped.startswith(b"-") and _line_indent(_line) == indent
+            break
+        if _is_seq:
             return start, _block_sequence_span_end(text, start, indent)
-        return start, _block_span_end(text, start, indent)
+        return start, _following_value_span_end(text, start, indent)
     return anchor_end, anchor_end
 
 
@@ -1285,8 +1321,14 @@ def _next_overlap(buffer: bytes) -> bytes:
             continue
         _lo, _hi = _anchor_value_span_range(buffer, am.start(), am.end(), _adepths.get(am.start()))
         _awork += _hi - _lo
-        if _awork > max(len(buffer) * 8, 1024 * 1024) or _seen_qual > 2000:
-            break
+        if _awork > max(len(buffer) * 8, 1024 * 1024):
+            # F-119: fail closed like the other corpus caps; breaking
+            # would never examine earlier encloser/floored anchors.
+            raise Refused("corpus anchor scan exceeds the CPU budget; "
+                          "cannot verify rule-id uniqueness")
+        if _seen_qual > 2000:
+            raise Refused("corpus anchor scan exceeds the anchor cap; "
+                          "cannot verify rule-id uniqueness")
         if _hi < len(buffer):
             continue
         _seen_qual += 1

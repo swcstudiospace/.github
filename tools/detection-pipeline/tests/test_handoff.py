@@ -809,6 +809,23 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._scan_corpus_ids(text)
 
+    def test_round13_f118_f119_f120(self):
+        # F-118: apostrophes in plain scalars are not quote tokens, so a
+        # real id between contractions is not hidden as literal text.
+        self.assertEqual(H._scan_corpus_ids(
+            f"description: don't panic\nid: {RULE_ID}\nnote: can't\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f'description: "id: {OLD_ID}"\nid: {RULE_ID}\n'.encode()), {RULE_ID})
+        # F-120: following-line values after a comment/blank separator.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a\n# note\n  {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"outer:\n  x: &a\n\n  - {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        # F-119: anchor span-work budget in _next_overlap refuses.
+        buf = b"".join(f"x{i}: &a{i} [\n".encode() for i in range(10)) + b"y" * 200_000 + b"\n"
+        with self.assertRaises(H.Refused):
+            H._next_overlap(buf)
+
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
         self.assertEqual(H._scan_corpus_ids(
