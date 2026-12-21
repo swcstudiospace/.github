@@ -494,23 +494,77 @@ class AuthorTests(Case):
         self.assertNotIn("could not remove directory", out)
         self.assertFalse((self.repo / "deploy").exists())
 
-    def test_huge_int_cluster_counts_are_refused(self):
-        # F-63: hundreds-of-digits JSON ints / huge thresholds are refused,
-        # not carried through big-int comparison/formatting; int64 max is ok.
+    def test_huge_int_cluster_counts_format_through(self):
+        # F-70: counts above int64 / huge thresholds degrade by formatting
+        # and comparing exactly as before, not by refusing the report.
         huge = "9" * 400
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
-        with self.assertRaises(H.Refused):
-            H.build_tune_report(path, None, 3.0)
-        big = 2**63 - 1
-        self.write("clusters/clusters.json", {"clusters": [
-            {"rule_id": "x", "alerts": big, "false_positive": big}]})
-        self.assertIn(str(big), H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0))
-        with self.assertRaises(H.Refused):  # huge Python-int threshold
-            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 10 ** 400)
+        self.assertIn(huge, H.build_tune_report(path, None, 3.0))
+        self.assertIn("No rule crossed", H.build_tune_report(path, None, 10 ** 400))
         self.write("clusters/clusters.json", "{not json")
         with self.assertRaises(H.Refused):  # malformed JSON: Refused, not ValueError
             H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+
+    def test_pre_modified_bindings_do_not_ride_into_admission(self):
+        # F-66: generation is from HEAD; an uncommitted extra binding
+        # planted in the working tree is discarded, not carried along.
+        attacker = {**OLD_BINDING, "id": "99999999-8888-4777-8666-555555555555"}
+        self.write("work/deploy/bindings.json", {"bindings": [OLD_BINDING, attacker]})
+        code, out = self.admit()
+        self.assertEqual(code, 0, out)
+        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
+        self.assertEqual(bindings, {"bindings": [OLD_BINDING, NEW_BINDING]})
+
+    def test_corpus_scan_finds_tagged_folded_and_aliased_ids(self):
+        # F-67: filler between ':' and the UUID must not hide the id.
+        forms = [f"id: !!str {RULE_ID}\na: [unclosed\n",
+                 f"id: >\n  {RULE_ID}\na: [unclosed\n",
+                 f"x: &a {RULE_ID}\nid: *a\na: [unclosed\n"]
+        for form in forms:
+            with self.subTest(form=form.splitlines()[0]):
+                self.write("work/rules/linux/bad.yml", form)
+                self.git("add", "-A")
+                self.git("commit", "-q", "-m", "bad dup")
+                self.assertRefused("already exists in the corpus")
+                (self.repo / "rules/linux/bad.yml").unlink()
+                self.git("add", "-A")
+                self.git("commit", "-q", "-m", "remove bad")
+
+    def test_corpus_scan_long_whitespace_straddling_chunk_boundary(self):
+        # F-67: >256 bytes of whitespace after 'id:' with the UUID
+        # straddling a 64KiB read boundary in an oversized file.
+        header = "id:" + " " * 300
+        pad = "# " + "x" * (65536 - 10 - len(header) - 3) + "\n"
+        self.write("work/rules/linux/huge.yml",
+                   pad + header + RULE_ID + "\n# " + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "straddled dup")
+        self.assertRefused("already exists in the corpus")
+
+    def test_checked_nodes_keep_strong_references(self):
+        # F-68: visited nodes stay alive so a later node's id() cannot
+        # reuse a garbage-collected node's id and skip its check.
+        loader = H._UniqueKeyLoader("a: 1\n")
+        try:
+            node = loader.get_single_node()
+            loader._check_tree(node)
+            self.assertTrue(any(n is node for n in loader._checked_nodes.values()))
+        finally:
+            loader.dispose()
+
+    def test_broken_symlink_bindings_parent_is_refused_not_missing(self):
+        # F-69: a broken symlink parent is Refused, never (False, None),
+        # and a mkdir failure surfaces as Refused, not raw OSError.
+        import unittest.mock as mock
+
+        (self.repo / "deploy").rename(self.tmp / "real-deploy")
+        (self.repo / "deploy").symlink_to(self.tmp / "missing-deploy", target_is_directory=True)
+        with self.assertRaises(H.Refused):
+            H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        with mock.patch.object(H.os, "mkdir", side_effect=PermissionError("denied")):
+            with self.assertRaises(H.Refused):
+                H._ensure_parent(self.repo / "newdir" / "sub", [], self.repo)
 
     def test_load_yaml_loader_init_failure_becomes_refused(self):
         # F-54: construction inside try; YAMLError -> Refused.
@@ -926,24 +980,30 @@ class IntakeTests(Case):
 
 class TuneTests(Case):
     def test_refuses_a_malformed_clusters_file(self):
+        # Only a non-clusters-object payload refuses; malformed/legacy
+        # entries now degrade (F-70) instead of breaking the report.
         self.write("clusters/clusters.json", {"clusters": "nope"})
         with self.assertRaises(H.Refused):
             H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
-        self.write("clusters/clusters.json", {"clusters": [{"rule_id": "x", "alerts": "five"}]})
-        with self.assertRaises(H.Refused):
-            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
-        for entry in ({"rule_id": "x", "alerts": 5},  # missing false_positive
-                      {"rule_id": "x", "alerts": 5, "false_positive": 4, "true_positive": "many"}):
-            self.write("clusters/clusters.json", {"clusters": [entry]})
-            with self.assertRaises(H.Refused):
-                H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+        self.write("clusters/clusters.json", {"clusters": [
+            "junk", 42, {"rule_id": "x", "alerts": "five"},
+            {"rule_id": "y", "alerts": 5.0},  # missing false_positive
+            {"rule_id": "z", "alerts": 5, "false_positive": 4, "true_positive": "many"}]})
+        body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+        self.assertIn("| `x` | 0 | 0 | 0 |", body)
+        self.assertIn("| `y` | 5.0 | 0 | 0 |", body)
+        self.assertIn("| `z` | 5 | 4 | 0 |", body)
+        self.assertNotIn("junk", body)
 
-    def test_refuses_non_finite_cluster_counts(self):
-        for bad in (float("nan"), float("inf"), float("-inf")):
+    def test_non_finite_cluster_counts_format_through(self):
+        # F-70: non-finite sentinels from existing producers format
+        # through as before; nan never qualifies, inf does.
+        for bad, eligible in ((float("nan"), False), (float("inf"), True), (float("-inf"), False)):
             self.write("clusters/clusters.json",
-                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": 1}]}' % bad)
-            with self.assertRaises(H.Refused):
-                H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": %s}]}' % (bad, bad))
+            body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+            self.assertIn(str(bad), body)
+            self.assertEqual("crossed the false-positive threshold" in body and "No rule" not in body, eligible)
 
     def test_older_clusters_without_true_positive_default_to_zero(self):
         self.write("clusters/clusters.json", {"clusters": [

@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
-import math
 import os
 import re
 import stat
@@ -44,10 +44,6 @@ MAX_ITEM_CHARS = 300
 # (not just distinct nodes) bounds that expansion before construction.
 MAX_EXPANDED_NODES = 10_000
 MAX_CORPUS_EXPANDED_NODES = 200_000
-# Tune counts are counts: bound them to signed int64 so huge JSON integers
-# cannot ride exact big-int formatting/comparison paths (F-63).
-MAX_COUNT_VALUE = 2**63 - 1
-
 BINDINGS = "deploy/bindings.json"
 PLATFORMS = ("github", "linux", "stack")
 DRAFT_AUTHOR = "Spectrum Web Co (Detection Author)"
@@ -197,9 +193,9 @@ class _UniqueKeyLoader(_BoundedLoader):
 
     def __init__(self, stream):
         super().__init__(stream)
-        # Node ids already checked by _check_tree, shared across every
-        # construct_mapping call on this loader (see _check_tree).
-        self._checked_tree_ids: set[int] = set()
+        # Nodes already checked by _check_tree, keyed by id() but holding
+        # a strong reference to each node (see _check_tree).
+        self._checked_nodes: dict[int, Any] = {}
 
     def _check_tree(self, root_node) -> None:
         """Refuse merge keys, duplicate keys and complex keys anywhere in the tree.
@@ -213,20 +209,22 @@ class _UniqueKeyLoader(_BoundedLoader):
         recursive/aliased anchors terminate instead of recursing through
         construct_object. Only scalar keys are constructed (always
         deep=True: a scalar cannot reference itself), preserving
-        constructed-key duplicate semantics.
+        constructed-key duplicate semantics. Visited nodes are kept alive
+        in the dict values: a bare id() set would let a later distinct
+        node reuse a garbage-collected node's id and be wrongly skipped.
         """
         if not self._expanded_checked:
             # Entry via construct_mapping without get_single_node (the
             # normal get_single_data path already checked the whole
             # document): bound this subtree's expansion once, here.
             self._check_expanded_size(root_node)
-        visited = self._checked_tree_ids
+        visited = self._checked_nodes
         stack = [root_node]
         while stack:
             node = stack.pop()
             if id(node) in visited:
                 continue
-            visited.add(id(node))
+            visited[id(node)] = node
             if isinstance(node, yaml.MappingNode):
                 seen: set[Any] = set()
                 for key_node, value_node in node.value:
@@ -299,17 +297,53 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 
 
 # Deliberately loose (fail-closed): any UUID-shaped `id:` value anywhere --
-# block or flow style, quoted or bare key/value, indented or after padding --
-# so an oversized/malformed legacy rule cannot hide its id from the scan.
+# block or flow style, quoted or bare key/value, indented or after padding,
+# and after YAML filler between ':' and the value (a tag `!!str`, an anchor,
+# a block/folded scalar header, comments, or a long whitespace run) -- so an
+# oversized/malformed legacy rule cannot hide its id from the scan. An
+# aliased `id: *anchor` resolves to the UUID at the anchor's definition.
+_UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*)"
 _CORPUS_ID_RE = re.compile(
-    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*['\"]?"
-    rb"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})['\"]?")
+    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
+    rb"*['\"]?(" + _UUID + rb")['\"]?")
+_CORPUS_ID_PREFIX_RE = re.compile(
+    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:")
+_CORPUS_ALIAS_RE = re.compile(
+    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*"
+    rb"(?:!!?[^\s,\[\]{}]+\s+)*\*([A-Za-z0-9_-]+)")
+_UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
+_FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
 _SCAN_OVERLAP = 256
 
 
 def _scan_corpus_ids(text: bytes) -> set[str]:
     """UUID-shaped `id:` values in raw corpus bytes (see corpus_rule_ids)."""
-    return {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
+    ids = {m.group(1).decode("ascii").lower() for m in _CORPUS_ID_RE.finditer(text)}
+    for m in _CORPUS_ALIAS_RE.finditer(text):
+        for anchor in re.finditer(rb"&" + re.escape(m.group(1)) + rb"(?![0-9A-Za-z_-])", text):
+            uuid_match = _UUID_RE.search(text[anchor.end():anchor.end() + 512])
+            if uuid_match:
+                ids.add(uuid_match.group(1).decode("ascii").lower())
+                break
+    return ids
+
+
+def _next_overlap(buffer: bytes) -> bytes:
+    """Tail to carry into the next chunk: the last _SCAN_OVERLAP bytes,
+    extended back to an unmatched `id:` whose filler (whitespace/comments/
+    tags/block header) runs past the overlap, so a UUID after a >256-byte
+    gap straddling a chunk boundary still has its `id:` prefix. Retention
+    is capped at MAX_CORPUS_RULE_BYTES."""
+    start = max(0, len(buffer) - _SCAN_OVERLAP)
+    floor = max(0, len(buffer) - MAX_CORPUS_RULE_BYTES)
+    for m in _CORPUS_ID_PREFIX_RE.finditer(buffer):
+        if m.start() >= start or m.start() < floor:
+            continue
+        suffix = buffer[m.end():]
+        if not _UUID_RE.search(suffix) and _FILLER_ONLY_RE.fullmatch(suffix):
+            start = m.start()
+    return buffer[start:]
 
 
 def corpus_rule_ids(repo: Path) -> set[str]:
@@ -340,7 +374,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             # straddling a chunk boundary is still seen): padding before
             # the id must not push it past the first bounded read.
             ids.update(_scan_corpus_ids(text))
-            overlap = text[-_SCAN_OVERLAP:]
+            overlap = _next_overlap(text)
             try:
                 with path.open("rb") as handle:
                     handle.seek(len(text))
@@ -349,7 +383,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         if not chunk:
                             break
                         ids.update(_scan_corpus_ids(overlap + chunk))
-                        overlap = (overlap + chunk)[-_SCAN_OVERLAP:]
+                        overlap = _next_overlap(overlap + chunk)
             except OSError as exc:
                 raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
                               "cannot verify rule-id uniqueness") from exc
@@ -396,22 +430,22 @@ def check_rule(raw: bytes, existing_ids: set[str]) -> str:
 def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None) -> bytes:
     """HEAD's bindings file with one shadow binding for `rule_id` appended.
 
-    `existing` is the bounded, no-follow snapshot from
-    _read_existing_bindings: when given, the new content is generated from
-    that snapshot alone, so the snapshot protections cover the read used
-    to build it. Without a snapshot (working-tree file missing), HEAD's
-    blob is size-checked before it is loaded.
+    HEAD is authoritative: the new content is always generated from
+    HEAD's blob (size-checked before it is loaded). `existing` is the
+    bounded, no-follow snapshot from _read_existing_bindings, accepted
+    for call-site symmetry but never used as the generation source --
+    the snapshot is only type/size/symlink-validated there and kept for
+    rollback, so a pre-modified working-tree file cannot smuggle extra
+    bindings into the admission.
     """
-    if existing is not None:
-        raw = existing
-    else:
-        try:
-            size = int(git(repo, "cat-file", "-s", f"HEAD:{BINDINGS}").strip())
-        except (ValueError, subprocess.CalledProcessError) as exc:
-            raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
-        if size > MAX_BINDINGS_BYTES:
-            raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-        raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
+    del existing
+    try:
+        size = int(git(repo, "cat-file", "-s", f"HEAD:{BINDINGS}").strip())
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
+    if size > MAX_BINDINGS_BYTES:
+        raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
+    raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
     try:
         doc = json.loads(raw)
     except ValueError as exc:
@@ -490,23 +524,46 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
             if part == "..":
                 raise Refused(f"{part}: parent directory traversal is not allowed")
             cursor = cursor / part
+            def _refuse_open(exc: OSError) -> Refused:
+                if exc.errno == errno.ELOOP:
+                    return Refused(f"{part}: parent directory is a symlink ({exc})")
+                if exc.errno == errno.ENOTDIR:
+                    return Refused(f"{part}: parent directory is not a directory ({exc})")
+                return Refused(f"{part}: could not open parent directory ({exc})")
+
             try:
                 nxt = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
                 if not create:
                     raise _ParentMissing(f"{part}: parent directory does not exist") from None
+                # Distinguish a genuinely missing component from a broken
+                # symlink (present under lstat, absent under open): mkdir
+                # on the latter raises FileExistsError and its retry open
+                # ELOOPs, which is a symlink refusal, not a missing parent.
+                try:
+                    mode = os.stat(part, dir_fd=current, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    mode = None
+                except OSError as exc:
+                    raise Refused(f"{part}: could not stat parent directory ({exc})") from exc
+                if mode is not None:
+                    if stat.S_ISLNK(mode):
+                        raise Refused(f"{part}: parent directory is a symlink")
+                    raise Refused(f"{part}: parent directory is not a directory")
                 try:
                     os.mkdir(part, dir_fd=current)
                 except FileExistsError:
                     pass  # a concurrent writer made it; do not record it as ours
+                except OSError as exc:
+                    raise Refused(f"{part}: could not create parent directory ({exc})") from exc
                 else:
                     created_dirs.append(cursor)
                 try:
                     nxt = os.open(part, flags, dir_fd=current)
                 except OSError as exc:
-                    raise Refused(f"{part}: parent directory is a symlink ({exc})") from exc
+                    raise _refuse_open(exc) from exc
             except OSError as exc:
-                raise Refused(f"{part}: parent directory is a symlink ({exc})") from exc
+                raise _refuse_open(exc) from exc
             os.close(current)
             current = nxt
     except BaseException:
@@ -949,32 +1006,35 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
-    def _finite_number(value: object) -> bool:
-        # Counts/threshold are int64-bounded: a JSON integer with hundreds
-        # of digits (or an equally huge Python-int threshold) is refused
-        # rather than carried through exact big-int comparison/formatting.
+    # Degrade rather than refuse on malformed/legacy entries (only
+    # true_positive defaulting was intended to change): non-dict entries
+    # are skipped with a warning, missing/non-numeric counts render as 0
+    # and never qualify, and numeric counts -- float-formatted, huge-int
+    # or non-finite sentinels from existing producers -- format through
+    # exactly as before instead of breaking the report.
+    def _count(entry: dict, field: str) -> Any:
+        value = entry.get(field, 0)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        return value
+
+    def _over_threshold(entry: dict) -> bool:
+        false_positive = entry.get("false_positive")
+        if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
             return False
-        if isinstance(value, int):
-            return abs(value) <= MAX_COUNT_VALUE
-        return math.isfinite(value) and abs(value) <= MAX_COUNT_VALUE
+        try:
+            return bool(false_positive >= threshold)
+        except TypeError:
+            return False
 
-    if not _finite_number(threshold):
-        raise Refused("threshold must be a finite number")
-    def _numeric(entry: dict, field: str) -> bool:
-        return _finite_number(entry.get(field))
-
+    rows = []
     for entry in clusters:
-        # alerts/false_positive drive eligibility and must be present. The
-        # producer (.github/workflows/detection-tune.yml) always emits
-        # true_positive, but older files may omit it: default it to 0
-        # instead of breaking the report, while a present non-numeric
-        # value is still malformed.
-        if not isinstance(entry, dict) or not isinstance(entry.get("rule_id"), str) or any(
-            not _numeric(entry, field) for field in ("alerts", "false_positive")
-        ) or ("true_positive" in entry and not _numeric(entry, "true_positive")):
-            raise Refused(f"cluster entry malformed: {str(entry)[:80]!r}")
-    eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
+        if not isinstance(entry, dict):
+            print(f"warning: skipping malformed cluster entry {str(entry)[:80]!r}")
+            continue
+        rows.append(entry)
+    eligible = {c["rule_id"] for c in rows
+                if isinstance(c.get("rule_id"), str) and _over_threshold(c)}
     proposals = []
     if proposals_path is not None:
         payload = untrusted_json(proposals_path, proposals_path.parent)
@@ -993,8 +1053,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     lines += [
-        f"| `{c.get('rule_id')}` | {c['alerts']} | {c['false_positive']} | {c.get('true_positive', 0)} |"
-        for c in clusters
+        f"| `{c.get('rule_id')}` | {_count(c, 'alerts')} | {_count(c, 'false_positive')} | {_count(c, 'true_positive')} |"
+        for c in rows
     ]
     if proposals:
         lines += [
