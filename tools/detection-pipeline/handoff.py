@@ -145,14 +145,14 @@ def untrusted_json(path: Path, root: Path) -> Any:
 
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(repo), *args], text=True, capture_output=True, check=True
+        ["git", "-C", str(repo), *args], text=True, capture_output=True, check=True, timeout=60
     ).stdout
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
     """git output as raw bytes: no text decoding or newline translation."""
     return subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, check=True
+        ["git", "-C", str(repo), *args], capture_output=True, check=True, timeout=60
     ).stdout
 
 
@@ -245,7 +245,7 @@ class _BoundedLoader(yaml.SafeLoader):
                 stack.append((child, False))
         if encounters[id(root_node)] > MAX_ALIAS_ENCOUNTERS:
             raise _ExpansionRefused(
-                f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
                 "(alias expansion); refusing to construct it")
         return distinct, pending
 
@@ -387,7 +387,9 @@ class _UniqueKeyLoader(_BoundedLoader):
 
     def _budget_snapshot(self):
         return (getattr(self, "_expanded_budget_used", 0),
-                set(getattr(self, "_construction_pending", set())))
+                set(getattr(self, "_construction_pending", set())),
+                set(getattr(self, "_expanded_checked_roots", {})),
+                set(getattr(self, "_checked_nodes", {})))
 
     def _restore_after_failure(self, root_node, snapshot) -> None:
         # F-117: roll back only this call's budget charge and discard only
@@ -395,8 +397,19 @@ class _UniqueKeyLoader(_BoundedLoader):
         # earlier disjoint walk must survive a failed check here, or the
         # next construction of that subtree is re-charged and one logical
         # construction is double-counted against the cumulative budget.
-        used, pending_before = snapshot
+        # F-96: also roll back checked-roots/visited entries this call
+        # added -- budget restored but roots still marked would make a
+        # retry of the subtree free, bypassing MAX_EXPANDED_NODES.
+        used, pending_before, roots_before, checked_before = snapshot
         self._expanded_budget_used = used
+        _roots = getattr(self, "_expanded_checked_roots", None)
+        if _roots is not None:
+            for _nid in [n for n in _roots if n not in roots_before]:
+                del _roots[_nid]
+        _checked = getattr(self, "_checked_nodes", None)
+        if _checked is not None:
+            for _nid in [n for n in _checked if n not in checked_before]:
+                del _checked[_nid]
         self._discard_pending_subtree(root_node, keep=pending_before)
 
     def _discard_pending_subtree(self, root_node, keep=frozenset()) -> None:
@@ -1548,7 +1561,15 @@ def _next_overlap(buffer: bytes) -> bytes:
     _encloser = None
     _awork = 0
     _seen_qual = 0
+    _seen_total = 0
     for am in reversed(_anchor_matches):
+        # F-100: cap total anchor occurrences examined, not only
+        # qualifying ones / span work (dense tiny anchors otherwise
+        # rescan per chunk to a quadratic CPU blow-up).
+        _seen_total += 1
+        if _seen_total > 100_000:
+            raise Refused("corpus anchor scan exceeds the anchor cap; "
+                          "cannot verify rule-id uniqueness")
         if am.start() >= start:
             continue
         _lo, _hi = _anchor_value_span_range(buffer, am.start(), am.end(), _adepths.get(am.start()))
@@ -1892,11 +1913,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-89: an incomplete oversized scan may miss ids in
-                        # unscanned tail chunks; fail closed like the
-                        # non-oversized path instead of skipping this file.
-                        raise Refused(f"corpus rule {path.name}: cannot verify rule-id uniqueness "
-                                      "(oversized corpus scan incomplete)")
+                        # F-98: per the corpus_rule_ids contract an
+                        # oversized scan that cannot finish is skipped
+                        # with a warning (already printed), like an
+                        # oversized _resolve_chunked failure -- one
+                        # crafted legacy file must not brick all drafts.
+                        print(f"warning: skipping oversized corpus rule {path} "
+                              "(incomplete scan)")
+                        continue
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -1982,7 +2006,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 raise Refused(f"corpus rule {path.name}: {exc}; "
                               "cannot verify rule-id uniqueness") from exc
             print(f"warning: skipping malformed corpus rule {path} ({exc})")
-            ids.update(_scan_corpus_ids(text))
+            try:
+                ids.update(_scan_corpus_ids(text))
+            except Refused as scan_exc:
+                # F-99: a scan CPU/anchor refusal on one legacy file
+                # skips that file (warned), never bricks every draft.
+                print(f"warning: skipping malformed corpus rule {path} ({scan_exc})")
             continue
         # F-89: a successful parse must not suppress the raw scan. The
         # parsed top-level id is last-key-wins and dict-only, so a valid
@@ -1990,7 +2019,12 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         # one, a merge-shadowed value, or an id inside a non-mapping
         # document) that the scan would have caught; union both views so
         # uniqueness stays fail-closed on the over-approximation.
-        ids.update(_scan_corpus_ids(text))
+        try:
+            ids.update(_scan_corpus_ids(text))
+        except Refused as scan_exc:
+            # F-99: warn and keep only the parsed id for this file
+            # instead of refusing every draft on one legacy file.
+            print(f"warning: skipping corpus id scan for {path} ({scan_exc})")
         if isinstance(data, dict):
             parsed_id = data.get("id")
             if parsed_id is not None:
@@ -2076,7 +2110,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
         raw = git_bytes(repo, "cat-file", "-p", oid)
     except Refused:
         raise
-    except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         # F-118: a missing git binary (OSError) is a refusal, not a traceback.
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
@@ -2096,7 +2130,10 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
     doc["bindings"].append(
         {"target": "vps-evaluator", "mode": "shadow", "backends": ["sqlite"], "id": rule_id}
     )
-    return (json.dumps(doc, indent=2) + "\n").encode()
+    generated = (json.dumps(doc, indent=2) + "\n").encode()
+    if len(generated) > MAX_BINDINGS_BYTES:
+        raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
+    return generated
 
 
 def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = None,
@@ -2751,11 +2788,19 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     # BEFORE generating the new bindings, so its protections cover the read
     # used to build them: distinguishes missing from unreadable-existing
     # and never sizes an attacker-swapped target into memory unbounded.
-    # F-89: a missing deploy/ parent raises _ParentMissing here and
-    # refuses; it is never conflated with a missing bindings file, so a
-    # removed deploy/ tree is not silently recreated by the write path.
-    bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
-    bindings = with_shadow_binding(repo, rule_id, original_bindings)
+    # F-95: a missing deploy/ parent is a missing file for generation
+    # purposes: generate from HEAD and let _atomic_write_bytes recreate
+    # the parent under its pinned fd (recorded in created_dirs for
+    # rollback). Passing _NO_SNAPSHOT (not None) skips the
+    # differs-from-HEAD comparison, which would always refuse here.
+    _bindings_parent_missing = False
+    try:
+        bindings_existed, original_bindings = _read_existing_bindings(bindings_path, repo)
+    except _ParentMissing:
+        bindings_existed, original_bindings = False, None
+        _bindings_parent_missing = True
+    bindings = with_shadow_binding(
+        repo, rule_id, _NO_SNAPSHOT if _bindings_parent_missing else original_bindings)
     bindings_replaced: list[bool] = []
     bindings_written = False
     try:
@@ -2792,7 +2837,11 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             def _restore_bindings() -> bool:
                 # Never clobber a concurrent writer: only undo our own
                 # generated content still on disk (F-96/F-97).
-                current_existed, current = _read_existing_bindings(bindings_path, repo)
+                try:
+                    current_existed, current = _read_existing_bindings(bindings_path, repo)
+                except _ParentMissing:
+                    # F-95: deploy/ removed mid-admission = our file gone.
+                    current_existed, current = False, None
                 if current_existed and current != bindings:
                     print(f"warning: could not restore {BINDINGS} (changed concurrently)")
                     return False

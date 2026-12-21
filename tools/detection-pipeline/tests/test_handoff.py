@@ -552,16 +552,18 @@ class AuthorTests(Case):
             self.assertRefused("larger than 10 bytes")
 
     def test_failed_admission_removes_a_newly_created_deploy_dir(self):
-        # F-52: bindings restore/unlink runs before directory rollback.
+        # F-95: a legitimately absent deploy/ is recreated from HEAD
+        # under the pinned fd instead of refusing a first admission.
         self.write("work/.gitignore", "tests/\n")
         (self.repo / "deploy/bindings.json").unlink()
         (self.repo / "deploy").rmdir()
-        self.git("add", "work/.gitignore" if False else ".gitignore")
+        self.git("add", ".gitignore")
         self.git("commit", "-q", "-m", "ignore tests")
         code, out = self.admit()
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, 0, out)
         self.assertNotIn("could not remove directory", out)
-        self.assertFalse((self.repo / "deploy").exists())
+        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
+        self.assertIn(NEW_BINDING, bindings["bindings"])
 
     def test_round10_multiline_anchor_overlap_cpu_and_absent_baseline(self):
         import os
@@ -680,21 +682,21 @@ class AuthorTests(Case):
         import types
         import unittest.mock as mock
 
-        # F-89: a missing deploy/ parent refuses; it is not conflated with
-        # a missing bindings file and the tree is not recreated.
+        # F-95: a missing deploy/ parent no longer refuses a first
+        # admission; bindings are generated from HEAD and deploy/ is
+        # recreated under the pinned fd by _atomic_write_bytes.
         bindings = self.repo / "deploy/bindings.json"
         original = bindings.read_bytes()
         bindings.unlink()
         (self.repo / "deploy").rmdir()
         code, out = self.admit()
-        self.assertEqual(code, 1, out)
-        self.assertIn("parent directory does not exist", out)
-        self.assertFalse((self.repo / "deploy").exists())
+        self.assertEqual(code, 0, out)
+        self.assertTrue(bindings.exists())
+        self.assertIn(RULE_ID, bindings.read_text())
         # Restore the pre-admission tree for the segments below.
         for rel in ("rules/linux/evil_shell.yml", "tests/evil_shell/positive/001.json",
                     "tests/evil_shell/negative/001.json"):
             (self.repo / rel).unlink(missing_ok=True)
-        (self.repo / "deploy").mkdir()
         bindings.write_bytes(original)
         # F-109: disjoint construct_object on a nested subtree re-charges.
         loader = H._UniqueKeyLoader("x: &s [1, 2, 3]\ny: [*s, *s]\n")
@@ -1857,6 +1859,29 @@ class AuthorTests(Case):
             self.assertTrue(pending_before <= loader._construction_pending)
         finally:
             loader.dispose()
+        # F-96: checked-roots added by a walk that then fails _check_tree
+        # (expansion check inside the failed call, no prior
+        # get_single_node credit) are rolled back with the budget, so a
+        # disjoint retry of the good subtree is re-charged, not free.
+        loader = H._UniqueKeyLoader("a: &s [1, 2]\nb: {k: 1, k: 2}\n")
+        try:
+            node = loader.get_single_node()
+            seq = node.value[0][1]
+            # Simulate entry without a prior root check: drop all
+            # expansion/visited credits, then fail via duplicate key.
+            loader._expanded_checked_roots.clear()
+            loader._checked_nodes.clear()
+            loader._construction_pending.clear()
+            loader._expanded_budget_used = 0
+            with self.assertRaises(H.Refused):
+                loader.construct_mapping(node)
+            self.assertNotIn(id(seq), loader._expanded_checked_roots)
+            self.assertNotIn(id(seq), loader._checked_nodes)
+        finally:
+            loader.dispose()
+        # F-100: dense tiny anchors cap _next_overlap total occurrences.
+        with self.assertRaises(H.Refused):
+            H._next_overlap(b"&a x\n" * 110_000)
         # F-118: short reads are looped until EOF/size, not treated as EOF.
         raw = (self.repo / "rules/linux/old_rule.yml").read_bytes()
 
