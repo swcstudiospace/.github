@@ -424,7 +424,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # oversized/malformed legacy rule cannot hide its id from the scan. An
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*)"
+_FILLER = rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
 _CORPUS_ID_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
     rb"*['\"]?(" + _UUID + rb")['\"]?")
@@ -432,7 +432,7 @@ _CORPUS_ID_PREFIX_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:")
 _CORPUS_ALIAS_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*"
-    rb"(?:!!?[^\s,\[\]{}]+\s+)*\*([A-Za-z0-9_-]+)")
+    rb"(?:\s|#[^\n]*|!!?[^\s,\[\]{}]+|&[^\s,\[\]{}]+)*\*([A-Za-z0-9_-]+)")
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
 # A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
@@ -638,7 +638,11 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
             return anchor_end, anchor_end
         start = anchor_end + newline + 1
         return start, _block_span_end(text, start, indent)
-    if first.strip():
+    _rest = first.strip()
+    while _rest[:1] in (b"!", b"&"):
+        _parts = _rest.split(None, 1)
+        _rest = _parts[1].strip() if len(_parts) > 1 else b""
+    if _rest and not _rest.startswith(b"#"):
         # F-119: a same-line value may continue on following lines -- a
         # multi-line flow collection, a quoted scalar, or a plain-scalar
         # continuation -- so the first newline ends the span only when

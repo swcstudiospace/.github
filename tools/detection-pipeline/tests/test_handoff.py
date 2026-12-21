@@ -88,7 +88,17 @@ def _partial_open(needle):
         fd = real_open(path_arg, flags, *args, **kwargs)
         # Key by fd (F-84): an unrelated O_CREAT open without fdopen must
         # not leak its verdict onto the next fdopen of another handle.
-        pending[fd] = bool(flags & os.O_CREAT) and needle in str(path_arg)
+        # _open_new_file passes only the basename under a pinned dir_fd,
+        # so a needle naming a parent component ("positive") must also
+        # match the dir_fd's own path.
+        _parent = ""
+        _dir_fd = kwargs.get("dir_fd")
+        if _dir_fd is not None:
+            try:
+                _parent = os.readlink(f"/proc/self/fd/{_dir_fd}")
+            except OSError:
+                _parent = ""
+        pending[fd] = bool(flags & os.O_CREAT) and needle in (str(path_arg) + "/" + _parent)
         return fd
 
     def flaky_fdopen(fd, mode="r", *args, **kwargs):
@@ -573,6 +583,16 @@ class AuthorTests(Case):
             with self.assertRaises(H.Refused):
                 H._atomic_write_bytes(target, b"{}", self.repo, [])
         self.assertEqual(target.read_bytes(), b"concurrent")
+        # Aliased id after a comment, anchored value on following lines
+        # after a comment, and digit-before-chomping block headers.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a {RULE_ID}\nid: # note\n  *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a # note\n  {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: |2-\n  {RULE_ID}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: >2+\n  {RULE_ID}\n".encode()), {RULE_ID})
 
     def test_next_overlap_retains_id_after_comment_and_partial_uuid(self):
         # F-73: comment filler + newline + partial UUID at the boundary,
@@ -664,9 +684,9 @@ class AuthorTests(Case):
             node = loader.get_single_node()
             seq = node.value[0][1]
             loader._max_expanded_nodes = loader._expanded_budget_used + 4
-            loader.construct_object(seq)
+            loader.construct_object(seq, deep=True)
             with self.assertRaises(H.Refused):
-                loader.construct_object(seq)
+                loader.construct_object(seq, deep=True)
         finally:
             loader.dispose()
         # F-110: >1MiB of comment filler after id: compresses, no refusal.
