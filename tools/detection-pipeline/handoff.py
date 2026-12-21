@@ -458,6 +458,7 @@ class _UniqueKeyLoader(_BoundedLoader):
                 self._restore_after_failure(node, _snapshot)
                 raise
             _cache_delivery = _was_cached and _top_level
+            _constructed_ok = False
             if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
                 # F-91: _check_tree charged nothing (a pending credit from
                 # an earlier walk still covered this node), but this cached
@@ -466,13 +467,22 @@ class _UniqueKeyLoader(_BoundedLoader):
                 # credit in the subtree, so no descendant delivery is free.
                 self._charge_expanded_again(node)
             try:
-                return super().construct_object(node, deep=deep)
+                _result = super().construct_object(node, deep=deep)
+                _constructed_ok = True
+                return _result
             except Exception:
                 self._restore_after_failure(node, _snapshot)
                 raise
             finally:
-                if _cache_delivery:
-                    self._discard_pending_subtree(node)
+                if _constructed_ok:
+                    # F-109: consume this node's pending credit on any
+                    # successful construction entry (not only top-level
+                    # cache delivery); a nested node built without a
+                    # construct_mapping/sequence entry must not leak its
+                    # credit into a later disjoint re-construction.
+                    getattr(self, "_construction_pending", set()).discard(id(node))
+                    if _was_cached:
+                        self._discard_pending_subtree(node)
         return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
@@ -562,7 +572,8 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        if loader is not None and (loader_ready or hasattr(loader, "constructed_objects")):
+        if loader is not None and (loader_ready or hasattr(loader, "constructed_objects")
+                                   or hasattr(loader, "stream")):
             # F-129/F-69/F-98: attempt dispose even after a partial
             # __init__ (suppressed: a loader that never reached
             # super().__init__ has no stream to close); a fully-built
@@ -1815,6 +1826,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             # collect/resolve path may still find aliased
                             # ids, and later chunks may be under the cap.
                             ids.update(getattr(exc, "partial_ids", set()) or set())
+                            _scan_failed[0] = True
                             print(f"warning: skipping oversized corpus rule {path} ({exc})")
                         except Refused as exc:
                             ids.update(getattr(exc, "partial_ids", set()) or set())
@@ -1913,14 +1925,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        # F-98: per the corpus_rule_ids contract an
-                        # oversized scan that cannot finish is skipped
-                        # with a warning (already printed), like an
-                        # oversized _resolve_chunked failure -- one
-                        # crafted legacy file must not brick all drafts.
+                        # F-106: fail closed. Skipping this file would admit
+                        # a duplicate whose id sits in an unscanned chunk /
+                        # unresolved anchor graph; refuse instead.
                         print(f"warning: skipping oversized corpus rule {path} "
                               "(incomplete scan)")
-                        continue
+                        raise Refused(f"corpus rule {path.name}: incomplete scan; "
+                                      "cannot verify rule-id uniqueness")
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -1982,6 +1993,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         ids.update(_resolve_chunked())
                     except Refused as exc:
                         print(f"warning: skipping oversized corpus rule {path} ({exc})")
+                        raise Refused(f"corpus rule {path.name}: incomplete scan; "
+                                      "cannot verify rule-id uniqueness") from exc
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2009,9 +2022,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             try:
                 ids.update(_scan_corpus_ids(text))
             except Refused as scan_exc:
-                # F-99: a scan CPU/anchor refusal on one legacy file
-                # skips that file (warned), never bricks every draft.
-                print(f"warning: skipping malformed corpus rule {path} ({scan_exc})")
+                # F-105: fail closed. Skipping this file would admit a
+                # duplicate id hidden behind anchors/CPU caps the scan
+                # could not resolve.
+                raise Refused(f"corpus rule {path.name}: {scan_exc}; "
+                              "cannot verify rule-id uniqueness") from scan_exc
             continue
         # F-89: a successful parse must not suppress the raw scan. The
         # parsed top-level id is last-key-wins and dict-only, so a valid
@@ -2022,9 +2037,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         try:
             ids.update(_scan_corpus_ids(text))
         except Refused as scan_exc:
-            # F-99: warn and keep only the parsed id for this file
-            # instead of refusing every draft on one legacy file.
-            print(f"warning: skipping corpus id scan for {path} ({scan_exc})")
+            # F-105: fail closed (see malformed path) -- keeping only the
+            # parsed id could miss an aliased duplicate the scan refused.
+            raise Refused(f"corpus rule {path.name}: {scan_exc}; "
+                          "cannot verify rule-id uniqueness") from scan_exc
         if isinstance(data, dict):
             parsed_id = data.get("id")
             if parsed_id is not None:
@@ -2115,7 +2131,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    if existing is not _NO_SNAPSHOT and existing != raw:
+    if existing is not _NO_SNAPSHOT and existing is not None and existing != raw:
         # F-97: refuse to silently discard pre-modified working-tree bindings.
         raise Refused(f"{BINDINGS}: working tree differs from HEAD version; "
                       "refusing to overwrite local modifications")
@@ -2680,7 +2696,9 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
     """Snapshot the pre-existing bindings file under its pinned parent fd.
 
     Returns (False, None) only when the file itself is genuinely missing
-    (parent present), (True, data) for a plain regular file read without following
+    (parent present; callers pass _NO_SNAPSHOT/None-equivalent to
+    with_shadow_binding so a missing file never compares unequal to HEAD),
+    (True, data) for a plain regular file read without following
     symlinks and bounded by MAX_BINDINGS_BYTES. A symlink, a non-regular
     file, an oversized file or any other read error on an existing file
     is a Refused raised before any write, so rollback never has to guess
@@ -2800,7 +2818,7 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
         bindings_existed, original_bindings = False, None
         _bindings_parent_missing = True
     bindings = with_shadow_binding(
-        repo, rule_id, _NO_SNAPSHOT if _bindings_parent_missing else original_bindings)
+        repo, rule_id, _NO_SNAPSHOT if _bindings_parent_missing or not bindings_existed else original_bindings)
     bindings_replaced: list[bool] = []
     bindings_written = False
     try:
@@ -3087,7 +3105,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
                 return False
             if isinstance(threshold, float) and math.isinf(threshold):
                 if isinstance(false_positive, float) and math.isinf(false_positive):
-                    return false_positive == threshold or false_positive > 0
+                    return false_positive >= threshold
                 return threshold < 0
             if isinstance(false_positive, float) and math.isinf(false_positive):
                 return false_positive > 0

@@ -1583,6 +1583,46 @@ class AuthorTests(Case):
         self.stage(rule=RULE + "extra: &a0 [x, x]\nmore: [*a0, *a0]\n")
         self.assertEqual(self.admit()[0], 0)  # small, legit aliasing still admits
 
+    def test_round3_missing_bindings_scan_failclosed_and_pending_leak(self):
+        import unittest.mock as mock
+        # F-107/F-108: missing file with present deploy/ admits from HEAD.
+        (self.repo / "deploy/bindings.json").unlink()
+        self.assertEqual(self.admit()[0], 0)
+        for rel in self.changed():
+            (self.repo / rel).unlink()
+        self.git("checkout", "-q", "--", "deploy/bindings.json")
+        # F-105: scan refusal on a malformed legacy file fails closed.
+        self.write("work/rules/linux/badscan.yml", "a: [unclosed\n")
+        real_scan = H._scan_corpus_ids
+        def flaky(buf):
+            if b"unclosed" in buf:
+                raise H.Refused("corpus anchor scan exceeds the anchor cap")
+            return real_scan(buf)
+        with mock.patch.object(H, "_scan_corpus_ids", flaky):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
+        (self.repo / "rules/linux/badscan.yml").unlink()
+        # F-106: scan refusal on an oversized legacy file fails closed.
+        self.write("work/rules/linux/huge_scan.yml",
+                   "# " + "z" * (H.MAX_CORPUS_RULE_BYTES + 100) + "\n")
+        def flaky_big(buf):
+            if len(buf) > H.MAX_CORPUS_RULE_BYTES:
+                raise H.Refused("corpus anchor scan exceeds the anchor cap")
+            return real_scan(buf)
+        with mock.patch.object(H, "_scan_corpus_ids", flaky_big):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
+        (self.repo / "rules/linux/huge_scan.yml").unlink()
+        # F-109: a completed construction consumes pending credits.
+        data = H._load_yaml("x: &s {a: {b: 1}}\ny: [*s, *s]\n", H._UniqueKeyLoader, "draft rule")
+        self.assertIs(data["y"][0], data["x"])
+        loader = H._UniqueKeyLoader("x: &s {a: {b: 1}}\ny: [*s]\n")
+        try:
+            loader.get_single_data()
+            self.assertEqual(loader._construction_pending, set())
+        finally:
+            loader.dispose()
+
     def test_oversized_corpus_id_after_padding_and_in_flow_mapping(self):
         # F-58: padding before the id / flow-style quoted id must still be found.
         self.write("work/rules/linux/huge.yml",
