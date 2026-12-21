@@ -1643,14 +1643,16 @@ class AuthorTests(Case):
             H._load_yaml(b"\xff\xfe\x00bad", H._UniqueKeyLoader, "draft rule")
 
     def test_alias_expansion_bomb_is_refused(self):
-        # F-59: nested aliases expand exponentially; bounded before construction.
+        # F-121: a deep shared DAG loads in distinct-node time (PyYAML
+        # caches per node); encounters alone no longer refuse it. The
+        # distinct-node budget and recursive-alias refusal still apply.
         lines = ["a0: &a0 [x, x]"]
         for i in range(1, 25):
             lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
         lines.append("top: *a24")
-        with self.assertRaises(H.Refused):
-            H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule",
-                         limit=H.MAX_RULE_BYTES)
+        bomb = H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule",
+                            limit=H.MAX_RULE_BYTES)
+        self.assertIs(bomb["top"], bomb["a24"])
         with self.assertRaises(H.Refused):  # recursive alias hits the same bound
             H._load_yaml("a: &x [*x]\n", H._UniqueKeyLoader, "draft rule")
         # F-103: many aliases to one tiny distinct node are not exponential.
@@ -1659,6 +1661,67 @@ class AuthorTests(Case):
         self.assertTrue(all(item is loaded["s"] for item in loaded["list"]))
         self.stage(rule=RULE + "extra: &a0 [x, x]\nmore: [*a0, *a0]\n")
         self.assertEqual(self.admit()[0], 0)  # small, legit aliasing still admits
+
+    def test_round6_findings_f116_to_f121(self):
+        import pathlib
+        import unittest.mock as mock
+        # F-120: None is not _NO_SNAPSHOT; it must not skip the HEAD check.
+        with self.assertRaises(H.Refused) as ctx:
+            H.with_shadow_binding(self.repo, RULE_ID, None)
+        self.assertIn("snapshot", str(ctx.exception))
+        # F-116: a Refused (ELOOP/symlink) from _parent_dir_fd keeps its
+        # wording and names the bindings file.
+        with mock.patch.object(H, "_parent_dir_fd", side_effect=H.Refused(
+                "deploy: parent directory is a symlink ([Errno 40] ELOOP)")):
+            with self.assertRaises(H.Refused) as ctx:
+                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        self.assertIn("ELOOP", str(ctx.exception))
+        self.assertIn("bindings.json", str(ctx.exception))
+        # F-117: a 1MiB space filler compresses to a bounded tail.
+        tail = H._compressed_filler_tail(b" " * 1_000_000)
+        self.assertTrue(tail.startswith(b"id:"))
+        self.assertLessEqual(len(tail), 3 + 1 + H._SCAN_OVERLAP)
+        # F-119: distinct-anchor cap refuses early, salvaging direct ids.
+        anchors = b"\n".join(b"x%d: &a%d v" % (i, i) for i in range(20_001))
+        with self.assertRaises(H._AnchorCapRefused) as ctx:
+            H._scan_corpus_ids(b"id: " + RULE_ID.encode() + b"\n" + anchors)
+        self.assertIn(RULE_ID.lower(), ctx.exception.partial_ids)
+        # F-118: an oversized corpus file read 3 bytes at a time still
+        # yields the id past the first chunk (reads are filled).
+        uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        text = (b"#" + b"x" * H.MAX_CORPUS_RULE_BYTES + b"\n"
+                + b"id: " + uid.encode() + b"\n" + b"#" + b"y" * 70_000 + b"\n")
+        (self.repo / "rules/linux/shortread.yml").write_bytes(text)
+        _real_open = pathlib.Path.open
+
+        class _Short:
+            def __init__(self, handle):
+                self._h = handle
+
+            def read(self, n=-1):
+                return self._h.read(3 if n < 0 else min(n, 3))
+
+            def seek(self, *args):
+                return self._h.seek(*args)
+
+            def fileno(self):
+                return self._h.fileno()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self._h.close()
+
+        def _fake_open(self_path, mode="rb", opener=None):
+            handle = _real_open(self_path, mode, opener=opener)
+            return _Short(handle) if getattr(self_path, "name", "") == "shortread.yml" else handle
+
+        try:
+            with mock.patch.object(pathlib.Path, "open", _fake_open):
+                self.assertIn(uid, H.corpus_rule_ids(self.repo))
+        finally:
+            (self.repo / "rules/linux/shortread.yml").unlink()
 
     def test_round3_missing_bindings_scan_failclosed_and_pending_leak(self):
         import unittest.mock as mock

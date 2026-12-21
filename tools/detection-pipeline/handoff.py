@@ -249,10 +249,12 @@ class _BoundedLoader(yaml.SafeLoader):
             stack.append((node, True))
             for child in _children(node):
                 stack.append((child, False))
-        if encounters[id(root_node)] > MAX_ALIAS_ENCOUNTERS:
-            raise _ExpansionRefused(
-                f"YAML alias encounters exceed {MAX_ALIAS_ENCOUNTERS} "
-                "(alias expansion); refusing to construct it")
+        # F-121: no encounter-total refusal. PyYAML caches the constructed
+        # object per distinct node, so construction is linear in distinct
+        # nodes; charging encounters[child] per occurrence refused legit
+        # shared DAGs (30x shared subtree) whose encounter total passed
+        # MAX_ALIAS_ENCOUNTERS while distinct stayed tiny. Distinct-node
+        # budget above and recursive-alias refusal still bound the work.
         return distinct, pending
 
     def _check_expanded_size(self, root_node) -> None:
@@ -1384,11 +1386,22 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     _fold_budget = max(len(text) * 20, 1024 * 1024)
     _fold_work = 0
     _fold_line: int | None = None
-    _fold_nl = [mm.start() for mm in re.finditer(rb"\n", text)]
+    # F-119: build newline offsets lazily on the first folded-id candidate
+    # instead of a full-buffer pass (and Python loop per newline) on every
+    # call, including calls that later refuse on the anchor cap.
+    _fold_nl: list[int] | None = None
     _fold_indents: dict[int, int] = {}
     for m in _CORPUS_ID_PREFIX_RE.finditer(text):
         if _in_literal_ranges(m.start(), _lit, _lit_starts):
             continue
+        if _fold_nl is None:
+            _fold_nl = [mm.start() for mm in re.finditer(rb"\n", text)]
+            _fold_work += len(text)  # F-119: charge the full-buffer scan
+            if _fold_work > _fold_budget:
+                _exc = Refused("corpus folded-id scan exceeds the CPU budget; "
+                               "cannot verify rule-id uniqueness")
+                _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+                raise _exc
         _nl_idx = bisect.bisect_left(_fold_nl, m.start())
         _ls = _fold_nl[_nl_idx - 1] + 1 if _nl_idx else 0
         # F-88: charge folded work per distinct line containing an `id:`
@@ -1468,9 +1481,24 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                                   "cannot verify rule-id uniqueness")
         _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
         raise _exc
-    _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
+    # F-119: refuse on distinct-anchor count before the full-buffer
+    # _flow_depths_at scan / per-anchor span builds below.
+    if len({m.group(1) for m in anchor_matches}) > 20_000:
+        _exc = _AnchorCapRefused("corpus anchor scan exceeds the anchor cap; "
+                                  "cannot verify rule-id uniqueness")
+        _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+        raise _exc
     _span_budget = max(len(text) * 20, 1024 * 1024)
-    _span_work = 0
+    # F-119: charge the already-paid full-buffer _literal_ranges scan and
+    # the _flow_depths_at scan below against the span budget.
+    _span_work = len(text)
+    _depths = _flow_depths_at(text, [m.start() for m in anchor_matches])
+    _span_work += len(text)
+    if _span_work > _span_budget:
+        _exc = Refused("corpus anchor scan exceeds the CPU budget; "
+                       "cannot verify rule-id uniqueness")
+        _exc.partial_ids = set(ids)  # type: ignore[attr-defined]
+        raise _exc
     for anchor in anchor_matches:
         if len(anchor_spans) > 20_000:
             _exc = _AnchorCapRefused("corpus anchor scan exceeds the anchor cap; "
@@ -1589,7 +1617,17 @@ def _compressed_filler_tail(suffix: bytes) -> bytes:
     """
     cut = max(0, len(suffix) - _SCAN_OVERLAP)
     synth = b""
-    for tok in re.finditer(_FILLER, suffix):
+    # F-117: _FILLER matches one whitespace byte per token, so iterating it
+    # from 0 cost ~1M Python iterations per 1MiB space run. Coalesce
+    # whitespace runs and start at the cut's line: a non-whitespace filler
+    # token containing `cut` cannot start before that line (comments end
+    # at the newline; tags/anchors/block headers exclude whitespace), and
+    # a whitespace token there yields the same synth as the old scan.
+    _coalesced = re.compile(
+        rb"(?:\s+|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|%[^\s,\[\]{}]+"
+        rb"|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)")
+    _line_start = suffix.rfind(b"\n", 0, cut + 1) + 1
+    for tok in _coalesced.finditer(suffix, _line_start):
         if tok.end() <= cut:
             continue
         if tok.start() > cut:
@@ -1661,11 +1699,24 @@ def _next_overlap(buffer: bytes) -> bytes:
     # block-scalar content), as _scan_corpus_ids/_collect do; a fake
     # anchor there must not become the latest qualifying anchor and
     # orphan the real block anchor's continuation.
-    _lit = _literal_ranges(buffer)
-    _lit_starts = [r[0] for r in _lit]
-    _anchor_matches = [m for m in _ANCHOR_RE.finditer(buffer)
-                       if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
-    _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
+    # F-119: only pay the full-buffer literal/flow scans when an anchor
+    # token exists at all, and charge both scans to the span-work budget
+    # below (_awork) instead of charging bytes only.
+    _raw_anchor_matches = list(_ANCHOR_RE.finditer(buffer))
+    _scan_charge = 0
+    if _raw_anchor_matches:
+        _lit = _literal_ranges(buffer)
+        _lit_starts = [r[0] for r in _lit]
+        _anchor_matches = [m for m in _raw_anchor_matches
+                           if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
+        _adepths = _flow_depths_at(buffer, [x.start() for x in _anchor_matches])
+        _scan_charge = 2 * len(buffer)
+        if _scan_charge > max(len(buffer) * 8, 1024 * 1024):
+            raise Refused("corpus anchor scan exceeds the CPU budget; "
+                          "cannot verify rule-id uniqueness")
+    else:
+        _anchor_matches = []
+        _adepths = {}
 
     def _structural(am) -> bool:
         # A following-line block or flow value can really contain the
@@ -1700,7 +1751,7 @@ def _next_overlap(buffer: bytes) -> bytes:
     _floored_am = None
     _encloser = None
     _earliest_qual = None  # F-118: earliest span reaching buffer end
-    _awork = 0
+    _awork = _scan_charge
     _seen_qual = 0
     _seen_total = 0
     for am in reversed(_anchor_matches):
@@ -2067,16 +2118,32 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
                     _try_collect(text)
                     read_total = len(text)
-                    scanned_total = len(text)  # F-72: overlap-rescan CPU budget
+                    # F-72/F-119: charge each buffer 4x for the repeated
+                    # literal/flow/anchor scans in scan+collect+overlap.
+                    scanned_total = len(text) * 4
                     while size_at_open is None or read_total < size_at_open:
                         if _scan_failed[0]:
                             break
                         chunk = handle.read(64 * 1024)
                         if not chunk:
                             break
+                        # F-118: a short read is not a chunk boundary;
+                        # fill to 64KiB (or size_at_open) before scanning,
+                        # else scanned_total charges len(buffer) per tiny
+                        # read and trips the CPU budget, skipping the file.
+                        while len(chunk) < 64 * 1024 and (
+                                size_at_open is None
+                                or read_total + len(chunk) < size_at_open):
+                            _want = 64 * 1024 - len(chunk)
+                            if size_at_open is not None:
+                                _want = min(_want, size_at_open - read_total - len(chunk))
+                            _more = handle.read(_want)
+                            if not _more:
+                                break
+                            chunk += _more
                         read_total += len(chunk)
                         buffer = overlap + chunk
-                        scanned_total += len(buffer)
+                        scanned_total += len(buffer) * 4  # F-119: see above
                         if scanned_total > max(size_at_open or read_total, MAX_CORPUS_RULE_BYTES) * 20:
                             _scan_failed_warn(Refused(
                                 f"corpus rule {path.name}: scan exceeds the CPU budget"))
@@ -2252,7 +2319,7 @@ def check_rule(raw: bytes, existing_ids: set[str]) -> str:
 _NO_SNAPSHOT = object()
 
 
-def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | object = _NO_SNAPSHOT) -> bytes:
+def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | object = _NO_SNAPSHOT) -> bytes:
     """HEAD's bindings file with one shadow binding for `rule_id` appended.
 
     HEAD is authoritative: the new content is always generated from
@@ -2263,6 +2330,12 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
     rollback, so a pre-modified working-tree file cannot smuggle extra
     bindings into the admission.
     """
+    # F-120: None (or any non-bytes) is not _NO_SNAPSHOT: refuse instead
+    # of silently skipping the HEAD-vs-working-tree comparison below.
+    if existing is None or (existing is not _NO_SNAPSHOT
+                            and not isinstance(existing, bytes)):
+        raise Refused(f"{BINDINGS}: a bindings snapshot is required; "
+                      "refusing to skip the working-tree check")
     # `existing` is only compared with HEAD below (F-97).
     # One raw-bytes read (F-91), pinned by OID (F-115): resolve
     # HEAD:BINDINGS to its blob OID first, then size-check and read that
@@ -2294,7 +2367,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | objec
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    if existing is not _NO_SNAPSHOT and existing is not None and existing != raw:
+    if existing is not _NO_SNAPSHOT and existing != raw:
         # F-97/F-131: refuse to silently discard pre-modified working-tree
         # bindings; a pre-existing empty file (b"") differs too -- only a
         # genuinely missing file arrives as _NO_SNAPSHOT from admit_author.
@@ -2887,6 +2960,11 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
         # _atomic_write_bytes recreate) a deliberately removed deploy/
         # tree; refuse instead, so creation/rollback never guess.
         raise
+    except Refused as exc:
+        # F-116: _parent_dir_fd_impl raises plain Refused for a symlink /
+        # not-a-directory parent (ELOOP wording included); keep it, but
+        # name the bindings file so the snapshot refusal is attributable.
+        raise Refused(f"{path.name}: cannot read ({exc})") from exc
     except (OSError, ValueError) as exc:  # F-99/F-114: never leak raw errors past the snapshot
         raise Refused(f"{path.name}: cannot read ({exc})") from exc
     try:
@@ -3029,6 +3107,11 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                 except _ParentMissing:
                     # F-95: deploy/ removed mid-admission = our file gone.
                     current_existed, current = False, None
+                except Refused as exc:
+                    # F-116: deploy/ replaced by a symlink/not-dir midway:
+                    # cannot verify or restore through it; warn, never follow.
+                    print(f"warning: could not restore {BINDINGS} ({exc})")
+                    return False
                 if current_existed and current != bindings:
                     print(f"warning: could not restore {BINDINGS} (changed concurrently)")
                     return False
