@@ -154,17 +154,27 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, shutil
+          import json, os, re, shutil
           verdict = json.load(open("verdict.json"))
           stem = str(verdict.get("stem", ""))
           rule = str(verdict.get("rule_path", "")).removeprefix("work/")
+          # Validate here too, before any copy: this job ran the model, and an
+          # unvalidated stem/rule_path would copy arbitrary runner files into
+          # the artifact. The write job re-validates everything (handoff.py).
+          if not re.fullmatch(r"[a-z0-9][a-z0-9_]{0,63}", stem):
+              raise SystemExit(f"refusing to package: stem is not a plain rule name: {stem!r}")
+          if not re.fullmatch(rf"rules/({'|'.join(('github', 'linux', 'stack'))})/{re.escape(stem)}\.yml", rule):
+              raise SystemExit(f"refusing to package: rule_path must be rules/<platform>/{stem}.yml, got: {rule!r}")
           os.makedirs("draft/files", exist_ok=True)
           shutil.copy("verdict.json", "draft/verdict.json")
           for rel in (rule, f"tests/{stem}/positive/001.json",
                       f"tests/{stem}/negative/001.json"):
+              src = os.path.join("work", rel)
+              if os.path.islink(src) or not os.path.isfile(src):
+                  raise SystemExit(f"refusing to package: {rel} is not a plain file")
               dest = os.path.join("draft/files", rel)
               os.makedirs(os.path.dirname(dest), exist_ok=True)
-              shutil.copy(os.path.join("work", rel), dest)
+              shutil.copy(src, dest)
           PY
 
       - name: Upload the draft
