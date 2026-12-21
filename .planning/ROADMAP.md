@@ -138,3 +138,8 @@ This update supersedes the Run 4 table for the phases listed.
 | U8 promotion standard | proposal (`docs/dac/promotion-standard.md`); owner decision |
 | U9 estate-signal packs | two shadow packs (detections #11) |
 | U10, U11 | designs (`docs/designs/`) |
+
+
+## Phase 9 addendum 2026-12-21 (Run 9)
+
+Merged: .github #67 (b5641c8) and detections #12 (6188ecb), Muse skipped by owner instruction (HITL R9-1); independent agent reviews are the record. U1 remains blocked (no recorded 5/5; G10). U6/U7 code is merged and proven on scratch artifacts; VPS installs are owner-gated (G14), so production still evaluates the frozen sample inbox. U8 is built (soak publisher + promote-check consumption); no binding is promoted until real soak evidence exists. U9 expanded: 6 Sigma rules and 11 packs, 21 packs bound shadow. G13 closed (pack_hash covers packs, R9-2). SPE-47677/47678 closed on Z2. Notion mirror blocked: workspace payment failed (`restricted_resource`).
