@@ -45,6 +45,38 @@ def run(argv):
     return code, buf.getvalue()
 
 
+class _PartialWriteHandle:
+    """Handle that writes a partial payload, then fails like a full disk."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._real.close()
+        return False
+
+    def write(self, data):
+        self._real.write(data[:1])
+        self._real.flush()
+        raise OSError("disk full")
+
+
+def _partial_open(needle):
+    import unittest.mock as mock
+
+    real_open = Path.open
+
+    def flaky(self_path, mode="r", *args, **kwargs):
+        if mode == "xb" and needle in str(self_path):
+            return _PartialWriteHandle(real_open(self_path, mode, *args, **kwargs))
+        return real_open(self_path, mode, *args, **kwargs)
+
+    return mock.patch.object(Path, "open", flaky)
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -182,6 +214,54 @@ class AuthorTests(Case):
     def test_refuses_a_rule_with_a_yaml_merge_key(self):
         self.stage(rule=RULE + "extra: &x {status: live}\n<<: *x\n")
         self.assertRefused("merge keys")
+
+    def test_a_quoted_merge_key_is_a_regular_key(self):
+        self.stage(rule=RULE + "'<<': literal\n")
+        self.assertEqual(self.admit()[0], 0)
+
+    def test_a_mid_write_failure_rolls_back_the_partial_file(self):
+        with _partial_open("positive"):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not write", out)
+        self.assertEqual(self.changed(), [])
+        self.assertFalse((self.repo / "tests/evil_shell/positive/001.json").exists())
+
+    def test_a_bindings_mid_write_failure_restores_the_original(self):
+        import unittest.mock as mock
+
+        real_write = Path.write_bytes
+        calls = []
+
+        def flaky(self_path, data=b"", *args, **kwargs):
+            if self_path.name == "bindings.json" and not calls:
+                calls.append(1)
+                real_write(self_path, data[:2])
+                raise OSError("disk full")
+            return real_write(self_path, data, *args, **kwargs)
+
+        original = (self.repo / "deploy/bindings.json").read_bytes()
+        with mock.patch.object(Path, "write_bytes", flaky):
+            code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not write", out)
+        self.assertEqual(self.changed(), [])
+        self.assertEqual((self.repo / "deploy/bindings.json").read_bytes(), original)
+
+    def test_refuses_an_intermediate_symlink_parent(self):
+        outside = self.tmp / "outside"
+        (self.repo / "rules").rename(outside)
+        (self.repo / "rules").symlink_to(outside, target_is_directory=True)
+        code, out = self.admit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("parent directory is a symlink", out)
+        self.assertFalse((outside / "linux/evil_shell.yml").exists())
+
+    def test_ensure_parent_refuses_a_broken_symlink_parent(self):
+        parent = self.tmp / "broken"
+        parent.symlink_to(self.tmp / "missing", target_is_directory=True)
+        with self.assertRaises(H.Refused):
+            H._ensure_parent(parent, [])
 
     def test_refuses_a_rule_with_duplicate_yaml_keys(self):
         self.stage(rule=RULE + "status: live\n")
@@ -391,6 +471,14 @@ class IntakeTests(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("destination of two drops", out)
         self.assertEqual(self.changed(), [])
+
+    def test_a_mid_write_failure_rolls_back_the_partial_file(self):
+        with _partial_open("cve-2026-0002"):
+            code, out = self.admit({"drops": [self.drop(), self.drop(id="CVE-2026-0002", indicators=[])]})
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not write", out)
+        self.assertEqual(self.changed(), [])
+        self.assertFalse((self.repo / "intel/2026-12-20-cve-2026-0002.json").exists())
 
     def test_a_write_failure_after_the_first_drop_rolls_back(self):
         import unittest.mock as mock

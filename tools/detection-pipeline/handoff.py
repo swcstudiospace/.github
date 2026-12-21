@@ -134,7 +134,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         seen: set[Any] = set()
         for key_node, _value_node in node.value:
-            if key_node.value == "<<":
+            if getattr(key_node, "value", None) == "<<" and getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
                 # A merge key can smuggle a second definition of id/status past
                 # this pre-pass; drafted rules simply do not use merges.
                 raise Refused("merge keys (<<) are not allowed in drafted rules")
@@ -230,8 +230,37 @@ def with_shadow_binding(repo: Path, rule_id: str) -> bytes:
     return (json.dumps(doc, indent=2) + "\n").encode()
 
 
-def _ensure_parent(parent: Path, created_dirs: list[Path]) -> None:
+def _ensure_parent(parent: Path, created_dirs: list[Path], root: Path | None = None) -> None:
     """mkdir `parent`, recording directories that did not exist for rollback."""
+    # Walk every existing component before creating anything under it: an
+    # intermediate symlink would redirect the writes outside the checkout.
+    # With `root`, only components at or below it are checked, so a symlinked
+    # ancestor above the checkout itself does not refuse a legitimate write.
+    if root is not None:
+        try:
+            relative = parent.relative_to(root)
+        except ValueError:
+            relative = Path(parent.name)
+            chain = [parent]
+        else:
+            chain = []
+            cursor = root
+            for part in relative.parts:
+                cursor = cursor / part
+                chain.append(cursor)
+            if not chain:
+                chain = [parent]
+    else:
+        chain = []
+        cursor = parent
+        while True:
+            chain.append(cursor)
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+    for prefix in chain:
+        if prefix.is_symlink():
+            raise Refused(f"{prefix.name or prefix}: parent directory is a symlink")
     missing = []
     cursor = parent
     while not cursor.exists():
@@ -239,10 +268,11 @@ def _ensure_parent(parent: Path, created_dirs: list[Path]) -> None:
         if cursor.parent == cursor:
             break
         cursor = cursor.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Refused(f"{parent.name}: could not create parent directory ({exc})") from exc
     created_dirs.extend(missing)
-    if parent.is_symlink():
-        raise Refused(f"{parent.name}: parent directory is a symlink")
 
 
 def _rollback(written: list[Path], created_dirs: list[Path]) -> None:
@@ -314,27 +344,31 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
     try:
         for rel, data in staged.items():
             dest = repo / rel
-            _ensure_parent(dest.parent, created_dirs)
+            _ensure_parent(dest.parent, created_dirs, repo)
+            written.append(dest)
             try:
                 with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
                     handle.write(data)
             except FileExistsError:
+                written.remove(dest)
                 raise Refused(f"{rel} already exists: a draft adds a detection, it never replaces one") from None
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
-            written.append(dest)
+        bindings_written = True
         try:
             bindings_path.write_bytes(bindings)
         except OSError as exc:
             raise Refused(f"could not write {BINDINGS} ({exc})") from exc
-        bindings_written = True
         require_exact_changes(repo, paths)
     except BaseException:
         # A failure halfway must not leave a partial admission behind.
         _rollback(written, created_dirs)
-        if bindings_written and original_bindings is not None:
+        if bindings_written:
             with contextlib.suppress(OSError):
-                bindings_path.write_bytes(original_bindings)
+                if original_bindings is not None:
+                    bindings_path.write_bytes(original_bindings)
+                else:
+                    bindings_path.unlink(missing_ok=True)
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
             "summary": clean(verdict.get("summary"))}
@@ -452,16 +486,17 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     created_dirs: list[Path] = []
     try:
         for dest, rel, payload in staged:
-            _ensure_parent(dest.parent, created_dirs)
+            _ensure_parent(dest.parent, created_dirs, repo)
+            written_paths.append(dest)
             try:
                 with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
                     handle.write(payload)
             except FileExistsError:
+                written_paths.remove(dest)
                 raise Refused(f"{rel} already exists") from None
             except OSError as exc:
                 raise Refused(f"could not write {rel} ({exc})") from exc
             written.append(rel)
-            written_paths.append(dest)
         require_exact_changes(repo, written)
     except BaseException:
         _rollback(written_paths, created_dirs)
