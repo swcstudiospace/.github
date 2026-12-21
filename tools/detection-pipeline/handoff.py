@@ -1122,6 +1122,12 @@ def _next_overlap(buffer: bytes) -> bytes:
         if _hi < len(buffer):
             continue
         _seen_qual += 1
+        if _latest is not None and am.start() < len(buffer) - (MAX_CORPUS_RULE_BYTES + 1):
+            # F-105: a non-latest qualifying span below the retention floor
+            # would be dropped (only the latest/enclosing span is retained);
+            # a pending alias for it could lose its UUID, so refuse.
+            raise Refused("corpus anchor scan exceeds retention; "
+                          "cannot verify rule-id uniqueness")
         if _latest is None:
             # F-100: cap retention at the bound instead of refusing every
             # draft; the retained tail is still scanned next chunk.
@@ -1137,7 +1143,7 @@ def _next_overlap(buffer: bytes) -> bytes:
         if am.start() < _latest and _lo <= _latest < _hi and _structural(am):
             if len(buffer) - am.start() <= MAX_CORPUS_RULE_BYTES + 1:
                 _encloser = am.start()
-            break
+            # No break (F-105): keep scanning for dropped floored spans.
     if _encloser is not None:
         start = _encloser
     elif _latest is not None:
@@ -1289,6 +1295,16 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 if len(text) > MAX_CORPUS_RULE_BYTES:
                     print(f"warning: skipping oversized corpus rule {path} "
                           f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+                    # F-106: without a size bound the loop scans to EOF and
+                    # the size-change checks below are skipped, silently
+                    # truncating a growing file. Derive the bound from
+                    # fstat, else fail closed.
+                    if size_at_open is None:
+                        if stat_at_open is not None:
+                            size_at_open = stat_at_open[2]
+                        else:
+                            raise Refused(f"corpus rule {path.name}: cannot stat during scan; "
+                                          "cannot verify rule-id uniqueness")
                     # Scan the whole file in bounded chunks (with overlap so an id
                     # straddling a chunk boundary is still seen): padding before
                     # the id must not push it past the first bounded read.
@@ -1308,6 +1324,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     _scan_incomplete = False
 
                     def _collect(buf: bytes) -> None:
+                        nonlocal _scan_incomplete
                         if _collect_exceeded[0]:
                             return
                         _clit = _literal_ranges(buf)
@@ -1327,8 +1344,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                                 buf, am.start(), am.end(), _cdepths.get(am.start()))
                             _collect_work[0] += _hi - _lo
                             if _collect_work[0] > _collect_budget:
-                                raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
-                                              "cannot verify rule-id uniqueness")
+                                # F-106: warn-and-keep as the comment above
+                                # claims, not a propagating Refused.
+                                _collect_exceeded[0] = True
+                                _scan_incomplete = True
+                                print(f"warning: skipping oversized corpus rule {path} "
+                                      "(anchor scan exceeds the CPU budget)")
+                                return
                             span = buf[_lo:_hi]
                             uuids = _UUID_RE.findall(span)
                             if uuids:
@@ -1586,7 +1608,13 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
         normalized = Path(os.path.normpath(parent))
         anchor, parts = Path(normalized.anchor), normalized.parts[1:]
     else:
-        anchor, parts = Path("."), parent.parts
+        # F-107: anchor a relative parent at its absolute spelling (lexical
+        # abspath, like the rooted case) so created_dirs match rollback
+        # under any root spelling; a relative '..' stays traversal.
+        if ".." in parent.parts:
+            raise Refused("..: parent directory traversal is not allowed")
+        normalized = Path(os.path.abspath(parent))
+        anchor, parts = Path(normalized.anchor), normalized.parts[1:]
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     # F-123: even without a root, every component below the anchor (`/` or
     # `.`) opens O_NOFOLLOW, so a direct caller cannot be redirected through
@@ -1596,7 +1624,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     # O_NOFOLLOW so a symlinked root path does not refuse a legitimate
     # write (when parent == root there are no components below it to pin).
     # Components below root still open O_NOFOLLOW via `flags`.
-    anchor_flags = flags if root is None else flags & ~getattr(os, "O_NOFOLLOW", 0)
+    anchor_flags = flags & ~getattr(os, "O_NOFOLLOW", 0)  # F-107: anchor exempt, components pinned
     # Pin the anchor inode at entry: a root swapped for a symlink after the
     # containment check opens a different directory, whose (dev, ino) will
     # not match the fstat of the fd we actually opened (F-61). A legitimately
@@ -1928,6 +1956,8 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             # regular-file update (symlink/hardlink are caught above, a
             # content change is not): dest must still hold the snapshot.
             want_existed, want = expected
+            if want is None:
+                want = b""  # F-108: same coercion as the pre-replace check below
             if not want_existed:
                 if second_info is not None:
                     raise Refused(f"{path.name}: changed concurrently")
@@ -2404,7 +2434,7 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
 
 def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshold: float) -> str:
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
-    if not isinstance(threshold, (int, float)):  # F-105: refuse, never mask as no-crossing
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):  # F-109: refuse, never mask as no-crossing
         raise Refused(f"threshold must be a number, got: {threshold!r}")
     try:
         data = json.loads(clusters_path.read_text())
@@ -2421,16 +2451,16 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     # exactly as before instead of breaking the report.
     def _count(entry: dict, field: str) -> Any:
         value = entry.get(field, 0)
-        # F-108: booleans are ints in legacy producers; render/compare as
-        # before (True/False, True >= 0/1) instead of silently zeroing.
-        if not isinstance(value, (int, float)):
+        # F-109: booleans are not numeric counts (bool-is-int quirk); like
+        # other non-numeric values they render as 0 and never qualify.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             return 0
         return value
 
     def _over_threshold(entry: dict) -> bool:
         false_positive = entry.get("false_positive")
-        if not isinstance(false_positive, (int, float)):
-            return False
+        if isinstance(false_positive, bool) or not isinstance(false_positive, (int, float)):
+            return False  # F-109: True must not cross a threshold of 1
         # F-66: NaN never qualifies, on either the direct-comparison or
         # OverflowError path (handle it once, before either).
         if isinstance(threshold, float) and math.isnan(threshold):

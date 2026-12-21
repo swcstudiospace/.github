@@ -859,13 +859,57 @@ class AuthorTests(Case):
                 with self.assertRaises(H.Refused):
                     H.admit_intake(self.tmp / "items/new-items.json",
                                    self.tmp / "drops/drops.json", self.repo, bad_date)
-        # F-108: boolean counts render/compare as legacy ints.
+        # F-109: boolean counts are non-numeric: render 0, never cross.
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": true, '
                           '"false_positive": true, "true_positive": false}]}')
         body = H.build_tune_report(path, None, 1.0)
-        self.assertIn("True", body)
-        self.assertIn("crossed the false-positive threshold", body)
+        self.assertIn("| `x` | 0 | 0 | 0 |", body)
+        self.assertIn("No rule crossed", body)
+        # F-105: floored non-latest qualifying anchor refuses, not dropped.
+        with self.assertRaises(H.Refused):
+            H._next_overlap(b"x: &early |\n  " + b"y" * (H.MAX_CORPUS_RULE_BYTES - 2000) +
+                            b"\n  z: &late |\n   " + b"w" * 4000 + b"\n")
+        # F-106: seek failure + no fstat in oversized scan fails closed.
+        _big = b"# " + b"z" * (H.MAX_CORPUS_RULE_BYTES + 1) + b"\n"
+
+        class _NoSeekHandle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def seek(self, *a, **k):
+                raise OSError("no seek")
+
+            def fileno(self):
+                raise OSError("no fileno")
+
+            def read(self, size=-1):
+                return _big if size is None or size < 0 else _big[:size]
+
+        with mock.patch.object(Path, "open", lambda self, *a, **k: _NoSeekHandle()):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
+        # F-107: relative parent records absolute created dirs.
+        _cwd = os.getcwd()
+        created_rel: list[Path] = []
+        try:
+            os.chdir(self.tmp)
+            H._ensure_parent(Path("relsub"), created_rel, None)
+        finally:
+            os.chdir(_cwd)
+        self.assertEqual(created_rel, [self.tmp / "relsub"])
+        # F-108: expected (True, None) coerces consistently to b"".
+        _empty = self.repo / "deploy/empty.json"
+        _empty.write_bytes(b"")
+        H._atomic_write_bytes(_empty, b"{}", self.repo, [], expected=(True, None))
+        self.assertEqual(_empty.read_bytes(), b"{}")
+        _empty.write_bytes(b"x")
+        with self.assertRaises(H.Refused):
+            H._atomic_write_bytes(_empty, b"{}", self.repo, [], expected=(True, None))
+        self.assertEqual(_empty.read_bytes(), b"x")
 
     def test_round6_fail_closed_modes_and_exact_expansion(self):
         import os
