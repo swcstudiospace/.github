@@ -1847,12 +1847,14 @@ def _compressed_filler_tail(suffix: bytes) -> bytes:
         if tok.start() > cut:
             break  # cut is in the partial-UUID tail after the filler
         token = tok.group()
-        if token.startswith(b"#"):
+        if tok.start() == cut:
+            synth = b""  # retained tail already starts with the whole token
+        elif token.startswith(b"#"):
             synth = b"#"
         elif token.startswith(b"!!"):
-            synth = b"!!"
+            synth = b"!" * min(cut - tok.start(), 2)
         elif token.startswith(b"!"):
-            synth = b"!"
+            synth = b"!" * min(cut - tok.start(), 1)
         elif token.startswith(b"&"):
             synth = b"&"
         elif token[:1] in (b">", b"|"):

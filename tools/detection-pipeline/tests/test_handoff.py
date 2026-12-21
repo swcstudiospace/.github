@@ -792,7 +792,7 @@ class AuthorTests(Case):
             raise AssertionError(args)
 
         with mock.patch.object(H, "git_bytes", fake_git):
-            generated = H.with_shadow_binding(self.repo, RULE_ID)
+            generated = H.with_shadow_binding(self.repo, RULE_ID, original)
         self.assertIn(NEW_BINDING, json.loads(generated)["bindings"])
         self.assertTrue(all("HEAD:" not in a for call in seen[1:] for a in call))
         # F-131: a pre-existing empty bindings file differs from HEAD and
@@ -1096,7 +1096,8 @@ class AuthorTests(Case):
         import unittest.mock as mock
         with mock.patch.object(H, "git_bytes", side_effect=OSError("no git")):
             with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID)
+                H.with_shadow_binding(self.repo, RULE_ID,
+                                      (self.repo / "deploy/bindings.json").read_bytes())
         # F-117: impossible calendar dates and non-str dates are Refused.
         for bad_date in ("2026-99-99", "2026-02-30", 20261220):
             with self.subTest(bad_date=bad_date):
@@ -1290,7 +1291,8 @@ class AuthorTests(Case):
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
         with mock.patch.object(H, "git_bytes", fake_git):
             with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID)
+                H.with_shadow_binding(self.repo, RULE_ID,
+                                      (self.repo / "deploy/bindings.json").read_bytes())
 
     def test_bindings_restore_is_retried_once(self):
         # F-80: require_exact_changes fails (ignored tests/), the first
@@ -1342,7 +1344,8 @@ class AuthorTests(Case):
                           '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
         self.assertIn(huge, H.build_tune_report(path, None, 3.0))
         self.assertIn("No rule crossed", H.build_tune_report(path, None, 10 ** 400))
-        self.assertIn("No rule crossed", H.build_tune_report(path, None, float("nan")))  # F-66
+        with self.assertRaises(H.Refused):  # F-120: non-finite threshold refuses, never a no-crossing report
+            H.build_tune_report(path, None, float("nan"))
         # F-98: huge false_positive int vs a float threshold (OverflowError path).
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": 1, "false_positive": ' + huge + '}]}')
@@ -1612,7 +1615,8 @@ class AuthorTests(Case):
             return b"{}"
         with mock.patch.object(H, "git_bytes", fake_git_size):
             with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID)
+                H.with_shadow_binding(self.repo, RULE_ID,
+                                      (self.repo / "deploy/bindings.json").read_bytes())
         self.assertEqual(shown, [])
         # F-97: deeply nested bindings JSON refuses, not RecursionError.
         def fake_git_deep(repo, *args):
@@ -1621,7 +1625,7 @@ class AuthorTests(Case):
             return b"10" if args and args[0] == "cat-file" and args[1] == "-s" else b"[" * 10000 + b"]" * 10000
         with mock.patch.object(H, "git_bytes", fake_git_deep):
             with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID)
+                H.with_shadow_binding(self.repo, RULE_ID, b"[" * 10000 + b"]" * 10000)
         # F-96: a failing partial write leaves the destination intact.
         target = self.repo / "deploy/bindings.json"
         original = target.read_bytes()
@@ -1758,6 +1762,8 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused) as ctx:
             H.with_shadow_binding(self.repo, RULE_ID, None)
         self.assertIn("snapshot", str(ctx.exception))
+        with self.assertRaises(H.Refused):  # F-118: omitting `existing` also refuses
+            H.with_shadow_binding(self.repo, RULE_ID)
         # F-116: a Refused (ELOOP/symlink) from _parent_dir_fd keeps its
         # wording and names the bindings file.
         with mock.patch.object(H, "_parent_dir_fd", side_effect=H.Refused(
@@ -1770,6 +1776,13 @@ class AuthorTests(Case):
         tail = H._compressed_filler_tail(b" " * 1_000_000)
         self.assertTrue(tail.startswith(b"id:"))
         self.assertLessEqual(len(tail), 3 + 1 + H._SCAN_OVERLAP)
+        # F-119: a cut at (or one `!` into) a `!!` tag must not duplicate
+        # the bangs (`!!!!tag`/`!!!tag` never tokenises as filler).
+        for _prefix in (b"", b"!"):
+            _retained = b"!!str\n" + b" " * (H._SCAN_OVERLAP - len(b"!!str\n"))
+            _tail = H._compressed_filler_tail(b" " * 1000 + _prefix + _retained)
+            self.assertTrue(_tail.startswith(b"id:!!str\n"), _tail[:20])
+            self.assertEqual(H._scan_corpus_ids(_tail + RULE_ID.encode()), {RULE_ID})
         # F-119: distinct-anchor cap refuses early, salvaging direct ids.
         anchors = b"\n".join(b"x%d: &a%d v" % (i, i) for i in range(20_001))
         with self.assertRaises(H._AnchorCapRefused) as ctx:
