@@ -926,8 +926,11 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
     # F-122: also the verbatim spelling and named (%TAG) handles, which
     # resolve to the same binary tag; candidates are still only kept
     # when their payload decodes to exactly a UUID.
+    # F-123: also the primary-handle spelling `!binary` (`%TAG ! ...`),
+    # excluding the `!binary` suffix of `!!binary`.
     _cand: dict[int, re.Match] = {}
     for _pat in (rb"!!binary(?![A-Za-z0-9+/=])",
+                 rb"(?<![A-Za-z0-9_!])!binary(?![^\s,\[\]{}#\"'])",
                  rb"!<tag:yaml\.org,2002:binary>",
                  rb"![A-Za-z0-9_-]+![^\s,\[\]{}#\"']*"):
         for _m in re.finditer(_pat, data):
@@ -943,8 +946,11 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
         nonlocal _work
         _work += n
         if _work > _budget:
-            raise Refused("corpus binary scan exceeds the CPU budget; "
-                          "cannot verify rule-id uniqueness")
+            # F-126: carry ids already collected so callers can salvage.
+            _exc = Refused("corpus binary scan exceeds the CPU budget; "
+                           "cannot verify rule-id uniqueness")
+            _exc.partial_ids = set(found)  # type: ignore[attr-defined]
+            raise _exc
 
     for m in sorted(_cand.values(), key=lambda _m: _m.start()):
         if lit is not None and _in_literal_ranges(m.start(), lit, lit_starts):
@@ -954,6 +960,12 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
         if line_end < 0:
             line_end = len(data)
         first = data[pos:line_end].split(b"#", 1)[0].strip()
+        # F-124: node properties may sit between tag and payload on the
+        # same line (`!!binary &a <b64>`, `!!binary &a >`); skip leading
+        # anchor/tag tokens (a base64 payload never starts with &/!).
+        while first[:1] in (b"&", b"!"):
+            _parts = first.split(None, 1)
+            first = _parts[1].strip() if len(_parts) > 1 else b""
         tokens: list[bytes] = []
         if first[:1] in (b">", b"|") or not first:
             p = line_end + 1
@@ -965,8 +977,12 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                 if not line:
                     p = end + 1
                     continue
-                if re.fullmatch(rb"[A-Za-z0-9+/=]+", line):
-                    tokens.append(line)
+                # F-124: a property token may precede the payload here too.
+                _ltoks = line.split()
+                while _ltoks and _ltoks[0][:1] in (b"&", b"!"):
+                    _ltoks.pop(0)
+                if _ltoks and all(re.fullmatch(rb"[A-Za-z0-9+/=]+", _t) for _t in _ltoks):
+                    tokens.extend(_ltoks)
                     p = end + 1
                     continue
                 break
@@ -1000,6 +1016,9 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                 _cont: list[bytes] = []
                 _bad = False
                 for _raw in _line.split(b" #", 1)[0].split():
+                    # F-124: skip a leading property token on this line.
+                    if not _cont and _raw[:1] in (b"&", b"!"):
+                        continue
                     _tok = _raw.strip(b"\"',]}")
                     if not re.fullmatch(rb"[A-Za-z0-9+/=]+", _tok):
                         _bad = True
@@ -1033,7 +1052,11 @@ def _span_uuids(span: bytes) -> set[str]:
     # F-99: a !!binary token inside quoted literal text in the span is
     # prose, not a tag; judge it against the span's literal ranges.
     _lit = _literal_ranges(span)
-    found.update(_binary_uuids(span, _lit, [r[0] for r in _lit]))
+    try:
+        found.update(_binary_uuids(span, _lit, [r[0] for r in _lit]))
+    except Refused as _exc:  # F-126: carry already-found span ids
+        _exc.partial_ids = set(found) | set(getattr(_exc, "partial_ids", set()) or set())  # type: ignore[attr-defined]
+        raise
     return found
 
 
@@ -1373,7 +1396,11 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
         _v = _uuid_text(m.group(1))
         if _v is not None:
             ids.add(_v)
-    ids.update(_binary_uuids(text, _lit, _lit_starts))  # F-110: !!binary id values
+    try:
+        ids.update(_binary_uuids(text, _lit, _lit_starts))  # F-110: !!binary id values
+    except Refused as _exc:  # F-126: salvage directly visible ids
+        _exc.partial_ids = set(ids) | set(getattr(_exc, "partial_ids", set()) or set())  # type: ignore[attr-defined]
+        raise
     # F-105: a folded plain scalar (or backslash-continued double-quoted
     # scalar) splits the UUID across lines/indented continuations, so the
     # contiguous payload regex misses it; join the id line plus its
@@ -1548,7 +1575,14 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                                    "cannot verify rule-id uniqueness")
                     _exc.partial_ids = _p  # type: ignore[attr-defined]
                     raise _exc
-                uuids = _span_uuids(span)
+                try:
+                    uuids = _span_uuids(span)
+                except Refused as _exc:  # F-126: salvage ids/resolved-so-far
+                    _p = set(ids) | set(found) | set(getattr(_exc, "partial_ids", set()) or set())
+                    for _v in cache.values():
+                        _p.update(_v)
+                    _exc.partial_ids = _p  # type: ignore[attr-defined]
+                    raise
                 if uuids:
                     found.update(uuids)
                 # F-98/F-95: alias/anchor tokens inside literal text are
@@ -1667,9 +1701,8 @@ def _next_overlap(buffer: bytes) -> bytes:
     # F-121: one UUID pass for the whole buffer; a suffix contains a
     # UUID iff the last UUID starts at/after it (a UUID cannot span the
     # `id:` colon), instead of a UUID search + suffix copy per match.
-    _last_uuid = -1
-    for _um in _UUID_RE.finditer(buffer):
-        _last_uuid = _um.start()
+    # F-125: no last-UUID shortcut -- a UUID inside filler (e.g. a
+    # comment) must not skip the filler-or-partial check below.
     _view = memoryview(buffer)
     for m in reversed(list(_CORPUS_ID_PREFIX_RE.finditer(buffer))):
         # F-114: retention cap is MAX+1 bytes (the first read is MAX+1), so
@@ -1677,7 +1710,7 @@ def _next_overlap(buffer: bytes) -> bytes:
         # a floor of len-MAX (=1 on the first buffer).
         if m.start() >= tail:
             continue
-        if _last_uuid < m.end() and _suffix_is_filler_or_partial(_view[m.end():]):
+        if _suffix_is_filler_or_partial(_view[m.end():]):
             if len(buffer) - m.start() > MAX_CORPUS_RULE_BYTES + 1:
                 # F-110: long filler alone must not refuse (buffer here is
                 # retained overlap + a 64KiB chunk, so this length is not
@@ -2058,6 +2091,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         try:
                             _collect(buf)
                         except Refused as exc:
+                            ids.update(getattr(exc, "partial_ids", set()) or set())  # F-126
                             _scan_failed_warn(exc)
 
                     _try_scan(text)

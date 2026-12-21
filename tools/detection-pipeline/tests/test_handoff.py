@@ -627,6 +627,28 @@ class AuthorTests(Case):
             overlap = H._next_overlap(buffer)
             self.assertTrue(overlap.startswith(b"id:"), overlap[:20])
 
+    def test_round7_binary_handle_anchor_overlap_partial(self):
+        import base64
+        _b64 = base64.b64encode(RULE_ID.encode())
+        # F-123: primary %TAG handle `!binary`.
+        self.assertEqual(H._scan_corpus_ids(
+            b"%TAG ! tag:yaml.org,2002:\nid: !binary " + _b64 + b"\n"), {RULE_ID})
+        # F-124: anchor between tag and inline/block payload.
+        self.assertEqual(H._scan_corpus_ids(b"id: !!binary &a " + _b64 + b"\n"), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(b"id: !binary &a " + _b64 + b"\n"), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(b"id: !!binary &a >\n  " + _b64 + b"\n"), {RULE_ID})
+        # F-125: full UUID in filler comment + partial at buffer end.
+        buffer = b"id: # " + OLD_ID.encode() + b"\n" + b" " * 300 + RULE_ID[:10].encode()
+        self.assertTrue(H._next_overlap(buffer).startswith(b"id:"), H._next_overlap(buffer)[:20])
+        # F-126: binary budget refusal salvages direct/binary ids found.
+        blowup = b"!!binary " * 2000 + b"\n" + b"  QUJD\n" * 2000
+        with self.assertRaises(H.Refused) as _ctx:
+            H._scan_corpus_ids(b"id: " + RULE_ID.encode() + b"\n" + blowup)
+        self.assertIn(RULE_ID.lower(), _ctx.exception.partial_ids)
+        with self.assertRaises(H.Refused) as _ctx:
+            H._scan_corpus_ids(b"id: !!binary " + _b64 + b"\n" + blowup)
+        self.assertIn(RULE_ID.lower(), _ctx.exception.partial_ids)
+
     def test_round8_corpus_expansion_atomic_and_threshold_edges(self):
         import os
         import unittest.mock as mock
