@@ -48,3 +48,8 @@ Queued (after merge): set PR State and the Linear states of the In Review nodes 
 Linear (graph ut-7310601d28-9807b5f6 nodes are the Run 8 graph; Run 9 nodes SPE-52903 to SPE-52912 under SPE-47662): 30 sub-issues and nodes C,D,E,G,H,I,J set Done with PR links (#67 org: C,D,E,F,I,J; #12 detections: G,H). F (SPE-52903) stays In Progress on SPE-52943. SPE-52916 (detections caller re-pin) and SPE-52927 (template re-sync) stay open. SPE-47677 and SPE-47678 closed Done on the Z2 superseded record with evidence comments.
 
 Notion: BLOCKED. Every read returns `restricted_resource` ("access limited because a payment failed; a workspace owner can pay the unpaid invoice"). R9 Issue/Sub-Issue rows were not created and existing rows were not updated in this pass. Retry the mirror after the invoice is paid; Linear is the current record.
+
+
+## Sync pass 2026-12-21 (Run 11)
+
+Linear: SPE-52916 Done (detections #15 + #16 merged at Muse pass). SPE-52575 (U1) commented with per-head verdicts: recorded 5/5 recreations for #60/#63/#64, dispositions for #61/#62/#65/#66/#67; node stays In Progress (no historical 5/5 attainable for superseded trees). SPE-52927 commented: full inventory (~100 repos behind; only .github current), detections synced, marketing exemplar #324 open at template-level findings. Parent SPE-47662 updated. Notion still blocked (workspace payment failed, `restricted_resource` — unchanged since Run 9 probes).
