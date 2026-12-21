@@ -359,8 +359,62 @@ class AuthorTests(Case):
         with self.assertRaises(H.Refused):
             H._ensure_parent(parent, [])
 
+    def test_parent_dir_fd_follows_a_symlinked_checkout_root(self):
+        # The checkout root itself may be reached through a symlink (its
+        # final component included); only components below root are pinned
+        # O_NOFOLLOW, so this must not refuse, while a symlinked component
+        # below root still must.
+        import os
+
+        real = self.tmp / "real-repo"
+        real.mkdir()
+        link = self.tmp / "link-repo"
+        link.symlink_to(real, target_is_directory=True)
+        fd = H._parent_dir_fd(link, [], link)
+        os.close(fd)
+        H._ensure_parent(link / "sub" / "deep", [], link)
+        self.assertTrue((real / "sub" / "deep").is_dir())
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (real / "evil").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(H.Refused):
+            H._ensure_parent(link / "evil" / "deep", [], link)
+        self.assertFalse((outside / "deep").exists())
+
     def test_refuses_a_rule_with_duplicate_yaml_keys(self):
         self.stage(rule=RULE + "status: live\n")
+        self.assertRefused("duplicate")
+
+    def test_deeply_nested_maps_are_checked_once_not_per_ancestor(self):
+        # _check_tree used to re-walk the whole subtree from every nested
+        # mapping (O(n^2) scalar-key constructions on deeply nested drafts
+        # within the size cap); the visited set is now loader-lifetime, so
+        # scalar-key constructions stay linear in the mapping count.
+        import unittest.mock as mock
+
+        depth = 100
+        doc = "extra: " + "{a: " * depth + "1" + "}" * depth + "\n"
+        real = H._UniqueKeyLoader.construct_object
+        seen_nodes = []
+
+        def counting(self_, node, deep=False):
+            seen_nodes.append(node)
+            return real(self_, node, deep=deep)
+
+        with mock.patch.object(H._UniqueKeyLoader, "construct_object", counting):
+            data = H._load_yaml(doc, H._UniqueKeyLoader, "draft rule", limit=H.MAX_RULE_BYTES)
+        self.assertIsInstance(data, dict)
+        scalar_keys = [n for n in seen_nodes if isinstance(n, H.yaml.ScalarNode)]
+        # One key construction per mapping from _check_tree plus one per
+        # node from normal construction; re-walking per ancestor would
+        # construct ~depth^2/2 keys (infeasible to bound loosely).
+        self.assertLess(len(scalar_keys), 6 * depth)
+
+    def test_refuses_a_duplicate_key_at_the_bottom_of_deep_nesting(self):
+        nested = "{a: 1, a: 2}"
+        for _ in range(50):
+            nested = "{a: " + nested + "}"
+        self.stage(rule=RULE + f"extra: {nested}\n")
         self.assertRefused("duplicate")
 
     def test_legacy_corpus_merge_and_duplicate_keys_do_not_block_admission(self):

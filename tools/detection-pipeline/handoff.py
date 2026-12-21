@@ -135,17 +135,27 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     than the one that was admitted (review finding, PR #82 round 3).
     """
 
+    def __init__(self, stream):
+        super().__init__(stream)
+        # Node ids already checked by _check_tree, shared across every
+        # construct_mapping call on this loader (see _check_tree).
+        self._checked_tree_ids: set[int] = set()
+
     def _check_tree(self, root_node) -> None:
         """Refuse merge keys, duplicate keys and complex keys anywhere in the tree.
 
         Walks the composed node graph (not constructed objects) with a
-        visited set, so merges nested in values/sequences are caught even
-        when construction is deferred (deep=False), and recursive/aliased
-        anchors terminate instead of recursing through construct_object.
-        Only scalar keys are constructed (always deep=True: a scalar cannot
-        reference itself), preserving constructed-key duplicate semantics.
+        visited set shared across calls for the loader's lifetime, so the
+        first (root) call checks the whole tree and nested construct_mapping
+        calls are no-ops instead of re-walking their subtrees (O(n^2) on
+        deeply nested drafts). Merges nested in values/sequences are still
+        caught even when construction is deferred (deep=False), and
+        recursive/aliased anchors terminate instead of recursing through
+        construct_object. Only scalar keys are constructed (always
+        deep=True: a scalar cannot reference itself), preserving
+        constructed-key duplicate semantics.
         """
-        visited: set[int] = set()
+        visited = self._checked_tree_ids
         stack = [root_node]
         while stack:
             node = stack.pop()
@@ -276,9 +286,9 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     Each component is opened O_NOFOLLOW relative to the previous dir_fd and
     missing ones are mkdir'ed the same way, so a symlink swap between check
     and use cannot redirect writes: the returned fd pins the real directory.
-    With `root`, a parent outside it is refused and only components at or
-    below it are checked, so a symlinked ancestor above the checkout itself
-    does not refuse a legitimate write. Caller closes the fd.
+    With `root`, a parent outside it is refused and only components below
+    it are checked, so a symlinked ancestor above (or at) the checkout
+    itself does not refuse a legitimate write. Caller closes the fd.
     """
     if root is not None:
         try:
@@ -291,8 +301,13 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     else:
         anchor, parts = Path("."), parent.parts
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # With `root`, the anchor is the checkout itself: open it without
+    # O_NOFOLLOW so a symlinked root path does not refuse a legitimate
+    # write (when parent == root there are no components below it to pin).
+    # Components below root still open O_NOFOLLOW via `flags`.
+    anchor_flags = flags if root is None else flags & ~getattr(os, "O_NOFOLLOW", 0)
     try:
-        current = os.open(anchor, flags)
+        current = os.open(anchor, anchor_flags)
     except OSError as exc:
         raise Refused(f"{anchor.name or anchor}: could not open parent directory ({exc})") from exc
     cursor = anchor
