@@ -646,8 +646,8 @@ class AuthorTests(Case):
             seq = node.value[0][1]
             loader._max_expanded_nodes = loader._expanded_budget_used + 6
             loader.construct_sequence(seq)  # first: part of root charge
+            loader.construct_sequence(seq)  # disjoint again: re-charged
             with self.assertRaises(H.Refused):
-                loader.construct_sequence(seq)  # disjoint again: re-charged
                 loader.construct_sequence(seq)
         finally:
             loader.dispose()
@@ -697,6 +697,7 @@ class AuthorTests(Case):
             seq = node.value[0][1]
             loader._max_expanded_nodes = loader._expanded_budget_used + 4
             loader.construct_object(seq, deep=True)
+            loader.construct_object(seq, deep=True)  # disjoint again: re-charged
             with self.assertRaises(H.Refused):
                 loader.construct_object(seq, deep=True)
         finally:
@@ -880,6 +881,14 @@ class AuthorTests(Case):
         # Alias-to-alias in the plain (non-chunked) scan resolves transitively.
         self.assertEqual(H._scan_corpus_ids(
             f"x: &b {RULE_ID}\ny: &a [*b]\nid: *a\n".encode()), {RULE_ID})
+        # Chunked resolve: many distinct pending aliases over one long
+        # chain in an early chunk still resolve (single shared traversal).
+        (self.repo / "rules/linux/huge6.yml").unlink()
+        chain = [f"x0: &a0 {RULE_ID}"] + [f"x{i}: &a{i} [*a{i - 1}]" for i in range(1, 2000)]
+        refs = "".join(f"y{j}: &b{j} [*a1999]\nid: *b{j}\n" for j in range(300))
+        content = "\n".join(chain) + "\n# " + "x" * H.MAX_CORPUS_RULE_BYTES + "\n" + refs
+        self.write("work/rules/linux/huge_pending.yml", content)
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
 
     def test_corpus_alias_scan_uses_only_the_anchored_value(self):
         # F-74: a neighbouring field's UUID is not the aliased id, and a
@@ -894,6 +903,12 @@ class AuthorTests(Case):
             f"x: &a >foo\nother: {RULE_ID}\nid: *a\n".encode()), set())
         self.assertEqual(H._scan_corpus_ids(
             f'x: &a "x,{RULE_ID}"\nid: *a\n'.encode()), {RULE_ID})
+        # Brackets in an earlier block/plain scalar must not leak flow
+        # depth into a later anchored block scalar and drop its UUID.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: |\n  [\ny: &a >\n  {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"description: foo [bar\ny: &a >\n  {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
 
     def test_bad_scalar_key_and_shadow_binding_decode_become_refused(self):
         # F-79/F-82: local Refused, not raw YAMLError/UnicodeDecodeError.
@@ -1081,6 +1096,11 @@ class AuthorTests(Case):
         self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
         (self.repo / "rules/linux/dup.yml").unlink()
         self.write("work/rules/linux/list.yml", f"- id: {RULE_ID}\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/list.yml").unlink()
+        # A block-scalar id parses with a trailing newline; the parsed
+        # view must strip it so it can match the draft id.
+        self.write("work/rules/linux/blockid.yml", f"x: &a >\n  {RULE_ID}\nid: *a\n")
         self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
 
     def test_corpus_file_changing_size_during_single_read_refuses(self):

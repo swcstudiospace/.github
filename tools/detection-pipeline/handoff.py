@@ -210,6 +210,10 @@ class _BoundedLoader(yaml.SafeLoader):
         self._expanded_checked_roots[id(root_node)] = root_node
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
+            # Every collection charged by this walk is pending its first
+            # construction: nested collections are built later by PyYAML's
+            # deferred generators at depth 0, and must not be re-charged.
+            _pend.update(id(node) for node in pending)
             _pend.add(id(root_node))
 
     def _charge_expanded_again(self, root_node) -> None:
@@ -220,6 +224,7 @@ class _BoundedLoader(yaml.SafeLoader):
         count = 0
         stack = [root_node]
         budget = self._max_expanded_nodes - self._expanded_budget_used
+        pending: list[Any] = []
         while stack:
             node = stack.pop()
             count += 1
@@ -227,6 +232,8 @@ class _BoundedLoader(yaml.SafeLoader):
                 raise Refused(
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
+            if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
+                pending.append(node)
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     stack.append(key_node)
@@ -236,6 +243,7 @@ class _BoundedLoader(yaml.SafeLoader):
         self._expanded_budget_used += count
         _pend = getattr(self, "_construction_pending", None)
         if _pend is not None:
+            _pend.update(id(node) for node in pending)
             _pend.add(id(root_node))
 
     def get_single_node(self):
@@ -503,38 +511,34 @@ def _flow_depth_before(text: bytes, pos: int) -> int:
     `_in_flow_prefix` sees only the anchor's own line; a flow collection
     opened on a previous line (`x: [\\n  &a >`) makes a lone `>` a plain
     scalar, not a block header. Only consulted for that block-header
-    candidate, so the prefix scan is not paid for every anchor.
+    candidate, so the prefix scan is not paid for every anchor. Delegates
+    to _flow_depths_at so block scalars and plain scalars are skipped
+    identically on both paths.
     """
-    depth = 0
-    i = 0
-    while i < pos:
-        ch = text[i:i + 1]
-        if ch in (b"'", b'"'):
-            quote = ch
-            i += 1
-            while i < pos:
-                c = text[i:i + 1]
-                if quote == b'"' and c == b"\\" and i + 1 < pos:
-                    i += 2
-                    continue
-                if c == quote:
-                    if quote == b"'" and text[i + 1:i + 2] == b"'":
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
+    return _flow_depths_at(text, [pos]).get(pos, 0)
+
+
+def _is_flow_opener_value_start(text: bytes, pos: int) -> bool:
+    """True if the `[`/`{` at `pos` starts a flow value, not plain text.
+
+    At block level a bracket inside a plain scalar (`foo [bar`) is
+    literal; it opens a collection only at value start -- after `:`,
+    `-`, `?`, `,`, `[`, `{`, at the start of the text, or after
+    (transparent) anchor/tag tokens in those positions.
+    """
+    i = pos
+    while True:
+        while i > 0 and text[i - 1] in (32, 9, 13, 10):  # space/tab/CR/LF
+            i -= 1
+        if i == 0:
+            return True
+        j = i
+        while j > 0 and text[j - 1] not in (32, 9, 13, 10, 91, 93, 123, 125, 44):
+            j -= 1
+        if j < i and text[j:j + 1] in (b"&", b"!") and i - j > 1:
+            i = j
             continue
-        if ch == b"#":
-            newline = text.find(b"\n", i, pos)
-            i = pos if newline < 0 else newline + 1
-            continue
-        if ch in (b"[", b"{"):
-            depth += 1
-        elif ch in (b"]", b"}"):
-            depth = max(0, depth - 1)  # F-101: clamp stray closers at zero
-        i += 1
-    return depth
+        return text[i - 1] in b":,-?[{"
 
 
 # Tokens that change flow depth, matched in one C scan (F-121): quoted
@@ -542,7 +546,12 @@ def _flow_depth_before(text: bytes, pos: int) -> int:
 # tokens so brackets inside them never count, exactly as the per-byte
 # _flow_depth_before walk treats them.
 _FLOW_TOKEN_RE = re.compile(
-    rb'"(?:\\.|[^"\\])*"'
+    rb"(?m)^(?P<bindent>[ \t]*)"
+    rb"(?:[^\s:\[\]{}#,][^:\n\[\]{}]*?:[ \t]+|[ \t]*-[ \t]+|[ \t]*\?[ \t]+)?"
+    rb"(?:(?:&[^\s\[\]{}#,]+|!!?[^\s\[\]{}#,]+)[ \t]+)*"
+    rb"[>|][+-]?\d*[+-]?"
+    rb"[ \t]*(?:#[^\n]*)?(?=(?:\r?\n)|\Z)"
+    rb'|"(?:\\.|[^"\\])*"'
     rb'|"(?:\\.|[^"\\]*)'
     rb"|'(?:[^']|'')*'"
     rb"|'(?:[^']|'')*"
@@ -567,14 +576,28 @@ def _flow_depths_at(text: bytes, positions: list[int]) -> dict[int, int]:
     ordered = sorted(set(positions))
     depth = 0
     idx = 0
+    block_end = -1
     for tok in _FLOW_TOKEN_RE.finditer(text):
         while idx < len(ordered) and ordered[idx] <= tok.start():
             depths[ordered[idx]] = depth
             idx += 1
         if idx >= len(ordered):
             break
+        if tok.start() < block_end:
+            continue  # inside a block scalar: literal content, no brackets
+        if tok.lastgroup == "bindent":
+            if depth == 0:
+                start = tok.end()
+                if text[start:start + 2] == b"\r\n":
+                    start += 2
+                elif text[start:start + 1] == b"\n":
+                    start += 1
+                block_end = _block_span_end(text, start, len(tok.group("bindent")))
+            continue
         token = tok.group()
         if token == b"[" or token == b"{":
+            if depth == 0 and not _is_flow_opener_value_start(text, tok.start()):
+                continue  # bracket inside a plain scalar is literal text
             depth += 1
         elif token == b"]" or token == b"}":
             depth = max(0, depth - 1)  # F-101: clamp stray closers
@@ -1200,23 +1223,36 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                             raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                           "cannot verify rule-id uniqueness")
 
-                    def _resolve_chunked(name: bytes) -> set[str]:
-                        # F-91/F-92: iterative BFS, every UUID from every
-                        # reachable anchor; visited set bounds DAG/cycles.
+                    def _resolve_chunked() -> set[str]:
+                        # One BFS over every pending name (their results
+                        # are only unioned into ids), so the anchor graph
+                        # is traversed once in total, not once per name.
+                        # Shared work budget counting pops and edges:
+                        # exceeding it refuses fail-closed like the other
+                        # corpus scans instead of hanging on a crafted graph.
                         found: set[str] = set()
                         visited: set[bytes] = set()
-                        stack = [name]
+                        stack = list(pending_aliases)
+                        work = 0
                         while stack:
+                            work += 1
+                            if work > _collect_budget:
+                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
+                                              "cannot verify rule-id uniqueness")
                             cur = stack.pop()
                             if cur in visited:
                                 continue
                             visited.add(cur)
                             found.update(anchor_uuids.get(cur, set()))
-                            stack.extend(anchor_aliases.get(cur, []))
+                            edges = anchor_aliases.get(cur, [])
+                            work += len(edges)
+                            if work > _collect_budget:
+                                raise Refused("corpus rule: anchor scan exceeded CPU budget; "
+                                              "cannot verify rule-id uniqueness")
+                            stack.extend(edges)
                         return found
 
-                    for name in pending_aliases:
-                        ids.update(_resolve_chunked(name))
+                    ids.update(_resolve_chunked())
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -1253,7 +1289,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         if isinstance(data, dict):
             parsed_id = data.get("id")
             if parsed_id is not None:
-                ids.add(str(parsed_id))
+                # A block-scalar id parses with a trailing newline; strip
+                # it so the parsed view can match the draft id.
+                ids.add(str(parsed_id).strip())
     return ids
 
 
