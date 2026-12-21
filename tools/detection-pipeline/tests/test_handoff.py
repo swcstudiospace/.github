@@ -542,6 +542,24 @@ class AuthorTests(Case):
         self.git("commit", "-q", "-m", "straddled dup")
         self.assertRefused("already exists in the corpus")
 
+    def test_corpus_scan_partial_uuid_straddling_read_boundary(self):
+        # F-71: >256 bytes of filler after 'id:' and a partial UUID at the
+        # end of the first 1MiB+1 read (or of a later 64KiB chunk): the
+        # overlap must retain the 'id:' prefix for the next chunk's scan.
+        for boundary in (H.MAX_CORPUS_RULE_BYTES + 1,
+                         H.MAX_CORPUS_RULE_BYTES + 1 + 64 * 1024):
+            with self.subTest(boundary=boundary):
+                header = "id:" + " " * 300 + RULE_ID[:10]
+                pad = "# " + "x" * (boundary - len(header) - 3) + "\n"
+                self.write("work/rules/linux/huge.yml",
+                           pad + header + RULE_ID[10:] + "\n")
+                self.git("add", "-A")
+                self.git("commit", "-q", "-m", "partial straddled dup")
+                self.assertRefused("already exists in the corpus")
+                (self.repo / "rules/linux/huge.yml").unlink()
+                self.git("add", "-A")
+                self.git("commit", "-q", "-m", "remove partial straddled dup")
+
     def test_checked_nodes_keep_strong_references(self):
         # F-68: visited nodes stay alive so a later node's id() cannot
         # reuse a garbage-collected node's id and skip its check.

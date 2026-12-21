@@ -314,6 +314,13 @@ _CORPUS_ALIAS_RE = re.compile(
     rb"(?:!!?[^\s,\[\]{}]+\s+)*\*([A-Za-z0-9_-]+)")
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
+# A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
+# followed by its first bytes still retains the unmatched `id:` prefix.
+_PARTIAL_UUID = (
+    rb"[0-9a-f]{1,8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}"
+    rb"(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?"
+)
+_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_UUID, re.I)
 _SCAN_OVERLAP = 256
 
 
@@ -332,7 +339,8 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
 def _next_overlap(buffer: bytes) -> bytes:
     """Tail to carry into the next chunk: the last _SCAN_OVERLAP bytes,
     extended back to an unmatched `id:` whose filler (whitespace/comments/
-    tags/block header) runs past the overlap, so a UUID after a >256-byte
+    tags/block header) runs past the overlap -- including filler ending in
+    a partial UUID cut by this boundary -- so a UUID after a >256-byte
     gap straddling a chunk boundary still has its `id:` prefix. Retention
     is capped at MAX_CORPUS_RULE_BYTES."""
     start = max(0, len(buffer) - _SCAN_OVERLAP)
@@ -341,7 +349,10 @@ def _next_overlap(buffer: bytes) -> bytes:
         if m.start() >= start or m.start() < floor:
             continue
         suffix = buffer[m.end():]
-        if not _UUID_RE.search(suffix) and _FILLER_ONLY_RE.fullmatch(suffix):
+        if not _UUID_RE.search(suffix) and (
+            _FILLER_ONLY_RE.fullmatch(suffix)
+            or _FILLER_OR_PARTIAL_UUID_RE.fullmatch(suffix)
+        ):
             start = m.start()
     return buffer[start:]
 
