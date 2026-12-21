@@ -175,6 +175,12 @@ class _BoundedLoader(yaml.SafeLoader):
         count = 0
         stack = [root_node]
         budget = self._max_expanded_nodes - self._expanded_budget_used
+        # F-88: stage collection nodes locally and commit them (and the
+        # budget charge) only after the whole walk is within budget. A
+        # walk that raises must leave no node marked checked and no
+        # budget charged, or a retry/disjoint root sharing a node would
+        # skip the count that was never actually charged.
+        pending: list[Any] = []
         while stack:
             node = stack.pop()
             count += 1
@@ -187,13 +193,15 @@ class _BoundedLoader(yaml.SafeLoader):
             # scalar leaves need no strong ref / root entry. The cap stays
             # per-document: disjoint roots charged cumulatively above.
             if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
-                self._expanded_checked_roots[id(node)] = node
+                pending.append(node)
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     stack.append(key_node)
                     stack.append(value_node)
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
+        for node in pending:
+            self._expanded_checked_roots[id(node)] = node
         self._expanded_budget_used += count
         self._expanded_checked = True
         self._expanded_checked_roots[id(root_node)] = root_node
@@ -766,10 +774,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         ids.update(_scan_corpus_ids(buffer))
                         _collect(buffer)
                         overlap = _next_overlap(buffer)
-                    # F-134: a file that shrank mid-scan truncates the scan
-                    # silently -- fail closed instead of admitting on a
-                    # partial corpus view. (Growth is bounded by size_at_open.)
-                    if size_at_open is not None and read_total < size_at_open:
+                    # F-134/F-89: a file that shrank mid-scan truncates the
+                    # scan silently, and a file that grew past size_at_open
+                    # (e.g. after the seek but before/during the first read)
+                    # leaves a tail the size_at_open-bounded loop never
+                    # scans -- fail closed on either change instead of
+                    # admitting on a partial corpus view.
+                    if size_at_open is not None and read_total != size_at_open:
                         raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                       "cannot verify rule-id uniqueness")
                     def _resolve_chunked(name: bytes, seen: frozenset[bytes]) -> str | None:
@@ -792,6 +803,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
                           "cannot verify rule-id uniqueness") from exc
+        # F-89: the single bounded read must be the whole file seen at
+        # open. A short read (file shrank) or a read longer than
+        # size_at_open (file grew between the seek and the read, so its
+        # tail was never read) would make _load_yaml parse a partial
+        # corpus view that can hide the draft's id -- fail closed.
+        if size_at_open is not None and len(text) != size_at_open:
+            raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                          "cannot verify rule-id uniqueness")
         try:
             data = _load_yaml(text, _CorpusLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
@@ -806,6 +825,13 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             print(f"warning: skipping malformed corpus rule {path} ({exc})")
             ids.update(_scan_corpus_ids(text))
             continue
+        # F-89: a successful parse must not suppress the raw scan. The
+        # parsed top-level id is last-key-wins and dict-only, so a valid
+        # file can hide a second `id:` (duplicate key shadowed by a later
+        # one, a merge-shadowed value, or an id inside a non-mapping
+        # document) that the scan would have caught; union both views so
+        # uniqueness stays fail-closed on the over-approximation.
+        ids.update(_scan_corpus_ids(text))
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
     return ids

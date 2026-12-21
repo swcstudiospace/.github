@@ -821,6 +821,81 @@ class AuthorTests(Case):
         finally:
             loader.dispose()
 
+    def test_failed_expanded_size_check_marks_no_roots_and_charges_no_budget(self):
+        # F-88: a walk that exceeds the budget must not leave collection
+        # nodes in _expanded_checked_roots (they were never charged), or
+        # a retry / disjoint root sharing a node would skip counting it.
+        loader = H._UniqueKeyLoader("a: {b: 1, c: [2, 3]}\nd: 4\n")
+        try:
+            node = loader.get_single_node()
+            # Undo get_single_node's successful check to start clean.
+            loader._expanded_checked_roots.clear()
+            loader._expanded_budget_used = 0
+            loader._expanded_checked = False
+            subnode = node.value[0][1]
+            loader._max_expanded_nodes = 2
+            with self.assertRaises(H.Refused):
+                loader._check_expanded_size(node)
+            self.assertEqual(loader._expanded_budget_used, 0)
+            self.assertEqual(loader._expanded_checked_roots, {})
+            self.assertNotIn(id(subnode), loader._expanded_checked_roots)
+            # A retry must refuse again, not early-return as checked.
+            with self.assertRaises(H.Refused):
+                loader._check_expanded_size(node)
+            with self.assertRaises(H.Refused):
+                loader._check_expanded_size(subnode)
+            self.assertEqual(loader._expanded_budget_used, 0)
+            # A successful check still charges once and is idempotent.
+            loader._max_expanded_nodes = H.MAX_EXPANDED_NODES
+            loader._check_expanded_size(node)
+            charged = loader._expanded_budget_used
+            self.assertGreater(charged, 2)
+            loader._check_expanded_size(node)
+            loader._check_expanded_size(subnode)
+            self.assertEqual(loader._expanded_budget_used, charged)
+        finally:
+            loader.dispose()
+
+    def test_valid_corpus_rule_hidden_id_is_found_by_scan(self):
+        # F-89: a parseable corpus file must not suppress the raw scan;
+        # a shadowed duplicate id / an id in a non-mapping document is
+        # invisible to the parsed top-level id but visible to the scan.
+        self.write("work/rules/linux/dup.yml", f"id: {RULE_ID}\nid: {OLD_ID}\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/dup.yml").unlink()
+        self.write("work/rules/linux/list.yml", f"- id: {RULE_ID}\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+
+    def test_corpus_file_changing_size_during_single_read_refuses(self):
+        # F-89: size_at_open (seek-end) disagrees with the single bounded
+        # read (file grew/shrank between seek and read), so the bytes
+        # parsed would be a partial corpus view -- fail closed.
+        import unittest.mock as mock
+
+        data = f"id: {RULE_ID}\n".encode()
+
+        class _FakeHandle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def seek(self, offset=0, whence=0):
+                return len(data) + 10 if whence == 2 else 0
+
+            def read(self, size=-1):
+                return data if size is None or size < 0 else data[:size]
+
+        def fake_open(self, *args, **kwargs):
+            return _FakeHandle()
+
+        with mock.patch.object(Path, "open", fake_open):
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
+        self.assertIn("changed size during scan", str(caught.exception))
+
     def test_broken_symlink_bindings_parent_is_refused_not_missing(self):
         # F-69: a broken symlink parent is Refused, never (False, None),
         # and a mkdir failure surfaces as Refused, not raw OSError.
