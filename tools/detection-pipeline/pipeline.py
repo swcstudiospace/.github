@@ -768,10 +768,16 @@ def verdict_key(rule_id, event, rule_hash_value=None):
 
 def seen_verdict_keys(verdicts_path: Path, rule_hashes=None):
     """Keys of verdicts already on disk. Lines written before `verdict_key`
-    existed are keyed from their own rule_id and event (with the current
-    rule hash when the caller supplies one, so they still suppress their
-    event); keyed lines written by an older rule version keep their old key
-    and so no longer suppress the event under the edited rule. Unreadable
+    existed carry no rule version, so they are keyed by the legacy
+    rule+event hash (no rule hash) below — never recomputed with the
+    current rule hash, which would suppress their event under every future
+    rule version and block backlog re-evaluation forever. A legacy key
+    never equals the current key `cmd_evaluate` computes, so the first run
+    writes a keyed replacement verdict for the event (migrating it); from
+    then on dedup and re-evaluation are governed by the keyed line. Keyed
+    lines written by an older rule version keep their old key and so no
+    longer suppress the event under the edited rule. `rule_hashes` is
+    accepted for callers that pass it but no longer consulted. Unreadable
     lines cannot contribute a key; they are counted so the evaluator can
     say so."""
     seen, unreadable = set(), 0
@@ -785,8 +791,7 @@ def seen_verdict_keys(verdicts_path: Path, rule_hashes=None):
         try:
             record = json.loads(line)
             if not record.get("verdict_key"):
-                hashes = rule_hashes or {}
-                key = verdict_key(record["rule_id"], record["event"], hashes.get(str(record["rule_id"])))
+                key = verdict_key(record["rule_id"], record["event"])
             else:
                 key = record["verdict_key"]
             if not isinstance(key, str):
@@ -870,6 +875,9 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         str(rule["data"]["id"]): rule_hash(rule["data"], bound[str(rule["data"]["id"])])
         for rule in rules
     }
+    # Pre-verdict_key lines sit in `seen` under their legacy key, which never
+    # matches the current key computed below, so their events are migrated by
+    # writing a keyed replacement verdict on this run instead of deduping.
     seen, unreadable = seen_verdict_keys(verdicts_path, rule_hashes)
     if unreadable:
         print(f"::warning::{verdicts_path}: {unreadable} unreadable line(s) cannot be used for dedup")

@@ -692,14 +692,29 @@ class EvaluateTests(PipelineCase):
         verdicts = [json.loads(line) for line in self.verdicts.read_text().splitlines()]
         self.assertEqual([v["event"]["n"] for v in verdicts], [1, 2])
 
-    def test_verdicts_written_before_the_key_existed_still_suppress_their_event(self):
+    def test_verdicts_written_before_the_key_existed_are_migrated_to_a_keyed_verdict(self):
         bound = self.bound_rule()
         event = {"hit": True, "n": 1}
         legacy = {"rule_id": bound["id"], "rule": "Bound rule", "target": "vps-1", "mode": "shadow", "event": event}
         self.verdicts.write_text(json.dumps(legacy) + "\n")
         self.events.write_text(json.dumps(event) + "\n")
+        # The legacy line carries no rule version, so it cannot suppress the
+        # event forever: the first run writes a keyed replacement verdict.
         rc, out = self.evaluate()
         self.assertEqual(rc, 0)
+        self.assertIn("verdicts_written=1", out)
+        verdicts = [json.loads(line) for line in self.verdicts.read_text().splitlines()]
+        self.assertEqual(len(verdicts), 2)
+        self.assertIn("verdict_key", verdicts[1])
+        # From then on the keyed line governs: dedup under the current rule
+        # version, and re-evaluation after a later rule edit (F-25).
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=0", out)
+        self.assertIn("verdicts_deduped=1", out)
+        self.rule("bound", title="Edited rule")
+        rc, out = self.evaluate()
+        self.assertIn("verdicts_written=1", out)
+        rc, out = self.evaluate()
         self.assertIn("verdicts_written=0", out)
         self.assertIn("verdicts_deduped=1", out)
 
@@ -712,6 +727,8 @@ class EvaluateTests(PipelineCase):
         rc, out = self.evaluate()
         self.assertEqual(rc, 0)
         self.assertNotIn("unreadable", out)
+        self.assertIn("verdicts_written=1", out)  # keyed replacement (migration)
+        rc, out = self.evaluate()
         self.assertIn("verdicts_written=0", out)
         self.assertIn("verdicts_deduped=1", out)
 
