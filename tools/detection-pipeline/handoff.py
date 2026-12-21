@@ -1432,9 +1432,19 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             _total += len(_line)
             _pos = _nend + 1
         _stripped = [p.strip() for p in _parts]
-        _joined = b"".join(p[:-1] if p.endswith(b"\\") else p for p in _stripped)
-        _compact = re.sub(rb"\s+", b"", _joined)
-        for _um in _UUID_ESC_RE.finditer(_compact):
+        # F-112: YAML folding joins lines with a single space, so a UUID
+        # split across plain/quoted lines is not a UUID; only a
+        # backslash-continued line joins with no separator.
+        _joined_parts: list[bytes] = []
+        _cont_prev = False
+        for _p in _stripped:
+            _cont = _p.endswith(b"\\")
+            if _joined_parts and not _cont_prev:
+                _joined_parts.append(b" ")
+            _joined_parts.append(_p[:-1] if _cont else _p)
+            _cont_prev = _cont
+        _joined = b"".join(_joined_parts)
+        for _um in _UUID_ESC_RE.finditer(_joined):
             _v = _uuid_text(_um.group(1))
             if _v is not None:
                 ids.add(_v)
@@ -2175,17 +2185,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             try:
                 ids.update(_scan_corpus_ids(text))
             except Refused as scan_exc:
-                # Round2 F-96: if direct ids were salvaged before the cap,
-                # keep them and skip only this file instead of bricking
-                # every admission; with nothing salvaged, fail closed.
-                _partial = getattr(scan_exc, "partial_ids", None)
-                if _partial:
-                    ids.update(_partial)
-                    print(f"warning: skipping malformed corpus rule {path} "
-                          f"(scan cap; salvaged ids kept) ({scan_exc})")
-                else:
-                    raise Refused(f"corpus rule {path.name}: {scan_exc}; "
-                                  "cannot verify rule-id uniqueness") from scan_exc
+                # F-110: fail closed on any cap for a non-oversized file;
+                # salvaged partial ids cannot prove the unscanned remainder
+                # holds no duplicate draft id.
+                raise Refused(f"corpus rule {path.name}: {scan_exc}; "
+                              "cannot verify rule-id uniqueness") from scan_exc
             continue
         # F-89: a successful parse must not suppress the raw scan. The
         # parsed top-level id is last-key-wins and dict-only, so a valid
@@ -2196,13 +2200,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         try:
             ids.update(_scan_corpus_ids(text))
         except Refused as scan_exc:
-            # Round2 F-96: the file parsed successfully, so the parsed
-            # top-level id below is authoritative; salvage any partial
-            # scan ids and warn instead of bricking every admission on a
-            # large valid legacy file whose anchor occurrences cap out.
-            ids.update(getattr(scan_exc, "partial_ids", set()) or set())
-            print(f"warning: corpus rule {path} scan capped ({scan_exc}); "
-                  "using parsed id")
+            # F-111: fail closed; the parsed id is last-key-wins, so a
+            # capped scan could hide a shadowed/aliased first id.
+            raise Refused(f"corpus rule {path.name}: {scan_exc}; "
+                          "cannot verify rule-id uniqueness") from scan_exc
         if isinstance(data, dict):
             parsed_id = data.get("id")
             if parsed_id is not None:

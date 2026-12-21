@@ -880,9 +880,29 @@ class AuthorTests(Case):
         # of the line once per token.
         with self.assertRaises(H.Refused):
             H._scan_corpus_ids(b"id: x " * 30_000)
-        # A legitimately folded id still resolves within budget.
+        # F-112: plain folding inserts a space, so split fragments are
+        # not a UUID; only backslash-continued quoted scalars join.
+        self.assertNotIn(RULE_ID, H._scan_corpus_ids(
+            f"id: {RULE_ID[:18]}\n  {RULE_ID[18:]}\n".encode()))
         self.assertEqual(H._scan_corpus_ids(
-            f"id: {RULE_ID[:16]}\n  {RULE_ID[16:]}\n".encode()), {RULE_ID})
+            f'id: "{RULE_ID[:18]}\\\n  {RULE_ID[18:]}"\n'.encode()), {RULE_ID})
+
+    def test_round5_f110_f111_scan_cap_fails_closed(self):
+        # F-110: malformed non-oversized file, cap with salvaged ids.
+        anchors = b"x: &a0 v\n" * 100_001
+        bad = b"id: " + OLD_ID.encode() + b"\n" + anchors + b"id: *a0\na: [unclosed\n"
+        self.assertLessEqual(len(bad), H.MAX_CORPUS_RULE_BYTES)
+        self.write("work/rules/linux/capbad.yml", bad.decode())
+        with self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
+        (self.repo / "rules/linux/capbad.yml").unlink()
+        # F-111: parsed file, shadowed first id behind capped scan.
+        good = (f"id: {OLD_ID}\n".encode() + anchors
+                + f"id: {RULE_ID}\n".encode())
+        self.assertLessEqual(len(good), H.MAX_CORPUS_RULE_BYTES)
+        self.write("work/rules/linux/capgood.yml", good.decode())
+        with self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         # F-112: `id:` + long space run + `id:` (no UUID) must not retry
         # the whitespace run at every offset in the trailing-ws trim.
         self.assertFalse(H._suffix_is_filler_or_partial(b" " * 200_000 + b"id:"))
@@ -965,9 +985,10 @@ class AuthorTests(Case):
             f"id: !!binary {_b64[:24]} {_b64[24:]}\n".encode()), {RULE_ID})
         # F-99: !!binary inside quoted literal span text is prose, not a tag.
         self.assertEqual(H._span_uuids(f'"!!binary {_b64}"'.encode()), set())
-        # F-105: folded plain scalar and backslash-continued quoted UUIDs.
-        self.assertEqual(H._scan_corpus_ids(
-            f"id: {RULE_ID[:16]}\n  {RULE_ID[16:]}\n".encode()), {RULE_ID})
+        # F-105/F-112: plain folding inserts a space (not a UUID);
+        # backslash-continued quoted UUIDs still resolve.
+        self.assertNotIn(RULE_ID, H._scan_corpus_ids(
+            f"id: {RULE_ID[:16]}\n  {RULE_ID[16:]}\n".encode()))
         self.assertEqual(H._scan_corpus_ids(
             f'id: "{RULE_ID[:16]}\\\n  {RULE_ID[16:]}"\n'.encode()), {RULE_ID})
         # F-98: a loader whose __init__ fails after super().__init__ is disposed.
