@@ -549,7 +549,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        if loader is not None:
+        if loader is not None and (loader_ready or hasattr(loader, "constructed_objects")):
             # F-129/F-69/F-98: attempt dispose even after a partial
             # __init__ (suppressed: a loader that never reached
             # super().__init__ has no stream to close); a fully-built
@@ -861,7 +861,7 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
             # the line; join every leading base64 token, not just the
             # first, or the id is missed (fail-open duplicate check).
             for _raw in first.split():
-                tok = _raw.strip(b"\"',")
+                tok = _raw.strip(b"\"',]}")
                 if not re.fullmatch(rb"[A-Za-z0-9+/=]+", tok):
                     break
                 tokens.append(tok)
@@ -884,7 +884,7 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                 _cont: list[bytes] = []
                 _bad = False
                 for _raw in _line.split(b" #", 1)[0].split():
-                    _tok = _raw.strip(b"\"',")
+                    _tok = _raw.strip(b"\"',]}")
                     if not re.fullmatch(rb"[A-Za-z0-9+/=]+", _tok):
                         _bad = True
                         break
@@ -1892,7 +1892,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _try_collect(buffer)
                         overlap = _try_overlap(buffer)
                     if _scan_failed[0]:
-                        continue  # F-92/F-93: never resolve/check an incomplete oversized scan
+                        # F-89: an incomplete oversized scan may miss ids in
+                        # unscanned tail chunks; fail closed like the
+                        # non-oversized path instead of skipping this file.
+                        raise Refused(f"corpus rule {path.name}: cannot verify rule-id uniqueness "
+                                      "(oversized corpus scan incomplete)")
                     # F-134/F-89: a file that shrank mid-scan truncates the
                     # scan silently, and a file that grew past size_at_open
                     # (e.g. after the seek but before/during the first read)
@@ -2032,7 +2036,10 @@ def check_rule(raw: bytes, existing_ids: set[str]) -> str:
     return rule_id
 
 
-def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None) -> bytes:
+_NO_SNAPSHOT = object()
+
+
+def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None | object = _NO_SNAPSHOT) -> bytes:
     """HEAD's bindings file with one shadow binding for `rule_id` appended.
 
     HEAD is authoritative: the new content is always generated from
@@ -2074,7 +2081,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    if existing is not None and existing != raw:
+    if existing is not _NO_SNAPSHOT and existing != raw:
         # F-97: refuse to silently discard pre-modified working-tree bindings.
         raise Refused(f"{BINDINGS}: working tree differs from HEAD version; "
                       "refusing to overwrite local modifications")

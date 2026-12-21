@@ -1530,8 +1530,16 @@ class AuthorTests(Case):
         buf = io.StringIO()
         with mock.patch.object(H, "_scan_corpus_ids", flaky_scan), \
                 contextlib.redirect_stdout(buf):
-            self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
+            # F-89: an incomplete oversized scan fails closed instead of
+            # skipping the file (its unscanned tail may hide the draft id).
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
         self.assertIn("skipping oversized corpus rule", buf.getvalue())
+        # F-90: a !!binary payload terminated directly by a flow delimiter.
+        import base64
+        _b64 = base64.b64encode(RULE_ID.encode())
+        self.assertEqual(H._scan_corpus_ids(b"{id: !!binary " + _b64 + b"}"), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(b"{id: !!binary " + _b64 + b", title: x}"), {RULE_ID})
 
     def test_load_yaml_loader_init_failure_becomes_refused(self):
         # F-54: construction inside try; YAMLError -> Refused.
