@@ -31,7 +31,7 @@ never reads as the 1 of a failed stage, and writes `{stage, error}` to the repor
 | `conventions <corpus>` | 2 (validation) | Org conventions from §12.2: `id` is a UUID, unique across the corpus; required metadata (`title`, `description`, `author`, `date`, `logsource`, `detection`, `falsepositives`); `status` ∈ experimental/test/stable/deprecated; `level` vocabulary; `tags` is a list with at least one ATT&CK **technique** tag (`attack.t1059.004`; a tactic-only tag does not satisfy the mapping); `logsource.product` is a plain name (it becomes a directory); rule file stems are unique (fixtures are keyed by stem). |
 | `replay <corpus>` | 3 (unit tests, both directions) | Fixture replay. A rule at `test`/`stable` **must** carry ≥1 positive and ≥1 negative fixture; every positive must fire, no negative may. `experimental` rules replay what fixtures they have and report (never block on) missing fixtures. |
 | `sweep <corpus>` | 4 (baseline FP sweep) | Rules replay over `baselines/<logsource.product>/**` (or the single file `baselines/<logsource.product>.json|jsonl`) benign corpora. A match on a `stable` rule blocks; anything else is reported. |
-| `compile <corpus>` | 5 (compile proof) | Every rule converts with every backend named in the bindings manifest (default: `sqlite`, the evaluator's backend), and every `\|re` pattern compiles and does not nest an unbounded quantifier (`(a+)+`: catastrophic backtracking; a heuristic guard). A backend named in bindings with no converter installed in the harness fails the stage — an untranslatable target must not merge. |
+| `compile <corpus>` | 5 (compile proof) | Every rule converts with every backend named in the bindings manifest (default: `sqlite`, the evaluator's backend), and every `\|re` pattern compiles and does not nest an unbounded quantifier (`(a+)+`) or repeat over an overlapping alternation (`(a\|a)+`): catastrophic backtracking shapes. This is a heuristic guard, not a proof of ReDoS safety — other backtracking patterns can still hang `re` at match time. A backend named in bindings with no converter installed in the harness fails the stage — an untranslatable target must not merge. |
 | `coverage <corpus> [--write]` | 6 (coverage artefact) | Regenerates the ATT&CK Navigator layer JSON with the three-level quality scale (1 = rule exists, its fixtures fail; 2 = rule exists untested, or a JSON query pack under `packs/`; 3 = rule tested: fixtures pass + baseline clean). A malformed baseline fails the stage. `--write` writes it to `<corpus>/coverage/navigator-layer.json`. No raw-percentage coverage claims (§12.11 point 4). |
 | `evaluate <pack> <events.jsonl> <verdicts.jsonl>` | runtime | The VPS evaluator core: loads a deployed pack (`rules/` + `deploy/bindings.json`), prints the **pack hash** (sha256 over rule files + bindings — the rule-set hash the evaluator reports), and appends one verdict per matching event for every bound rule. `shadow|live` mode is carried into the verdict; alerting is the caller's business, not the matcher's. **Fails closed:** a bound rule that cannot evaluate, or a binding with no rule behind it, exits 1 (the other rules still write their verdicts) instead of reading as "no detections". |
 
@@ -70,8 +70,10 @@ Fields the rule names but no event carries become `NULL` columns, so they are
 a non-match, not an error. Field names are case-insensitive (SQLite): `Image`
 and `image` are one column across events, but one event carrying both is
 refused. Fixtures, baselines, rules and the evaluator's events file are capped
-at 16 MiB each, a batch at 1000 distinct fields, and a fixture or baseline that
-is a symlink leaving the corpus is refused.
+at 16 MiB each; a batch keeps at most 1000 columns (rule fields first, excess
+event-only fields are ignored rather than failing the batch), and a fixture or
+baseline that is a symlink leaving the corpus is refused. Ordering rewrites
+apply only to simple primaries; arithmetic operands stay plain SQL.
 
 ## Dependencies
 

@@ -536,12 +536,12 @@ class CoverageTests(PipelineCase):
         _, _, report = self.coverage()
         self.assertEqual(report["techniques"], {})
 
-    def test_malformed_baseline_scores_two_and_fails_the_stage(self):
+    def test_malformed_baseline_scores_one_and_fails_the_stage(self):
         self.make_covered_rule("r")
         self.write("baselines/linux/bad.json", "{nope")
         rc, out, report = self.coverage()
         self.assertEqual(rc, 1)
-        self.assertEqual(report["techniques"], {"T1059.004": 2})
+        self.assertEqual(report["techniques"], {"T1059.004": 1})
         self.assertIn("::error::", out)
 
     def test_matcher_failure_on_baseline_is_not_clean(self):
@@ -1010,10 +1010,10 @@ class RealHardeningTests(PipelineCase):
         with self.assertRaisesRegex(ValueError, "reserved"):
             self.matches({"s": {"A": "x"}}, [{"__event_index__": 1, "A": "x"}])
 
-    def test_too_many_distinct_fields_is_refused(self):
+    def test_too_many_distinct_fields_truncates_event_fields_not_batch(self):
         event = {f"f{i}": "x" for i in range(P.MAX_COLUMNS + 1)}
-        with self.assertRaisesRegex(ValueError, "distinct fields"):
-            self.matches({"s": {"A": "x"}}, [event])
+        event["A"] = "x"
+        self.assertEqual(self.matches({"s": {"A": "x"}}, [event]), {0})
 
     def test_catastrophic_regex_is_refused_at_compile_and_at_match_time(self):
         data = self.rule("redos", detection={"s": {"CommandLine|re": "(a+)+$"}, "condition": "s"})
@@ -1068,8 +1068,11 @@ class Round2HardeningTests(PipelineCase):
         except ImportError:
             self.skipTest("std lib regex parser unavailable")
         with mock.patch.object(re_parser, "parse", side_effect=RuntimeError("boom")):
-            self.assertTrue(P._has_nested_repeat("a+b"))
+            # Parser failure: flat heuristic only — flat quantifiers pass,
+            # textually nested shapes still fail closed.
+            self.assertFalse(P._has_nested_repeat("a+b"))
             self.assertFalse(P._has_nested_repeat("abc"))
+            self.assertTrue(P._has_nested_repeat("(a+)+"))
 
     def test_pack_techniques_accepts_case_variants_and_bare_ids(self):
         self.write("packs/p.json", {"tags": ["Attack.T1059.004", "ATTACK.T1110", "T1003.001", "attack.execution"]})
@@ -1203,6 +1206,37 @@ class Round2HardeningTests(PipelineCase):
         with mock.patch.object(P, "rule_queries", return_value=["SELECT CommandLine FROM logs"]):
             with self.assertRaisesRegex(ValueError, "SELECT \\*"):
                 P.matched_indices(data, [{"rowid": "zzz", "CommandLine": "evil"}])
+
+
+class Round5HardeningTests(PipelineCase):
+    def test_product_rejects_trailing_and_consecutive_dots(self):
+        for bad in ("a.", "a..b", "..", ".a", "a.."):
+            self.assertIsNone(P.PRODUCT.match(bad), bad)
+        for good in ("linux", "windows10", "a.b", "a-b_c"):
+            self.assertIsNotNone(P.PRODUCT.match(good), good)
+
+    def test_pack_techniques_only_excludes_top_level_schema_dir(self):
+        self.write("packs/schema.json", {"tags": ["attack.t1001"]})
+        self.write("packs/myschema/p.json", {"tags": ["attack.t1002"]})
+        self.write("packs/foo/schema2.json", {"tags": ["attack.t1003"]})
+        self.write("packs/schema/p.json", {"tags": ["attack.t9999"]})
+        self.assertEqual(P.pack_techniques(self.corpus), {"T1001", "T1002", "T1003"})
+
+    def test_overlapping_alternation_repeat_is_flagged(self):
+        self.assertIsNotNone(P.regex_problem(r"(a|a)+$"))
+        self.assertIsNotNone(P.regex_problem(r"(a|aa)+$"))
+        self.assertIsNone(P.regex_problem(r"(a|b)+$"))
+
+    def test_type_strict_ordering_leaves_arithmetic_operands_plain(self):
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("a" + "b" >= 5)'))
+        self.assertNotIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("EventID" >= 5 + 1)'))
+        self.assertIn("_ordering_ge", P._type_strict_ordering('SELECT * FROM logs WHERE ("EventID" >= 4625)'))
+
+    def test_lint_numeric_rule_id_does_not_match_string_binding(self):
+        self.write("rules/n.yml", "title: t\nid: 5\ndetection: {s: {A: x}, condition: s}\n")
+        self.write("deploy/bindings.json", {"bindings": [{"id": "5", "target": "t", "mode": "live"}]})
+        rc, _ = run(P.cmd_lint, self.corpus, str(self.corpus / "lint.json"))
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

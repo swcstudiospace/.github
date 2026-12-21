@@ -52,6 +52,7 @@ import argparse
 import functools
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -68,8 +69,9 @@ TECHNIQUE_TAG = re.compile(r"^attack\.(t\d{4}(?:\.\d{3})?)$", re.IGNORECASE)
 # Bare technique ids ('T1059.004') as emitted by JSON query packs.
 BARE_TECHNIQUE_TAG = re.compile(r"^(t\d{4}(?:\.\d{3})?)$", re.IGNORECASE)
 # logsource.product becomes a directory name under baselines/: no separators,
-# no leading dot, so it can never leave that directory.
-PRODUCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# no leading/trailing dot, no consecutive dots, so it can never leave that
+# directory (or collide with the single-file baselines/<product>.json form).
+PRODUCT = re.compile(r"^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$")
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_COLUMNS = 1000
 # Reserved column that carries the event's position in the batch. Matching by
@@ -182,8 +184,37 @@ _UniqueKeyLoader.add_constructor(
 
 
 def inside(path: Path, root: Path):
-    """True when `path` really lives under `root` (symlinks resolved)."""
+    """True when `path` really lives under `root` (symlinks resolved).
+    Pre-check only: a check-then-open race remains for plain callers, so
+    security-sensitive reads go through _read_bytes_inside (fd-verified)."""
     return path.resolve().is_relative_to(root.resolve())
+
+
+def _read_bytes_inside(path: Path, root: Path):
+    """Read `path` via one fd, verifying the opened file lives under `root`.
+
+    The fd is verified through /proc/self/fd where available (Linux VPS),
+    so a symlink swapped between inside() and open cannot redirect the
+    read outside `root`; elsewhere the path is rechecked after opening.
+    Raises ValueError when the opened file resolves outside `root`."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        root_resolved = root.resolve()
+        try:
+            opened = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:
+            opened = path.resolve()
+        if not opened.is_relative_to(root_resolved):
+            raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def load_rules(corpus: Path):
@@ -200,8 +231,9 @@ def load_rules(corpus: Path):
             if path.stat().st_size > MAX_FILE_BYTES:
                 entry["error"] = f"larger than {MAX_FILE_BYTES} bytes"
                 continue
-            data = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
-        except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+            raw = _read_bytes_inside(path, corpus)
+            data = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
+        except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:
             entry["error"] = str(exc)
             continue
         if not isinstance(data, dict):
@@ -342,6 +374,50 @@ def _repeat_ops():
     return ops
 
 
+def _branch_overlap(node):
+    """True when some BRANCH under `node` has two alternatives whose first
+    token is identical (overlapping alternatives, e.g. a|a or a|aa)."""
+    found = []
+    def first_sig(alt):
+        toks = alt.data if hasattr(alt, "data") else alt
+        try:
+            toks = list(toks)
+        except TypeError:
+            return None
+        if not toks:
+            return None
+        first = toks[0]
+        if isinstance(first, tuple) and len(first) == 2:
+            return (str(first[0]), repr(first[1])[:120])
+        return repr(first)[:120]
+    def scan(n, depth=0):
+        if depth > 40:
+            return
+        if isinstance(n, tuple) and len(n) == 2 and str(n[0]).endswith("BRANCH"):
+            arg = n[1]
+            alts = arg[1] if isinstance(arg, tuple) and len(arg) == 2 else []
+            sigs = [first_sig(a) for a in alts]
+            sigs = [s for s in sigs if s is not None]
+            if len(sigs) != len(set(sigs)):
+                found.append(True)
+            for a in alts:
+                scan(a, depth + 1)
+            return
+        data = getattr(n, "data", None)
+        if isinstance(data, list):
+            for item in data:
+                scan(item, depth + 1)
+            return
+        if isinstance(n, tuple) and len(n) == 2:
+            scan(n[1], depth + 1)
+            return
+        if isinstance(n, (list, tuple)):
+            for item in n:
+                scan(item, depth + 1)
+    scan(node)
+    return bool(found)
+
+
 def _has_nested_repeat(pattern):
     """True when a variable-width repeat contains another such repeat."""
     try:
@@ -357,10 +433,11 @@ def _has_nested_repeat(pattern):
     try:
         parsed = _re_parser.parse(pattern)
     except Exception:
-        # Fail closed: an unparsable pattern that carries a quantifier is
-        # treated as a nested repeat (or matched by the flat heuristic)
-        # rather than waved through to an uninterruptible re.search().
-        return bool(_NESTED_QUANTIFIER.search(pattern) or re.search(r"[*+]|\{\d", pattern))
+        # Parser failure alone is not proof of nesting: re.compile (checked
+        # in regex_problem) may accept patterns this parser rejects on some
+        # versions (possessive/atomic forms). Fall back to the flat nested
+        # heuristic only, so valid flat patterns are not false-flagged.
+        return bool(_NESTED_QUANTIFIER.search(pattern))
 
     def walk(node, inside_repeat):
         # A repeat token is (op, (min, max, subpattern)); a variable-width
@@ -378,6 +455,10 @@ def _has_nested_repeat(pattern):
                 lo, hi, subpattern = arg
                 variable = isinstance(lo, int) and isinstance(hi, int) and hi > lo
                 if inside_repeat and variable:
+                    return True
+                # Overlapping alternation under a repeat ((a|a)+, (a|aa)+$)
+                # backtracks catastrophically without nesting quantifiers.
+                if variable and _branch_overlap(subpattern):
                     return True
                 return walk(subpattern, inside_repeat or variable)
             return walk(arg, inside_repeat)
@@ -607,11 +688,45 @@ def _sql_primary_start(tokens):
     return None
 
 
+def _is_simple_primary(toks):
+    """Single primary only: literal, dotted column, signed number, a
+    parenthesised simple primary, or a function/CAST call (balanced parens
+    covering the whole span). Arithmetic/complex operands are not simple,
+    so they are left as plain SQL rather than rewritten on a wrong span."""
+    if not toks:
+        return False
+    if len(toks) == 1 and toks[0][0] in ("ident", "qident", "string", "number"):
+        return not (toks[0][0] == "ident" and toks[0][1].upper() in ("END", "ELSE", "THEN", "WHEN"))
+    if len(toks) == 2 and toks[0][1] in ("-", "+") and toks[1][0] == "number":
+        return True
+    if all(t[0] in ("ident", "qident") or t[1] == "." for t in toks) and toks[0][0] in ("ident", "qident") and toks[-1][0] in ("ident", "qident"):
+        return all((t[0] in ("ident", "qident")) == (i % 2 == 0) for i, t in enumerate(toks))
+    if toks[0][1] == "(" and toks[-1][1] == ")":
+        depth = 0
+        for i, t in enumerate(toks):
+            depth += t[1] == "("
+            depth -= t[1] == ")"
+            if depth == 0 and i < len(toks) - 1:
+                return False
+        return _is_simple_primary(toks[1:-1])
+    if toks[0][0] in ("ident", "qident") and len(toks) >= 3 and toks[1][1] == "(" and toks[-1][1] == ")":
+        depth = 0
+        for i, t in enumerate(toks[1:], 1):
+            depth += t[1] == "("
+            depth -= t[1] == ")"
+            if depth == 0 and i < len(toks) - 1:
+                return False
+        return depth == 0
+    return False
+
+
 def _type_strict_ordering(sql):
     """Rewrite ordering comparisons in a backend query as _ordering_* calls.
 
-    Operands are single primaries (literal, column, CAST(...), parenthesised
-    expression); anything unrecognised is left as plain SQL.
+    Only simple primaries on both sides are rewritten, and only when the
+    LHS is not the suffix of a larger arithmetic expression (e.g. the `b`
+    in `a+b >= 5`) and the RHS is not followed by an arithmetic operator.
+    Anything else is left as plain SQL on its original span.
     """
     tokens, out, index = _sql_tokens(sql), [], 0
     while index < len(tokens):
@@ -620,10 +735,18 @@ def _type_strict_ordering(sql):
             start = _sql_primary_start(out)
             stop = _sql_primary_end(tokens, index + 1) if start is not None else None
             if start is None or stop is None:
-                out.append(tokens[index])
-                index += 1
-                continue
+                out.append(tokens[index]); index += 1; continue
             left, right = out[start:], tokens[index + 1 : stop]
+            before = out[start - 1] if start > 0 else None
+            after = tokens[stop] if stop < len(tokens) else None
+            lhs_suffix = before is not None and (
+                (before[0] in ("string", "number") or before[1] == ")")
+                or (before[0] in ("ident", "qident") and before[1].upper() not in ("AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "SELECT", "WHERE", "AS"))
+                or before[1] in ("+", "-", "*", "/", "%", ".")
+            )
+            rhs_continues = after is not None and (after[1] in ("+", "-", "*", "/", "%", ".", "("))
+            if lhs_suffix or rhs_continues or not _is_simple_primary(left) or not _is_simple_primary(right):
+                out.append(tokens[index]); index += 1; continue
             out = out[:start] + [("ident", _ORDERING_FUNCS[text]), ("op", "(")] + left + [("op", ",")] + right + [("op", ")")]
             index = stop
             continue
@@ -637,12 +760,17 @@ def _columns(events, extra):
     case-insensitive, so `Image` and `image` are one column; one event that
     carries both would have a value silently dropped, so it is refused."""
     canon = {}
+    # Rule fields (extra) are retained first; event-only fields beyond
+    # MAX_COLUMNS are dropped rather than poisoning the whole batch, so a
+    # large-schema log source cannot fail every rule (fail-closed only for
+    # ambiguity/reserved names below, on retained fields).
     for name in sorted(extra) + sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
-        canon.setdefault(name.lower(), name)
+        key = name.lower()
+        if key not in canon and len(canon) >= MAX_COLUMNS:
+            continue
+        canon.setdefault(key, name)
     if INDEX_COLUMN.lower() in canon:
         raise ValueError(f"field name {INDEX_COLUMN!r} is reserved")
-    if len(canon) > MAX_COLUMNS:
-        raise ValueError(f"events carry {len(canon)} distinct fields (limit {MAX_COLUMNS})")
     for number, event in enumerate(events):
         if isinstance(event, dict):
             lowered = [str(k).lower() for k in event]
@@ -676,7 +804,7 @@ def matched_indices(rule_data, events):
         for index, event in enumerate(events):
             row = {}
             if isinstance(event, dict):  # a non-object event contributes no fields
-                row = {canon[str(k).lower()]: _cell(v) for k, v in event.items()}
+                row = {canon[str(k).lower()]: _cell(v) for k, v in event.items() if str(k).lower() in canon}
             con.execute(
                 f"INSERT INTO logs ({collist}) VALUES ({marks})",
                 [index, *(row.get(name) for name in names)],
@@ -762,7 +890,8 @@ def cmd_lint(corpus: Path, report):
                 problems.append("bindings.json: 'bindings' must be an array")
             else:
                 rule_ids = {
-                    str(r["data"].get("id")) for r in rules if r["data"] and r["data"].get("id")
+                    r["data"].get("id") for r in rules
+                    if r["data"] and isinstance(r["data"].get("id"), str) and r["data"].get("id")
                 }
                 bound_ids = set()
                 for entry in bindings.get("bindings") or []:
@@ -1013,7 +1142,15 @@ def pack_techniques(corpus: Path):
     if not packs.is_dir():
         return found
     for path in sorted(packs.rglob("*.json")):
-        if "schema" in path.relative_to(packs).parts or not inside(path, corpus):
+        if not inside(path, corpus):
+            continue
+        try:
+            relative = path.resolve().relative_to(packs.resolve())
+        except ValueError:
+            continue
+        # Only the top-level schema/ directory is not a pack; a pack named
+        # schema.json, myschema/, or foo/schema2.json is still a pack.
+        if relative.parts and relative.parts[0] == "schema":
             continue
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
@@ -1043,18 +1180,20 @@ def cmd_coverage(corpus: Path, report, write: bool):
         # claim is unproven, so base_clean starts False (review finding,
         # PR #16).
         base_clean = False
+        baseline_failed = False
         try:
             events = baseline_events(corpus, product)
-        except ValueError as exc:  # malformed baseline: surface it, score untested
+        except ValueError as exc:  # malformed baseline: surface it, score 1
             errors.append(str(exc))
             events = []
+            baseline_failed = True
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
             except Exception:
                 base_clean = False
-        if status in ("fail", "error"):
-            quality = 1  # the rule exists but its own fixtures do not hold
+        if status in ("fail", "error") or baseline_failed:
+            quality = 1  # fixtures fail, or the baseline itself is broken
         elif status == "pass" and base_clean:
             quality = 3
         else:
@@ -1110,7 +1249,7 @@ def pack_hash(pack: Path):
         if path.stat().st_size > MAX_FILE_BYTES:
             raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
         digest.update(str(path.relative_to(pack)).encode())
-        digest.update(path.read_bytes())
+        digest.update(_read_bytes_inside(path, pack))
     return digest.hexdigest()
 
 
@@ -1124,7 +1263,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
         # Snapshot every problem collected so far (e.g. unloadable/missing
         # rules) so this single report is complete; callers `return fail(...)`
         # so no later success emit can overwrite it.
-        emit(report, {"stage": "evaluate", "error": message, "problems": list(problems)})
+        emit(report, {"stage": "evaluate", "error": "\n".join(problems), "problems": list(problems)})
         return code
 
     if not bindings_path.is_file():
@@ -1153,9 +1292,9 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path, report=None
             return fail(f"{bindings_path}: rule {entry['id']} is bound twice (duplicate binding id)")
         bound[entry["id"]] = entry
     loaded = load_rules(pack)
-    rules = [r for r in loaded if r["data"] and str(r["data"].get("id")) in bound]
+    rules = [r for r in loaded if r["data"] and isinstance(r["data"].get("id"), str) and r["data"].get("id") in bound]
     errors = 0
-    missing_ids = sorted(set(bound) - {str(r["data"].get("id")) for r in rules})
+    missing_ids = sorted(set(bound) - {r["data"].get("id") for r in rules})
     unloadable = [r for r in loaded if r["error"]] if missing_ids else []
     for rule in unloadable:
         message = f"{rule['path']}: cannot load rule: {rule['error']}"
