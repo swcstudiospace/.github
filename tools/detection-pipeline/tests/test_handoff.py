@@ -307,6 +307,24 @@ class AuthorTests(Case):
         self.assertEqual(json.loads(outside.read_text()), {"bindings": [OLD_BINDING]})
         self.assertTrue(target.is_symlink())
 
+    def test_atomic_write_preserves_mode_and_refuses_hardlink(self):
+        # F-94: replace must not widen 0600 to the temp's umask mode, and a
+        # hardlinked destination is refused rather than silently unlinked.
+        import os
+        import stat as stat_mod
+
+        target = self.repo / "deploy/bindings.json"
+        target.chmod(0o600)
+        H._atomic_write_bytes(target, b"{}", self.repo, [])
+        self.assertEqual(stat_mod.S_IMODE(target.stat().st_mode), 0o600)
+        other = self.repo / "deploy/linkcopy.json"
+        os.link(target, other)
+        try:
+            with self.assertRaises(H.Refused):
+                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        finally:
+            other.unlink()
+
     def test_safe_unlink_warns_instead_of_silently_skipping_a_symlinked_parent(self):
         sub = self.repo / "sub"
         sub.mkdir()
@@ -349,9 +367,12 @@ class AuthorTests(Case):
             H._ensure_parent(self.tmp / "elsewhere" / "sub", [], self.repo)
 
     def test_parent_dir_fd_traversal_wording_and_differently_spelled_root(self):
-        # F-37: a '..' component is traversal, not a symlink.
+        # F-37/F-92: an absolute '..' parent is lexically normalized and
+        # admitted; a relative '..' component is traversal, not a symlink.
+        H._ensure_parent(self.repo / ".." / "work" / "roles", [])
+        self.assertTrue((self.repo / "roles").is_dir())
         with self.assertRaises(H.Refused) as caught:
-            H._ensure_parent(self.repo / ".." / "work" / "roles", [])
+            H._ensure_parent(Path("../roles"), [])
         self.assertIn("traversal is not allowed", str(caught.exception))
         self.assertNotIn("symlink", str(caught.exception))
         # F-38: root spelled with a trailing '..' still contains the parent.
@@ -445,13 +466,15 @@ class AuthorTests(Case):
                 raise OSError("close failed")
             return real_close(fd)
 
-        original = (self.repo / "deploy/bindings.json").read_bytes()
         with mock.patch.object(os, "replace", flaky_replace), \
                 mock.patch.object(os, "close", flaky_close):
             code, out = self.admit()
-        self.assertEqual(code, 1, out)
-        self.assertEqual(self.changed(), [])
-        self.assertEqual((self.repo / "deploy/bindings.json").read_bytes(), original)
+        # F-95: a dir-fd close failure after a completed, fsync'd replace
+        # is suppressed in the finally; it must not mask the success (nor
+        # the original exception when there is one) into a spurious undo.
+        self.assertEqual(code, 0, out)
+        bindings = json.loads((self.repo / "deploy/bindings.json").read_text())
+        self.assertIn(NEW_BINDING, bindings["bindings"])
 
     def test_oversized_corpus_rule_bearing_the_draft_id_is_refused(self):
         # F-50: bounded id scan over an oversized legacy file.
@@ -511,6 +534,12 @@ class AuthorTests(Case):
             f"x: &a foo\nother: {RULE_ID}\nid: *a\n".encode()), set())
         long_block = ("x: &a |\n  " + "x" * 600 + "\n  " + RULE_ID + "\nid: *a\n").encode()
         self.assertEqual(H._scan_corpus_ids(long_block), {RULE_ID})
+        # F-89: a plain scalar starting with > is not a block scalar, and a
+        # comma inside a quoted anchored value does not truncate it.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a >foo\nother: {RULE_ID}\nid: *a\n".encode()), set())
+        self.assertEqual(H._scan_corpus_ids(
+            f'x: &a "x,{RULE_ID}"\nid: *a\n'.encode()), {RULE_ID})
 
     def test_bad_scalar_key_and_shadow_binding_decode_become_refused(self):
         # F-79/F-82: local Refused, not raw YAMLError/UnicodeDecodeError.
@@ -523,10 +552,8 @@ class AuthorTests(Case):
         finally:
             loader.dispose()
         def fake_git(repo, *args):
-            if "cat-file" in args:
-                return "10"
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
-        with mock.patch.object(H, "git", fake_git):
+        with mock.patch.object(H, "git_bytes", fake_git):
             with self.assertRaises(H.Refused):
                 H.with_shadow_binding(self.repo, RULE_ID)
 
@@ -569,7 +596,7 @@ class AuthorTests(Case):
         class OomLoader(H.yaml.SafeLoader):
             def get_single_data(self):
                 raise MemoryError("oom")
-        with self.assertRaises(MemoryError):
+        with self.assertRaises(H.Refused):  # F-88: exit-1 refusal, not a traceback
             H._load_yaml(b"a: 1", OomLoader, "draft rule")
 
     def test_huge_int_cluster_counts_format_through(self):
@@ -580,6 +607,12 @@ class AuthorTests(Case):
                           '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
         self.assertIn(huge, H.build_tune_report(path, None, 3.0))
         self.assertIn("No rule crossed", H.build_tune_report(path, None, 10 ** 400))
+        # F-98: huge false_positive int vs a float threshold (OverflowError path).
+        path = self.write("clusters/clusters.json",
+                          '{"clusters": [{"rule_id": "x", "alerts": 1, "false_positive": ' + huge + '}]}')
+        body = H.build_tune_report(path, None, 3.0)
+        self.assertIn("crossed the false-positive threshold", body)
+        self.assertNotIn("No rule crossed", body)
         self.write("clusters/clusters.json", "{not json")
         with self.assertRaises(H.Refused):  # malformed JSON: Refused, not ValueError
             H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
@@ -1169,6 +1202,15 @@ class TuneTests(Case):
                                           self.proposal(self.A, change="second")]})
         self.assertIn("first", body)
         self.assertNotIn("second", body)
+
+    def test_a_non_string_proposal_rule_id_is_dropped_not_crashed(self):
+        # F-99: an unhashable/non-string proposal rule_id drops that
+        # proposal instead of raising TypeError/AttributeError.
+        body = self.report({"proposals": [
+            {"rule_id": [self.A], "mechanism": "m", "change": "bad", "risk": "r"},
+            self.proposal(self.A)]})
+        self.assertIn(f"### `{self.A}`", body)
+        self.assertNotIn("bad", body)
 
     def test_a_malformed_proposals_payload_yields_no_proposals(self):
         for payload in ({"proposals": "all of them"}, [], {"other": 1}):

@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import stat
@@ -133,6 +134,13 @@ def git(repo: Path, *args: str) -> str:
     ).stdout
 
 
+def git_bytes(repo: Path, *args: str) -> bytes:
+    """git output as raw bytes: no text decoding or newline translation."""
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, check=True
+    ).stdout
+
+
 # --- author -----------------------------------------------------------------
 
 
@@ -151,6 +159,11 @@ class _BoundedLoader(yaml.SafeLoader):
     def __init__(self, stream):
         super().__init__(stream)
         self._expanded_checked = False
+        # Roots already expanded-size-checked, separate from _UniqueKeyLoader's
+        # tree-visited set (F-87/F-100): a nested subtree check must not mark
+        # the document root checked, and a root check must make nested
+        # construct_mapping-time checks no-ops. Strong refs keep id()s valid.
+        self._expanded_checked_roots: dict[int, Any] = {}
 
     def _check_expanded_size(self, root_node) -> None:
         count = 0
@@ -163,12 +176,22 @@ class _BoundedLoader(yaml.SafeLoader):
                     f"YAML expands to more than {self._max_expanded_nodes} nodes "
                     "(alias expansion); refusing to construct it")
             if isinstance(node, yaml.MappingNode):
+                pending = 2 * len(node.value)
+                if count + len(stack) + pending > self._max_expanded_nodes:
+                    raise Refused(
+                        f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                        "(alias expansion); refusing to construct it")
                 for key_node, value_node in node.value:
                     stack.append(key_node)
                     stack.append(value_node)
             elif isinstance(node, yaml.SequenceNode):
+                if count + len(stack) + len(node.value) > self._max_expanded_nodes:
+                    raise Refused(
+                        f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                        "(alias expansion); refusing to construct it")
                 stack.extend(node.value)
         self._expanded_checked = True
+        self._expanded_checked_roots[id(root_node)] = root_node
 
     def get_single_node(self):
         node = super().get_single_node()
@@ -213,12 +236,17 @@ class _UniqueKeyLoader(_BoundedLoader):
         in the dict values: a bare id() set would let a later distinct
         node reuse a garbage-collected node's id and be wrongly skipped.
         """
-        if not self._expanded_checked:
-            # Entry via construct_mapping without get_single_node (the
-            # normal get_single_data path already checked the whole
-            # document): bound this subtree's expansion once, here.
-            self._check_expanded_size(root_node)
         visited = self._checked_nodes
+        if id(root_node) in visited:
+            # An ancestor (or the document root) already tree-checked this
+            # subtree, which also expanded-size-checked it: do not re-count
+            # it here (F-87). Checked before the expanded-size gate.
+            return
+        if id(root_node) not in self._expanded_checked_roots:
+            # Entry via construct_mapping without get_single_node: bound this
+            # subtree. Tracked by root identity, not the boolean flag, so a
+            # nested first call does not suppress the root's own check later.
+            self._check_expanded_size(root_node)
         stack = [root_node]
         while stack:
             node = stack.pop()
@@ -247,8 +275,7 @@ class _UniqueKeyLoader(_BoundedLoader):
                         seen.add(key)
                     except TypeError:
                         raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
-                    stack.append(key_node)
-                    stack.append(value_node)
+                    stack.append(value_node)  # scalar keys have no subtree to walk
             elif isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
 
@@ -291,8 +318,10 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         return loader.get_single_data()
     except Refused:
         raise
-    except MemoryError:
-        raise  # do not mask OOM (or allocate more) by converting it to Refused
+    except MemoryError as exc:
+        # A draft/corpus input that OOMs construction is still a refused
+        # input (exit 1), not a traceback escaping the exit-code contract.
+        raise Refused(f"{what} is not valid YAML (out of memory)") from exc
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
@@ -358,17 +387,44 @@ def _anchor_value_span(text: bytes, anchor_start: int, anchor_end: int) -> bytes
     rest = text[anchor_end:]
     newline = rest.find(b"\n")
     first = rest if newline < 0 else rest[:newline]
-    if first.lstrip(b" \t")[:1] in (b">", b"|"):
+    # A block scalar header is > or | alone (plus chomping/indent digits
+    # and an optional comment); a plain scalar merely starting with >/|,
+    # e.g. `&a >foo`, is a same-line value, not a block scalar (F-89).
+    if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
         if newline < 0:
             return b""
         start = anchor_end + newline + 1
         return text[start:_block_span_end(text, start, indent)]
     if first.strip():
+        # End at a flow delimiter/comment outside any quoted scalar, so a
+        # comma/brace inside quotes does not truncate a borrowed UUID in.
         end = len(first)
-        for delim in (b",", b"}", b"]", b" #"):
-            idx = first.find(delim)
-            if idx >= 0:
-                end = min(end, idx)
+        i = 0
+        while i < len(first):
+            ch = first[i:i + 1]
+            if ch in (b"'", b'"'):
+                quote = ch
+                i += 1
+                while i < len(first):
+                    c = first[i:i + 1]
+                    if quote == b'"' and c == b"\\" and i + 1 < len(first):
+                        i += 2
+                        continue
+                    if c == quote:
+                        if quote == b"'" and first[i + 1:i + 2] == b"'":
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch in (b",", b"}", b"]"):
+                end = i
+                break
+            if ch == b" " and first[i:i + 2] == b" #":
+                end = i
+                break
+            i += 1
         return first[:end]
     if newline >= 0:
         start = anchor_end + newline + 1
@@ -525,17 +581,12 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
     bindings into the admission.
     """
     del existing
+    # One raw-bytes read (F-91): no cat-file/show TOCTOU window and no text
+    # decoding/newline translation normalizing the HEAD blob. The size bound
+    # is enforced on the bytes actually parsed.
     try:
-        size = int(git(repo, "cat-file", "-s", f"HEAD:{BINDINGS}").strip())
+        raw = git_bytes(repo, "show", f"HEAD:{BINDINGS}")
     except (ValueError, subprocess.CalledProcessError) as exc:
-        raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
-    if size > MAX_BINDINGS_BYTES:
-        raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
-    try:
-        raw = git(repo, "show", f"HEAD:{BINDINGS}").encode()
-    except (ValueError, subprocess.CalledProcessError) as exc:
-        # ValueError covers UnicodeDecodeError from git()'s text decoding
-        # of a non-UTF-8 blob, which previously escaped as a traceback (F-82).
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
     if len(raw) > MAX_BINDINGS_BYTES:
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
@@ -582,7 +633,11 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
             anchor = root_abs
         parts = relative.parts
     elif parent.is_absolute():
-        anchor, parts = Path(parent.anchor), parent.parts[1:]
+        # Lexically collapse '.'/'..' in an absolute parent (F-92): a legit
+        # /tmp/x/../repo must not refuse as traversal. Relative '..' parts
+        # still refuse below. Components are still opened O_NOFOLLOW.
+        normalized = Path(os.path.normpath(parent))
+        anchor, parts = Path(normalized.anchor), normalized.parts[1:]
     else:
         anchor, parts = Path("."), parent.parts
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -672,7 +727,17 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
 
 def _ensure_parent(parent: Path, created_dirs: list[Path], root: Path | None = None) -> None:
     """mkdir `parent`, recording directories that did not exist for rollback."""
-    os.close(_parent_dir_fd(parent, created_dirs, root))
+    start = len(created_dirs)
+    try:
+        fd = _parent_dir_fd(parent, created_dirs, root)
+    except BaseException:
+        # Direct callers have no admit_* rollback: undo dirs made by this
+        # failed call instead of leaking them (F-93).
+        _rollback([], created_dirs[start:], root)
+        del created_dirs[start:]
+        raise
+    with contextlib.suppress(OSError):
+        os.close(fd)
 
 
 def _open_new_file(parent_fd: int, name: str):
@@ -716,7 +781,8 @@ def _write_new_file(dest: Path, data: bytes, root: Path, created_dirs: list[Path
         with handle:
             handle.write(data)
     finally:
-        os.close(parent_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[Path],
@@ -736,34 +802,49 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
     parent_fd = _parent_dir_fd(path.parent, created_dirs, root)
     tmp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
 
-    def _dest_is_symlink() -> bool:
+    def _dest_info():
         # lstat by name under the pinned dir_fd: no pathname re-walk, so a
         # swap after any earlier pathname check is still seen here.
         try:
-            mode = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+            return os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            return False
-        return stat.S_ISLNK(mode)
+            return None
+
+    def _check_dest(info) -> None:
+        if info is None:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            raise Refused(f"{path.name}: is a symlink")
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{path.name}: is not a plain file")
+        if info.st_nlink > 1:
+            # Replacing would silently break the hardlink (F-94).
+            raise Refused(f"{path.name}: has multiple hard links")
 
     try:
-        if _dest_is_symlink():
-            raise Refused(f"{path.name}: is a symlink")
+        dest_info = _dest_info()
+        _check_dest(dest_info)
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o666, dir_fd=parent_fd)
         with os.fdopen(fd, "wb") as handle:
+            # Preserve an existing destination's mode instead of widening
+            # it to the temp's umask-based 0o666 (F-94).
+            if dest_info is not None and hasattr(os, "fchmod"):
+                with contextlib.suppress(OSError):
+                    os.fchmod(handle.fileno(), stat.S_IMODE(dest_info.st_mode))
             handle.write(data)
             handle.flush()
             with contextlib.suppress(OSError):
                 os.fsync(handle.fileno())
-        if _dest_is_symlink():
-            raise Refused(f"{path.name}: is a symlink")
+        _check_dest(_dest_info())
         os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         if replaced is not None:
             replaced.append(True)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name, dir_fd=parent_fd)
-        os.close(parent_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
 
 
 def _safe_unlink(path: Path, root: Path | None = None) -> bool:
@@ -788,7 +869,8 @@ def _safe_unlink(path: Path, root: Path | None = None) -> bool:
         print(f"warning: could not remove {path} ({exc})")
         return False
     finally:
-        os.close(parent_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
 
 
 def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None = None) -> None:
@@ -817,7 +899,8 @@ def _rollback(written: list[Path], created_dirs: list[Path], root: Path | None =
         except OSError as exc:
             print(f"warning: could not remove directory {directory} ({exc})")
         finally:
-            os.close(parent_fd)
+            with contextlib.suppress(OSError):
+                os.close(parent_fd)
 
 
 def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]:
@@ -849,6 +932,9 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
         total = 0
         fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
         try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused(f"{path.name}: changed during read")
             while True:
                 chunk = os.read(fd, 64 * 1024)
                 if not chunk:
@@ -858,14 +944,16 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
                     raise Refused(f"{path.name}: larger than {MAX_BINDINGS_BYTES} bytes")
                 chunks.append(chunk)
         finally:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
         return True, b"".join(chunks)
     except Refused:
         raise
     except OSError as exc:
         raise Refused(f"{path.name}: cannot read ({exc})") from exc
     finally:
-        os.close(parent_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
 
 
 def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
@@ -952,11 +1040,21 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             bindings_written = True
         if bindings_written:
             def _restore_bindings() -> bool:
-                if bindings_existed and original_bindings is not None:
-                    _atomic_write_bytes(bindings_path, original_bindings, repo, created_dirs)
-                    return True
-                if not bindings_existed:
-                    return _safe_unlink(bindings_path, repo)
+                # Never clobber a concurrent writer: only undo our own
+                # generated content still on disk (F-96/F-97).
+                current_existed, current = _read_existing_bindings(bindings_path, repo)
+                if current_existed and current != bindings:
+                    print(f"warning: could not restore {BINDINGS} (changed concurrently)")
+                    return False
+                restore_dirs: list[Path] = []
+                try:
+                    if bindings_existed and original_bindings is not None:
+                        _atomic_write_bytes(bindings_path, original_bindings, repo, restore_dirs)
+                        return True
+                    if not bindings_existed:
+                        return _safe_unlink(bindings_path, repo)
+                finally:
+                    created_dirs.extend(restore_dirs)
                 print(f"warning: could not restore {BINDINGS} (original unreadable)")
                 return False
 
@@ -968,8 +1066,10 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
                     print(f"warning: could not restore {BINDINGS} ({exc})")
                 if restored:
                     break
-            if not restored and not bindings_existed:
-                written.append(bindings_path)  # _rollback retries the unlink below
+            if not restored:
+                # _rollback retries the unlink so the new bindings are not
+                # silently left in place as a partial admission (F-97).
+                written.append(bindings_path)
         _rollback(written, created_dirs, repo)
         raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
@@ -1136,6 +1236,16 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
             return False
         try:
             return bool(false_positive >= threshold)
+        except OverflowError:
+            # Huge int vs float threshold: int too large to convert (F-98).
+            # Its magnitude exceeds any finite float, so sign decides;
+            # nan never qualifies and an infinite threshold is not crossed
+            # by a finite int (and is crossed by any int from -inf).
+            if isinstance(threshold, float) and math.isnan(threshold):
+                return False
+            if isinstance(threshold, float) and math.isinf(threshold):
+                return threshold < 0
+            return false_positive > 0
         except TypeError:
             return False
 
@@ -1154,7 +1264,8 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         open_rules = set(eligible)
         for p in drafted if isinstance(drafted, list) else []:
             # One proposal per rule, and only for a rule that crossed the threshold.
-            if isinstance(p, dict) and p.get("rule_id") in open_rules:
+            # Non-string/unhashable rule_ids are dropped, not crashed on (F-99).
+            if isinstance(p, dict) and isinstance(p.get("rule_id"), str) and p["rule_id"] in open_rules:
                 open_rules.discard(p["rule_id"])
                 proposals.append({k: clean(p.get(k)) for k in PROPOSAL_FIELDS})
             else:
@@ -1168,7 +1279,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         # A rule_id is table/code-span content: collapse whitespace and
         # escape backtick/pipe so it cannot break the row or inject
         # markdown, for string and non-string/missing values alike (F-77).
-        return clean(str(entry.get("rule_id"))).replace("`", "'").replace("|", "\\|")
+        return clean(str(entry.get("rule_id"))).replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
 
     lines += [
         f"| `{_rule_cell(c)}` | {_count(c, 'alerts')} | {_count(c, 'false_positive')} | {_count(c, 'true_positive')} |"
@@ -1183,7 +1294,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         ]
         for p in proposals:
             lines += [
-                f"### `{p['rule_id'].replace(chr(96), chr(39))}`", "",
+                f"### `{str(p['rule_id']).replace(chr(96), chr(39))}`", "",
                 f"- Mechanism: {p['mechanism']}",
                 f"- Proposed change: {p['change']}",
                 f"- Blinding risk: {p['risk']}", "",
