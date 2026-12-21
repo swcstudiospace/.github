@@ -909,6 +909,21 @@ class AuthorTests(Case):
         self.assertEqual(H._scan_corpus_ids(
             f'id: "{RULE_ID[:18]}\\\n  {RULE_ID[18:]}"\n'.encode()), {RULE_ID})
 
+    def test_round_f88_f89_f90_blank_runs_and_merge_flatten(self):
+        # F-88: blank run after id: prefixes is jumped, not rescanned.
+        folded = b"id: x\n" * 500 + b"\n" * 5000 + b"title: t\n"
+        self.assertEqual(H._scan_corpus_ids(folded), set())
+        # F-89: plain anchored values before a blank run return promptly.
+        anchored = b"".join(b"x%d: &a%d v\n" % (i, i) for i in range(2000)) + b"\n" * 5000 + b"title: t\n"
+        self.assertEqual(H._scan_corpus_ids(anchored), set())
+        # F-90: exponential merge flattening refused on the corpus loader.
+        lines = [b"a0: &a0 {x: 1}\n"]
+        for i in range(1, 28):
+            lines.append(b"a%d: &a%d {<<: *a%d, <<: *a%d}\n" % (i, i, i - 1, i - 1))
+        bad = b"".join(lines) + b"id: " + RULE_ID.encode() + b"\n"
+        with self.assertRaises(H.Refused):
+            H._load_yaml(bad, H._CorpusLoader, "corpus rule", H.MAX_CORPUS_RULE_BYTES)
+
     def test_round5_f110_f111_scan_cap_fails_closed(self):
         # F-110: malformed non-oversized file, cap with salvaged ids.
         anchors = b"x: &a0 v\n" * 100_001

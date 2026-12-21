@@ -199,6 +199,8 @@ class _BoundedLoader(yaml.SafeLoader):
         done: set[int] = set()
         active: set[int] = set()
         encounters: dict[int, int] = {}
+        flat_counts: dict[int, int] = {}
+        _flat_total = [0]
         stack: list[tuple[Any, bool]] = [(root_node, False)]
 
         def _children(node) -> list[Any]:
@@ -227,6 +229,38 @@ class _BoundedLoader(yaml.SafeLoader):
                         # so the encounter total is faithful for siblings;
                         # breaking left the count dependent on child order.
                 encounters[nid] = total
+                if isinstance(node, yaml.MappingNode):
+                    # F-90: PyYAML flatten_mapping copies merged pair lists
+                    # into the parent (twice for two merges of one source),
+                    # so flattened size is exponential in distinct nodes.
+                    # Charge each distinct mapping's flattened pair count
+                    # (memoised per source, per-occurrence for merges)
+                    # against a cumulative cap bounding total copy work.
+                    _flat_limit = max(self._max_expanded_nodes * 20,
+                                      MAX_ALIAS_ENCOUNTERS)
+                    _fcount = 0
+                    for _k, _v in node.value:
+                        if getattr(_k, "tag", None) == "tag:yaml.org,2002:merge":
+                            if isinstance(_v, yaml.MappingNode):
+                                _fcount += flat_counts.get(id(_v), len(_v.value))
+                            elif isinstance(_v, yaml.SequenceNode):
+                                for _e in _v.value:
+                                    _fcount += flat_counts.get(id(_e), 1) if isinstance(_e, yaml.MappingNode) else 1
+                                    if _fcount > _flat_limit:
+                                        break
+                            else:
+                                _fcount += 1
+                        else:
+                            _fcount += 1
+                        if _fcount > _flat_limit:
+                            _fcount = _flat_limit + 1
+                            break
+                    flat_counts[nid] = _fcount
+                    _flat_total[0] += _fcount
+                    if _flat_total[0] > _flat_limit:
+                        raise _ExpansionRefused(
+                            f"YAML merge flattening exceeds {_flat_limit} pairs "
+                            "(alias expansion); refusing to construct it")
                 continue
             if nid in active:
                 raise _ExpansionRefused(
@@ -674,6 +708,20 @@ _PARTIAL_ANY_UUID = rb"(?:" + _PARTIAL_UUID + rb"|" + _PARTIAL_UUID_PAYLOAD + rb
 _FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
 _PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_ANY_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
+# Single-entry cache of nonblank-line starts per buffer object (F-88/F-89):
+# blank runs are jumped via bisect instead of rescanned line-by-line in
+# Python for every id:/anchor. Identity-keyed with a strong reference, so
+# a recycled id() can never hit a stale entry; only the last buffer is kept.
+_NB_CACHE: list = [None, None]
+
+
+def _nonblank_starts(text: bytes) -> list[int]:
+    if _NB_CACHE[0] is text:
+        return _NB_CACHE[1]
+    starts = [m.start() for m in re.finditer(rb"(?m)^[^\S\n]*\S", text)]
+    _NB_CACHE[0] = text
+    _NB_CACHE[1] = starts
+    return starts
 
 
 def _effective_block_indent(header: bytes, bindent_len: int) -> int:
@@ -1198,9 +1246,10 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
     line_start = text.rfind(b"\n", 0, anchor_start) + 1
     anchor_line = text[line_start:anchor_start]
     indent = _line_indent(anchor_line)
-    rest = text[anchor_end:]
-    newline = rest.find(b"\n")
-    first = rest if newline < 0 else rest[:newline]
+    # F-91: index the original text instead of copying the whole suffix
+    # (`rest = text[anchor_end:]` memcpy per anchor, uncharged by callers).
+    newline = text.find(b"\n", anchor_end)
+    first = text[anchor_end:] if newline < 0 else text[anchor_end:newline]
     # A block scalar header is > or | alone (plus chomping/indent digits
     # and an optional comment); a plain scalar merely starting with >/|,
     # e.g. `&a >foo`, is a same-line value, not a block scalar (F-89).
@@ -1214,7 +1263,7 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
              else _flow_depth_before(text, anchor_start)) == 0:
         if newline < 0:
             return anchor_end, anchor_end
-        start = anchor_end + newline + 1
+        start = newline + 1
         return start, _block_span_end(text, start, indent)
     _rest = first.strip()
     while _rest[:1] in (b"!", b"&"):
@@ -1339,26 +1388,35 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
         pos = line_end_abs + 1
         cont_end = pos
         saw_indented = False
-        while pos < len(text):
-            nxt = text.find(b"\n", pos)
-            nxt_end = len(text) if nxt < 0 else nxt
-            line = text[pos:nxt_end]
-            if not line.strip():
-                pos = nxt_end + 1
-                cont_end = pos
-                continue
-            if _line_indent(line) <= indent:
+        # F-89: jump blank runs via cached nonblank starts (bisect) instead
+        # of walking every blank line per anchor; a dedented next nonblank
+        # line ends the scan immediately and the same-line span is returned.
+        _nb_starts = _nonblank_starts(text)
+        _nb_idx = bisect.bisect_left(_nb_starts, pos)
+        while _nb_idx < len(_nb_starts):
+            _ls = _nb_starts[_nb_idx]
+            _le2 = text.find(b"\n", _ls)
+            _le2 = len(text) if _le2 < 0 else _le2
+            _ind = 0
+            while _ls + _ind < _le2 and text[_ls + _ind] in (32, 9):
+                _ind += 1
+            if _ind <= indent:
+                if saw_indented:
+                    cont_end = _ls
                 break
             saw_indented = True
-            pos = nxt_end + 1
-            cont_end = pos
+            cont_end = _le2 + 1 if _le2 < len(text) else len(text)
+            _nb_idx += 1
+        else:
+            if saw_indented:
+                cont_end = len(text)
         if saw_indented:
             known = flow_depth if flow_depth is not None else _flow_depth_before(text, anchor_start)
             if known == 0:
                 return anchor_end, cont_end
         return anchor_end, anchor_end + end
     if newline >= 0:
-        start = anchor_end + newline + 1
+        start = newline + 1
         # An indentless block sequence under the anchor line (F-115) starts
         # with `-` at the key indent; _block_span_end would stop there.
         # F-120: blank/comment separator lines may precede the `-` line.
@@ -1369,7 +1427,12 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int,
             _le = len(text) if _le < 0 else _le
             _line = text[_probe:_le]
             _stripped = _line.strip()
-            if not _stripped or _stripped.startswith(b"#"):
+            if not _stripped:
+                _nb = _nonblank_starts(text)
+                _bi = bisect.bisect_left(_nb, _probe)
+                _probe = _nb[_bi] if _bi < len(_nb) else len(text)
+                continue
+            if _stripped.startswith(b"#"):
                 _probe = _le + 1
                 continue
             _is_seq = _stripped.startswith(b"-") and _line_indent(_line) == indent
@@ -1459,7 +1522,7 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
         while _pos < len(text) and _total <= 2048:
             _nle = text.find(b"\n", _pos)
             _nend = len(text) if _nle < 0 else _nle
-            _fold_work += _nend - _pos
+            _fold_work += _nend - _pos + 1
             if _fold_work > _fold_budget:
                 _exc = Refused("corpus folded-id scan exceeds the CPU budget; "
                                "cannot verify rule-id uniqueness")
@@ -1468,6 +1531,17 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             _line = text[_pos:_nend]
             if _line.strip() and _line_indent(_line) <= _kindent:
                 break
+            if not _line.strip():
+                # F-88: jump the whole blank run in one bisect (one
+                # collapsed blank part preserves the single-space fold
+                # separator); rescanning it per id: prefix was quadratic.
+                _nb = _nonblank_starts(text)
+                _bi = bisect.bisect_left(_nb, _pos)
+                _parts.append(b"")
+                if _bi >= len(_nb):
+                    break
+                _pos = _nb[_bi]
+                continue
             _parts.append(_line)
             _total += len(_line)
             _pos = _nend + 1
