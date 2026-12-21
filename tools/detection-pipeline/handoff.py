@@ -139,17 +139,54 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                 # this pre-pass; drafted rules simply do not use merges.
                 raise Refused("merge keys (<<) are not allowed in drafted rules")
             key = self.construct_object(key_node, deep=deep)
-            with contextlib.suppress(TypeError):
+            try:
                 if key in seen:
                     raise Refused(f"duplicate YAML key {key!r}")
                 seen.add(key)
-        return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
+            except TypeError:
+                # Unhashable (sequence/mapping) keys cannot be tracked in
+                # `seen`; refuse them cleanly instead of letting the base
+                # constructor fail later with a raw ConstructorError.
+                raise Refused(f"unhashable YAML key in drafted rule: {str(key)[:80]!r}") from None
+        try:
+            return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
+        except yaml.YAMLError as exc:
+            raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+
+
+def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str) -> Any:
+    """Parse YAML through `loader_cls`, always disposing the loader.
+
+    One error contract for every call site: Refused raised by the loader
+    passes through, yaml.YAMLError becomes a Refused naming `what`.
+    """
+    loader = loader_cls(source)
+    try:
+        return loader.get_single_data()
+    except Refused:
+        raise
+    except yaml.YAMLError as exc:
+        raise Refused(f"{what} is not valid YAML ({exc})") from exc
+    finally:
+        with contextlib.suppress(Exception):
+            loader.dispose()
 
 
 def corpus_rule_ids(repo: Path) -> set[str]:
+    """Ids already in the corpus, read leniently.
+
+    Existing rules predate the strict drafted-rule loader: they may use
+    merge keys or duplicate keys (read last-key-wins, as always), so one
+    legacy file must not refuse every new draft. A malformed legacy file
+    is a clean Refused here, matching check_rule's contract.
+    """
     ids = set()
     for path in sorted([*repo.glob("rules/**/*.yml"), *repo.glob("rules/**/*.yaml")]):
-        data = _UniqueKeyLoader(path.read_text()).get_single_data()
+        try:
+            text = path.read_bytes()
+        except OSError as exc:
+            raise Refused(f"corpus rule {path.name}: cannot read ({exc})") from exc
+        data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}")
         if isinstance(data, dict):
             ids.add(str(data.get("id")))
     return ids
@@ -157,10 +194,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
 
 def check_rule(raw: bytes, existing_ids: set[str]) -> str:
     """The drafted rule's id, once the rule meets the org's shape for a draft and its id is new."""
-    try:
-        rule = _UniqueKeyLoader(raw).get_single_data()
-    except yaml.YAMLError as exc:
-        raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+    rule = _load_yaml(raw, _UniqueKeyLoader, "draft rule")
     if not isinstance(rule, dict):
         raise Refused("draft rule is not a YAML mapping")
     for field in REQUIRED_RULE_FIELDS:
@@ -194,6 +228,35 @@ def with_shadow_binding(repo: Path, rule_id: str) -> bytes:
         {"target": "vps-evaluator", "mode": "shadow", "backends": ["sqlite"], "id": rule_id}
     )
     return (json.dumps(doc, indent=2) + "\n").encode()
+
+
+def _ensure_parent(parent: Path, created_dirs: list[Path]) -> None:
+    """mkdir `parent`, recording directories that did not exist for rollback."""
+    missing = []
+    cursor = parent
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    created_dirs.extend(missing)
+    if parent.is_symlink():
+        raise Refused(f"{parent.name}: parent directory is a symlink")
+
+
+def _rollback(written: list[Path], created_dirs: list[Path]) -> None:
+    """Undo a partial multi-file write: remove files we wrote, then dirs we made.
+
+    Files another writer created meanwhile are never in `written`, so a
+    concurrent winner's file survives; only our own writes are removed.
+    """
+    for path in written:
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError, OSError):
+            path.unlink(missing_ok=True)
+    for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+        with contextlib.suppress(OSError):
+            directory.rmdir()
 
 
 def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
@@ -239,14 +302,40 @@ def admit_author(draft: Path, repo: Path) -> dict[str, Any]:
             raise Refused(f"fixture {rel} is not a JSON object")
     bindings = with_shadow_binding(repo, rule_id)
 
-    for rel, data in staged.items():
-        dest = repo / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
-            handle.write(data)
-    (repo / BINDINGS).write_bytes(bindings)
     paths = sorted([*staged, BINDINGS])
-    require_exact_changes(repo, paths)
+    written: list[Path] = []
+    created_dirs: list[Path] = []
+    bindings_path = repo / BINDINGS
+    try:
+        original_bindings = bindings_path.read_bytes()
+    except OSError:
+        original_bindings = None
+    bindings_written = False
+    try:
+        for rel, data in staged.items():
+            dest = repo / rel
+            _ensure_parent(dest.parent, created_dirs)
+            try:
+                with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
+                    handle.write(data)
+            except FileExistsError:
+                raise Refused(f"{rel} already exists: a draft adds a detection, it never replaces one") from None
+            except OSError as exc:
+                raise Refused(f"could not write {rel} ({exc})") from exc
+            written.append(dest)
+        try:
+            bindings_path.write_bytes(bindings)
+        except OSError as exc:
+            raise Refused(f"could not write {BINDINGS} ({exc})") from exc
+        bindings_written = True
+        require_exact_changes(repo, paths)
+    except BaseException:
+        # A failure halfway must not leave a partial admission behind.
+        _rollback(written, created_dirs)
+        if bindings_written and original_bindings is not None:
+            with contextlib.suppress(OSError):
+                bindings_path.write_bytes(original_bindings)
+        raise
     return {"stem": stem, "rule_path": rule_rel, "paths": paths,
             "summary": clean(verdict.get("summary"))}
 
@@ -340,8 +429,10 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
             admitted.append(admit_drop(drop, known, seen))
         except Refused as exc:
             raise Refused(f"refused drop {drop!r:.120}: {exc}") from exc
-    # Stage every write first (destinations checked for all drops), then write:
-    # a refusal halfway must leave the checkout exactly as it was found.
+    # Stage every write first (destinations checked for all drops), then write.
+    # Staging cannot make the write loop atomic against a concurrent writer
+    # or a mid-loop failure, so a failure rolls back the files this run wrote
+    # (never a file another writer created) to leave the checkout as found.
     staged: list[tuple[Path, str, bytes]] = []
     staged_rels: set[str] = set()
     for drop in admitted:
@@ -356,16 +447,25 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
         if dest.exists() or dest.is_symlink():
             raise Refused(f"{rel} already exists")
         staged.append((dest, rel, (json.dumps(drop, indent=2) + "\n").encode()))
-    written = []
-    for dest, rel, payload in staged:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
-                handle.write(payload)
-        except FileExistsError:
-            raise Refused(f"{rel} already exists") from None
-        written.append(rel)
-    require_exact_changes(repo, written)
+    written: list[str] = []
+    written_paths: list[Path] = []
+    created_dirs: list[Path] = []
+    try:
+        for dest, rel, payload in staged:
+            _ensure_parent(dest.parent, created_dirs)
+            try:
+                with dest.open("xb") as handle:  # exclusive: never through a path that appeared meanwhile
+                    handle.write(payload)
+            except FileExistsError:
+                raise Refused(f"{rel} already exists") from None
+            except OSError as exc:
+                raise Refused(f"could not write {rel} ({exc})") from exc
+            written.append(rel)
+            written_paths.append(dest)
+        require_exact_changes(repo, written)
+    except BaseException:
+        _rollback(written_paths, created_dirs)
+        raise
     return written
 
 
@@ -378,11 +478,19 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
+    def _numeric(entry: dict, field: str) -> bool:
+        value = entry.get(field)
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
     for entry in clusters:
+        # alerts/false_positive drive eligibility and must be present. The
+        # producer (.github/workflows/detection-tune.yml) always emits
+        # true_positive, but older files may omit it: default it to 0
+        # instead of breaking the report, while a present non-numeric
+        # value is still malformed.
         if not isinstance(entry, dict) or not isinstance(entry.get("rule_id"), str) or any(
-            not isinstance(entry.get(field), (int, float)) or isinstance(entry.get(field), bool)
-            for field in ("alerts", "false_positive", "true_positive")
-        ):
+            not _numeric(entry, field) for field in ("alerts", "false_positive")
+        ) or ("true_positive" in entry and not _numeric(entry, "true_positive")):
             raise Refused(f"cluster entry malformed: {str(entry)[:80]!r}")
     eligible = {c["rule_id"] for c in clusters if c["false_positive"] >= threshold}
     proposals = []
@@ -403,7 +511,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         "| --- | --- | --- | --- |",
     ]
     lines += [
-        f"| `{c['rule_id']}` | {c['alerts']} | {c['false_positive']} | {c['true_positive']} |"
+        f"| `{c['rule_id']}` | {c['alerts']} | {c['false_positive']} | {c.get('true_positive', 0)} |"
         for c in clusters
     ]
     if proposals:
@@ -424,7 +532,7 @@ def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshol
         lines += ["", f"{len(eligible)} rule(s) crossed the false-positive threshold; no usable proposal was drafted."]
     else:
         lines += ["", "No rule crossed the false-positive threshold this cycle."]
-    if data["truncated"]:
+    if data.get("truncated"):
         lines += ["", "> The alert list hit the 200-issue cap: counts are a lower bound."]
     return "\n".join(lines) + "\n"
 

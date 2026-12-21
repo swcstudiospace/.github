@@ -187,6 +187,24 @@ class AuthorTests(Case):
         self.stage(rule=RULE + "status: live\n")
         self.assertRefused("duplicate")
 
+    def test_legacy_corpus_merge_and_duplicate_keys_do_not_block_admission(self):
+        legacy_id = "99999999-8888-4777-8666-555555555555"
+        self.write("work/rules/linux/legacy.yml",
+                   f"id: {legacy_id}\nbase: &b {{status: stable}}\n<<: *b\nid: {legacy_id}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "legacy rule")
+        self.assertEqual(self.admit()[0], 0)
+
+    def test_malformed_corpus_file_is_a_clean_refusal(self):
+        self.write("work/rules/linux/bad.yml", "a: [unclosed\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "malformed corpus")
+        self.assertRefused("corpus rule bad.yml is not valid YAML")
+
+    def test_refuses_a_rule_with_an_unhashable_yaml_key(self):
+        self.stage(rule=RULE + "? [a, b]\n: value\n")
+        self.assertRefused("unhashable YAML key")
+
     def test_refuses_a_fixture_that_is_not_an_object(self):
         self.write("draft/files/tests/evil_shell/negative/001.json", [1, 2])
         self.assertRefused("is not a JSON object")
@@ -374,6 +392,21 @@ class IntakeTests(Case):
         self.assertIn("destination of two drops", out)
         self.assertEqual(self.changed(), [])
 
+    def test_a_write_failure_after_the_first_drop_rolls_back(self):
+        import unittest.mock as mock
+        real_open = Path.open
+
+        def flaky(self_path, mode="r", *args, **kwargs):
+            if mode == "xb" and "cve-2026-0002" in str(self_path):
+                raise OSError("disk full")
+            return real_open(self_path, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", flaky):
+            code, out = self.admit({"drops": [self.drop(), self.drop(id="CVE-2026-0002", indicators=[])]})
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not write", out)
+        self.assertEqual(self.changed(), [], "a failed second write must roll back the first")
+
     def test_refuses_to_overwrite_an_existing_drop_file(self):
         self.write("work/intel/2026-12-20-cve-2026-0001.json", {"id": "kept"})
         self.git("add", "-A")
@@ -389,6 +422,17 @@ class TuneTests(Case):
         self.write("clusters/clusters.json", {"clusters": [{"rule_id": "x", "alerts": "five"}]})
         with self.assertRaises(H.Refused):
             H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+        for entry in ({"rule_id": "x", "alerts": 5},  # missing false_positive
+                      {"rule_id": "x", "alerts": 5, "false_positive": 4, "true_positive": "many"}):
+            self.write("clusters/clusters.json", {"clusters": [entry]})
+            with self.assertRaises(H.Refused):
+                H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
+
+    def test_older_clusters_without_true_positive_default_to_zero(self):
+        self.write("clusters/clusters.json", {"clusters": [
+            {"rule_id": self.A, "alerts": 5, "false_positive": 4}]})
+        body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 10.0)
+        self.assertIn(f"| `{self.A}` | 5 | 4 | 0 |", body)
     A, B = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
 
     def report(self, proposals=None, truncated=False, threshold="3"):
