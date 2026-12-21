@@ -14,6 +14,8 @@ ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/soak_report.
 TimeoutStartSec=300
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# Of root's home only gh's config is visible, read-only (the publish step runs gh).
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/.config/gh
 PrivateTmp=yes
 ReadWritePaths=/var/lib/detections-evaluator
