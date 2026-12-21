@@ -1088,7 +1088,26 @@ def _next_overlap(buffer: bytes) -> bytes:
             _first = _parts[1].strip() if len(_parts) > 1 else b""
         return not _first or _first[:1] in (b"[", b"{")
 
+    def _synthetic_anchor(am) -> bytes:
+        # F-116: a synthetic `&name` + value-kind header line replacing
+        # the real token dropped by the retention floor, so the next
+        # chunk's span for this anchor still covers the retained tail
+        # (and the new chunk) instead of orphaning its continuation.
+        _le = buffer.find(b"\n", am.end())
+        first = buffer[am.end():len(buffer) if _le < 0 else _le].strip()
+        while first[:1] in (b"!", b"&"):
+            _parts = first.split(None, 1)
+            first = _parts[1].strip() if len(_parts) > 1 else b""
+        if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first):
+            return b"&" + am.group(1) + b" " + first.split(b"#")[0].strip() + b"\n"
+        if first[:1] in (b"[", b"{", b"'", b'"'):
+            return b"&" + am.group(1) + b" " + first[:1] + b"\n"
+        if first and not first.startswith(b"#"):
+            return b"&" + am.group(1) + b" x\n"
+        return b"&" + am.group(1) + b"\n"
+
     _latest = None
+    _floored_am = None
     _encloser = None
     _awork = 0
     _seen_qual = 0
@@ -1105,7 +1124,10 @@ def _next_overlap(buffer: bytes) -> bytes:
         if _latest is None:
             # F-100: cap retention at the bound instead of refusing every
             # draft; the retained tail is still scanned next chunk.
-            _latest = max(am.start(), len(buffer) - (MAX_CORPUS_RULE_BYTES + 1))
+            _bound = len(buffer) - (MAX_CORPUS_RULE_BYTES + 1)
+            if am.start() < _bound:
+                _floored_am = am
+            _latest = max(am.start(), _bound)
             continue
         # F-120: keep scanning past the latest qualifying anchor for
         # the nearest structural encloser that also reaches the buffer
@@ -1119,6 +1141,18 @@ def _next_overlap(buffer: bytes) -> bytes:
         start = _encloser
     elif _latest is not None:
         start = _latest
+    if _floored_am is not None and _encloser is None and _latest is not None and start == _latest:
+        # F-116: the anchor token itself fell below the retention
+        # floor; prepend a synthetic token (same name/kind) so the
+        # retained tail still attaches to its pending alias.
+        prefix = _synthetic_anchor(_floored_am) + b" "
+        _retain_from = max(start, len(buffer) - (MAX_CORPUS_RULE_BYTES + 1 - len(prefix)))
+        if compressed_filler is not None and compressed_start is not None and compressed_start >= _retain_from:
+            combined = prefix + buffer[_retain_from:compressed_start] + compressed_filler
+            return combined if len(combined) <= MAX_CORPUS_RULE_BYTES + 1 else prefix + compressed_filler
+        if compressed_filler is not None and compressed_start is not None and compressed_start >= start:
+            return prefix + compressed_filler
+        return prefix + buffer[_retain_from:]
     if compressed_filler is not None and compressed_start is not None:
         if start == compressed_start:
             return compressed_filler
@@ -1154,10 +1188,26 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         # F-88: refuse directories/FIFOs/devices before opening -- a
         # plain open of a FIFO would block until a writer appears.
         try:
-            _mode = path.stat().st_mode
+            _mode = path.lstat().st_mode
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
                           "cannot verify rule-id uniqueness") from exc
+        # F-117: lstat (not stat) so a symlinked corpus file is refused
+        # outright instead of being followed outside the checkout and
+        # scanned without bound by the chunked oversized path.
+        if stat.S_ISLNK(_mode):
+            raise Refused(f"corpus rule {path.name}: is a symlink; "
+                          "cannot verify rule-id uniqueness")
+        try:
+            _rel_parts = path.relative_to(repo).parts[:-1]
+        except ValueError:
+            _rel_parts = ()
+        _cur = repo
+        for _part in _rel_parts:
+            _cur = _cur / _part
+            if _cur.is_symlink():
+                raise Refused(f"corpus rule {path.name}: is a symlink; "
+                              "cannot verify rule-id uniqueness")
         if not stat.S_ISREG(_mode):
             raise Refused(f"corpus rule {path.name}: not a regular file; "
                           "cannot verify rule-id uniqueness")
@@ -1166,7 +1216,10 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             # F-88: O_NONBLOCK so a file swapped for a FIFO between the
             # stat above and the open cannot block here; the fstat
             # mode check below then refuses it before any read.
-            return os.open(_p, _flags | getattr(os, "O_NONBLOCK", 0))
+            # F-117: O_NOFOLLOW closes the lstat-to-open swap into a
+            # symlink (ELOOP surfaces as cannot-read Refused below).
+            return os.open(_p, _flags | getattr(os, "O_NONBLOCK", 0) |
+                           getattr(os, "O_NOFOLLOW", 0))
 
         try:
             with path.open("rb", opener=_open_nonblocking) as handle:

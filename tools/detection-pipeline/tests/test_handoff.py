@@ -928,6 +928,20 @@ class AuthorTests(Case):
         self.write("work/rules/linux/huge_pending.yml", content)
         self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
 
+    def test_round5_f116_f117_oversized_anchor_and_symlink(self):
+        # F-116: anchored block scalar spans >MAX bytes before its UUID;
+        # the retention floor must not orphan the UUID from &a.
+        block = "".join("  " + "y" * 100 + "\n" for _ in range(12000))
+        self.write("work/rules/linux/huge116.yml", f"id: *a\nx: &a |\n{block}  {RULE_ID}\n")
+        self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
+        (self.repo / "rules/linux/huge116.yml").unlink()
+        # F-117: a symlinked corpus file is refused, never followed.
+        outside = self.write("outside117.yml", f"id: {RULE_ID}\n")
+        (self.repo / "rules/linux/link117.yml").symlink_to(outside)
+        with self.assertRaises(H.Refused) as caught:
+            H.corpus_rule_ids(self.repo)
+        self.assertIn("is a symlink", str(caught.exception))
+
     def test_corpus_alias_scan_uses_only_the_anchored_value(self):
         # F-74: a neighbouring field's UUID is not the aliased id, and a
         # block-scalar definition >512 bytes past the anchor is found.
