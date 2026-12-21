@@ -143,3 +143,13 @@ O6 now lists: .github #60 to #65 and detections #8 to #11.
 | R10-2 | State ownership resolved as `root:detections` (2770 dir, 0660 files): capability-dropped root producers need root-owned files; the evaluator shares via group + setgid | Supersedes the detections README's detections-owned install text (#13) |
 | R10-3 | No new credential files created: producers/publisher use root's stored gh login (token env files stay optional for a future scoped token) | The host's gh PAT scopes are unchanged; rotating to scoped tokens remains available |
 | R10-4 | Webhook receiver deferred: needs an owner-chosen TLS hostname + DNS + cert, then org webhook creation | Receiver stays uninstalled rather than half-configured; exact prerequisites in STATE Run 10 |
+
+
+## Run 11 (2026-12-21)
+
+| # | Decision / record | Effect |
+| --- | --- | --- |
+| R11-1 | Owner instruction: merges only on recorded Muse 5/5 + green CI, no exceptions this run | #85 left open at the driver gate despite green functional CI and self-5/5 round 3 |
+| R11-2 | U1 burn-down method: recreation PRs (base=squash parent, head=squash merge), fixes landed on main then cherry-picked to the throwaway head | #60/#63/#64 recorded 5/5; #62/#66/#67 dispositioned with survivors fixed on main (#76/#84/#86/#87 lineage) |
+| R11-3 | Dependabot bot PRs: maintainer push to the branch unblocked the driver (5/5 on #68); org Dependabot secrets still unenrolled | Bot-PR Muse remains fragile by GitHub secret withholding; enrolment names listed on #68 |
+| R11-4 | Template-level Muse findings (marketing #324 F-1..F-7, #82 F-16/F-29..31) are tracked against the org template, not per-repo | SPE-52927 sweep blocked on template resolution; detections sync already done (#15) |

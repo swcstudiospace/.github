@@ -197,3 +197,34 @@ Unit and nginx conf are merged and ready; nothing was installed half-configured.
 Production now evaluates real journald + GitHub Actions events hourly in shadow mode.
 Nothing is promoted out of shadow: `promote-check` consumes detections#14, which shows
 WAIT until volume/health windows fill.
+
+
+## Run 11 (2026-12-21): re-review burn-down, re-pins, dependabot
+
+Owner instruction: continue programming, advise a webhook URL, merge via PRs achieving
+Muse 5/5 with all-green CI (no exception merges this run).
+
+Recorded 5/5 (reviewer + driver, run logs): org #68 (dependabot pip bump, merged by the
+driver itself), #76 (double-brace contexts + clean() escaping + single-brace guard),
+#84 (summary credential scan), #86 (summary type refusal, intake exclusive write, draft
+path validation); detections #15 (SPE-52916 org re-pin to 3476987 + five-bot caller sync)
+and #16 (dependabot.yml added — the repo had none). Recreation re-reviews (throwaway
+base=parent, head=squash-merge): #60, #63, #64 recorded 5/5 (PRs #77/#79/#80, closed);
+#65 self-5/5 driver 4/5 on two detection-design minors (#81, closed as backlog);
+#62 dispositioned (11 of 12 findings already fixed by later work, F-4 in #76; #75);
+#66 three rounds, 12 addressed, remainder template-level/hardening backlog (#82);
+#67 findings fixed in the #85/#87 lineage (#83); #61 infra-failed twice pre-verdict (#78).
+
+Open at the gate, deliberately not merged: #85 (six rounds; driver ledger carries stale
+F-3/F-4 describing removed code and token-scan demands oscillate broader/narrower —
+owner call on the driver gate) and #87 (round 2 queued; round-1 minors F-1/F-2/F-3
+addressed in-branch). SPE-52927 exemplar (spectrumwebco-marketing #324, still open):
+sync mechanics and lint/build green, Muse 3/5 driver 0/5 on template-design findings
+(F-1..F-7 against the org template itself) — the ~100-repo sweep is blocked on
+template-level resolution, inventoried in SYNC-QUEUE.
+
+Webhook (owner action, advised this run): URL `https://detections-webhook.swcstudio.space/hooks/github`
+(matches `deploy/nginx/detections-webhook.conf` location), events organization, member,
+membership, team, push, public; secret file `/etc/detections-evaluator/github-webhook.secret`
+(0600 root) must match the GitHub org webhook secret. Receiver stays uninstalled until
+the hostname/DNS/cert exist.
