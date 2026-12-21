@@ -866,6 +866,44 @@ class AuthorTests(Case):
         self.write("work/rules/linux/huge121.yml", content)
         self.assertIn(RULE_ID, H.corpus_rule_ids(self.repo))
 
+    def test_round2_f97_f98_f99_f105(self):
+        import base64
+        # F-99: inline !!binary payload folded across spaces is one payload.
+        _b64 = base64.b64encode(RULE_ID.encode()).decode()
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: !!binary {_b64[:24]} {_b64[24:]}\n".encode()), {RULE_ID})
+        # F-99: !!binary inside quoted literal span text is prose, not a tag.
+        self.assertEqual(H._span_uuids(f'"!!binary {_b64}"'.encode()), set())
+        # F-105: folded plain scalar and backslash-continued quoted UUIDs.
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: {RULE_ID[:16]}\n  {RULE_ID[16:]}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f'id: "{RULE_ID[:16]}\\\n  {RULE_ID[16:]}"\n'.encode()), {RULE_ID})
+        # F-98: a loader whose __init__ fails after super().__init__ is disposed.
+        class PartialLoader(H.yaml.SafeLoader):
+            disposed = False
+
+            def __init__(self, stream):
+                super().__init__(stream)
+                raise H.yaml.YAMLError("late init failure")
+
+            def dispose(self):
+                type(self).disposed = True
+                super().dispose()
+        with self.assertRaises(H.Refused):
+            H._load_yaml(b"a: 1", PartialLoader, "draft rule")
+        self.assertTrue(PartialLoader.disposed)
+        # F-97: after a parent fails midway, a disjoint retry of a
+        # never-built descendant is re-charged, not covered by stale credit.
+        loader = H._UniqueKeyLoader('bad: !!binary "!!!"\ngood: &g [1, 2, 3]\n')
+        root = loader.get_single_node()
+        good = next(v for k, v in root.value if getattr(k, "value", None) == "good")
+        with self.assertRaises(Exception):
+            loader.construct_object(root, deep=True)
+        before = loader._expanded_budget_used
+        loader.construct_object(good, deep=True)
+        self.assertGreater(loader._expanded_budget_used, before)
+
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
         self.assertEqual(H._scan_corpus_ids(

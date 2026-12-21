@@ -382,7 +382,13 @@ class _UniqueKeyLoader(_BoundedLoader):
             _was_cached = node in getattr(self, "constructed_objects", {})
             _top_level = getattr(self, "_construct_depth", 0) == 0
             _budget_before = getattr(self, "_expanded_budget_used", 0)
-            self._check_tree(node)
+            try:
+                self._check_tree(node)
+            except Exception:
+                # F-97: a failed check/construction must not leave stale
+                # pending credits for descendants never actually built.
+                self._discard_pending_subtree(node)
+                raise
             _cache_delivery = _was_cached and _top_level
             if _cache_delivery and getattr(self, "_expanded_budget_used", 0) == _budget_before:
                 # F-91: _check_tree charged nothing (a pending credit from
@@ -393,13 +399,20 @@ class _UniqueKeyLoader(_BoundedLoader):
                 self._charge_expanded_again(node)
             try:
                 return super().construct_object(node, deep=deep)
+            except Exception:
+                self._discard_pending_subtree(node)
+                raise
             finally:
                 if _cache_delivery:
                     self._discard_pending_subtree(node)
         return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
-        self._check_tree(node)
+        try:
+            self._check_tree(node)
+        except Exception:
+            self._discard_pending_subtree(node)
+            raise
         # Consume pending at any depth: a nested collection first built
         # deep inside its parent (depth>0) leaked its pending entry, so a
         # later disjoint top-level construction skipped its re-charge.
@@ -408,20 +421,32 @@ class _UniqueKeyLoader(_BoundedLoader):
         try:
             return super().construct_mapping(cast(yaml.MappingNode, node), deep=deep)
         except yaml.YAMLError as exc:
+            self._discard_pending_subtree(node)
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+        except Exception:
+            self._discard_pending_subtree(node)
+            raise
         finally:
             self._construct_depth -= 1
 
     def construct_sequence(self, node, deep=False):
         # A sequence-rooted document never passes through construct_mapping
         # first; check its subtree (merges/duplicates/expansion) up front.
-        self._check_tree(node)
+        try:
+            self._check_tree(node)
+        except Exception:
+            self._discard_pending_subtree(node)
+            raise
         getattr(self, "_construction_pending", set()).discard(id(node))
         self._construct_depth = getattr(self, "_construct_depth", 0) + 1
         try:
             return super().construct_sequence(cast(yaml.SequenceNode, node), deep=deep)
         except yaml.YAMLError as exc:
+            self._discard_pending_subtree(node)
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+        except Exception:
+            self._discard_pending_subtree(node)
+            raise
         finally:
             self._construct_depth -= 1
 
@@ -467,9 +492,11 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
     except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
-        if loader is not None and loader_ready:
-            # F-129/F-69: suppress(Exception) already covers MemoryError;
-            # never dispose a partially-initialised loader.
+        if loader is not None:
+            # F-129/F-69/F-98: attempt dispose even after a partial
+            # __init__ (suppressed: a loader that never reached
+            # super().__init__ has no stream to close); a fully-built
+            # stream must not leak just because __init__ raised late.
             with contextlib.suppress(Exception):
                 loader.dispose()
 
@@ -773,9 +800,14 @@ def _binary_uuids(data: bytes, lit=None, lit_starts=None) -> set[str]:
                     continue
                 break
         else:
-            tok = first.split()[0].strip(b"\"',")
-            if re.fullmatch(rb"[A-Za-z0-9+/=]+", tok):
-                tokens = [tok]
+            # F-99: a plain !!binary payload may fold across spaces on
+            # the line; join every leading base64 token, not just the
+            # first, or the id is missed (fail-open duplicate check).
+            for _raw in first.split():
+                tok = _raw.strip(b"\"',")
+                if not re.fullmatch(rb"[A-Za-z0-9+/=]+", tok):
+                    break
+                tokens.append(tok)
         if not tokens:
             continue
         payload = b"".join(tokens)
@@ -796,7 +828,10 @@ def _span_uuids(span: bytes) -> set[str]:
         value = _uuid_text(m.group(1))
         if value is not None:
             found.add(value)
-    found.update(_binary_uuids(span))
+    # F-99: a !!binary token inside quoted literal text in the span is
+    # prose, not a tag; judge it against the span's literal ranges.
+    _lit = _literal_ranges(span)
+    found.update(_binary_uuids(span, _lit, [r[0] for r in _lit]))
     return found
 
 
@@ -1132,6 +1167,36 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
         if _v is not None:
             ids.add(_v)
     ids.update(_binary_uuids(text, _lit, _lit_starts))  # F-110: !!binary id values
+    # F-105: a folded plain scalar (or backslash-continued double-quoted
+    # scalar) splits the UUID across lines/indented continuations, so the
+    # contiguous payload regex misses it; join the id line plus its
+    # more-indented continuation lines and search the compacted bytes.
+    for m in _CORPUS_ID_PREFIX_RE.finditer(text):
+        if _in_literal_ranges(m.start(), _lit, _lit_starts):
+            continue
+        _ls = text.rfind(b"\n", 0, m.start()) + 1
+        _kindent = _line_indent(text[_ls:m.start()])
+        _le = text.find(b"\n", m.end())
+        _le = len(text) if _le < 0 else _le
+        _parts = [text[m.end():_le]]
+        _total = len(_parts[0])
+        _pos = _le + 1
+        while _pos < len(text) and _total <= 2048:
+            _nle = text.find(b"\n", _pos)
+            _nend = len(text) if _nle < 0 else _nle
+            _line = text[_pos:_nend]
+            if _line.strip() and _line_indent(_line) <= _kindent:
+                break
+            _parts.append(_line)
+            _total += len(_line)
+            _pos = _nend + 1
+        _joined = b"".join((p.strip()[:-1] if p.strip().endswith(b"\\") else p.strip())
+                            for p in _parts)
+        _compact = re.sub(rb"\s+", b"", _joined)
+        for _um in _UUID_ESC_RE.finditer(_compact):
+            _v = _uuid_text(_um.group(1))
+            if _v is not None:
+                ids.add(_v)
     # F-72: index anchor spans once (O(n)) instead of searching the whole
     # text per recursive alias step (O(n^2)); memoise positive resolutions
     # and bound the anchor count so CPU stays bounded with the byte cap.
