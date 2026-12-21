@@ -1,0 +1,12 @@
+[Unit]
+Description=Detection-as-Code canary (replays positive fixtures into the evaluator inbox)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/canary.py --corpus /opt/detections --inbox /var/lib/detections-evaluator/events.jsonl
+TimeoutStartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/detections-evaluator

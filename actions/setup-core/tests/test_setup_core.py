@@ -40,7 +40,7 @@ def run_block(block, env):
         full_env = {**os.environ, **env, "GITHUB_OUTPUT": str(output)}
         proc = subprocess.run(
             ["bash", str(script)], cwd=td, env=full_env,
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False,
         )
         published = output.read_text() if output.exists() else ""
         return proc, published

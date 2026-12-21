@@ -11,7 +11,8 @@ description: >-
   2026-12-08). The value comes only from the caller-passed secret (masked),
   is never echoed, committed or uploaded, and lives only for the runner's
   lifetime. Fails the job closed when the secret is absent or does not
-  authenticate. Requires the muse CLI on PATH (see install-muse-cli).
+  authenticate. Requires the muse CLI on PATH (see install-muse-cli) and
+  python3 on the runner (as install-muse-cli does).
 inputs:
   muse-auth-json:
     description: "Pass the org secret MUSE_AUTH_JSON here (as the caller's secrets.MUSE_AUTH_JSON expression)."
@@ -29,9 +30,42 @@ runs:
           echo "::error::MUSE_AUTH_JSON secret is empty: Muse steps fail closed without enrolled credentials." >&2
           exit 1
         fi
-        mkdir -p "$HOME/.config/muse"
-        printf '%s' "$MUSE_AUTH_JSON" > "$HOME/.config/muse/auth.json"
-        chmod 600 "$HOME/.config/muse/auth.json"
+        # GitHub masks only the whole secret string, so every string value
+        # inside auth.json is registered as a mask. The file is then written
+        # byte for byte at mode 0600 from its first byte, never through a
+        # pre-planted symlink. Errors name the defect, never the value.
+        python3 - <<'PY'
+        import json, os, sys
+        from collections.abc import Iterator
+        from pathlib import Path
+        MASK_MIN_LENGTH = 8  # shorter strings would redact ordinary log text
+        def string_leaves(node: object) -> Iterator[str]:
+            if isinstance(node, str):
+                yield node
+            elif isinstance(node, dict):
+                for value in node.values():
+                    yield from string_leaves(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from string_leaves(value)
+        raw = os.environ["MUSE_AUTH_JSON"]
+        try:
+            auth = json.loads(raw)
+        except ValueError:
+            print("::error::MUSE_AUTH_JSON is not valid JSON.", file=sys.stderr)
+            sys.exit(1)
+        for leaf in string_leaves(auth):
+            for line in leaf.splitlines():
+                if len(line) >= MASK_MIN_LENGTH:
+                    print("::add-mask::" + line.replace("%", "%25"))
+        auth_dir = Path.home() / ".config" / "muse"
+        auth_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        auth_dir.chmod(0o700)
+        fd = os.open(auth_dir / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(os.fsencode(raw))
+        PY
         if ! muse usage >/dev/null 2>&1; then
           echo "::error::muse preflight failed: the enrolled credentials did not authenticate." >&2
           exit 1

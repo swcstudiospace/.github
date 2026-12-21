@@ -1,0 +1,17 @@
+[Unit]
+Description=Detection-as-Code soak report (per-binding promotion evidence)
+After=detections-canary.service
+
+[Service]
+Type=oneshot
+# GH_TOKEN: a token that can write issues (Issues: read and write, Metadata: read)
+# on the repository named by --publish-repo, and nothing else.
+# Put it in this file as `GH_TOKEN=...`, mode 0600 root; never in the unit.
+EnvironmentFile=/etc/detections-evaluator/soak-report.env
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/soak_report.py --corpus /opt/detections --inbox /var/lib/detections-evaluator/events.jsonl --verdicts /var/lib/detections-evaluator/verdicts.jsonl --deadman-history /var/lib/detections-evaluator/deadman-history.jsonl --out /var/lib/detections-evaluator/soak-report.json --publish-repo swcstudiospace/detections
+TimeoutStartSec=300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/detections-evaluator

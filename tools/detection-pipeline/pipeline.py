@@ -49,14 +49,18 @@ file baselines/<product>.json|jsonl.
 """
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
 import re
+import re._parser as _re_parser
 import sqlite3
 import sys
+import traceback
 import uuid
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -80,6 +84,10 @@ def fail_lines(lines):
         print(f"::error::{line}")
 
 
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that rejects a duplicated mapping key. PyYAML keeps the last
     one silently, so a rule could carry a benign `detection:` shadowed by a
@@ -100,10 +108,8 @@ def _construct_unique_mapping(loader, node, deep=False):
             raise yaml.constructor.ConstructorError(
                 None, None, f"duplicate mapping key {key!r}", key_node.start_mark
             )
-        try:
+        with contextlib.suppress(TypeError):  # unhashable key: not a duplicate
             seen.add(key)
-        except TypeError:
-            pass
     return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
 
@@ -117,7 +123,21 @@ def inside(path: Path, root: Path):
     return path.resolve().is_relative_to(root.resolve())
 
 
+def _read_text_limited(path: Path, root: Path) -> str:
+    """Read a corpus JSON file only when it stays inside `root` and within
+    the size cap — the same guards rules and fixtures already get, so a
+    symlinked or oversized intel/bindings/pack file cannot exhaust the
+    runner (finding 15)."""
+    if not inside(path, root):
+        raise ValueError(f"{path}: resolves outside the corpus (symlink)")
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+    return path.read_text(encoding="utf-8")
+
+
 def load_rules(corpus: Path):
+    if not (corpus / "rules").is_dir():
+        raise FileNotFoundError(f"{corpus}/rules: not a directory")
     rules = []
     for path in sorted((corpus / "rules").rglob("*.yml")) + sorted(
         (corpus / "rules").rglob("*.yaml")
@@ -131,7 +151,7 @@ def load_rules(corpus: Path):
             if path.stat().st_size > MAX_FILE_BYTES:
                 entry["error"] = f"larger than {MAX_FILE_BYTES} bytes"
                 continue
-            data = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+            data = _UniqueKeyLoader(path.read_text(encoding="utf-8")).get_single_data()
         except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
             entry["error"] = str(exc)
             continue
@@ -191,7 +211,10 @@ def rule_queries(rule_data):
     collection = SigmaCollection.from_dicts([rule_data])
     backend = sqliteBackend()
     backend.fulltext_field = "message"
-    return backend.convert(collection)
+    queries = backend.convert(collection)
+    if not queries:
+        raise ValueError("rule converted to zero queries")
+    return queries
 
 
 def qident(name):
@@ -241,9 +264,72 @@ def rule_regexes(rule_data):
 # Nested unbounded quantifier, e.g. (a+)+ or (\w+\s?)*: the shape behind
 # catastrophic backtracking. Python's `re` cannot be interrupted, so a rule
 # carrying one is refused up front. A heuristic guard, not a proof of safety.
-_NESTED_QUANTIFIER = re.compile(
-    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\d*\})"
-)
+# Catastrophic-backtracking shapes are refused by walking the parsed regex
+# (re._parser): a multi-repeat whose body itself multi-repeats or branches
+# ((a|aa)+, ((a+))+, (a+){50}, ([^)]+)+), and four or more multi-repeats in
+# one sequence (the polynomial \d+\d+... and .*.*... shapes). Parsing first
+# means a `)` inside a character class cannot hide the nesting.
+def _wrapped_subpattern(arg: Any) -> Any:
+    return arg[-1] if isinstance(arg, tuple) else arg
+
+
+def _subpattern_has_repeat_or_branch(seq: Any) -> bool:
+    for op, arg in seq:
+        if op == _re_parser.BRANCH:
+            return True
+        if op == _re_parser.IN and sum(1 for member_op, _ in arg if member_op == _re_parser.CATEGORY) >= 2:
+            # The parser folds (\w|\d) into one charset of two categories;
+            # repeated, the alternatives can match the same character, which
+            # is the branch shape above in executed form. Ranges do not
+            # overlap by construction, so [a-z0-9]+ stays allowed.
+            return True
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT) and arg[1] > 1:
+            return True
+        if op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP) and _subpattern_has_repeat_or_branch(
+            _wrapped_subpattern(arg)
+        ):
+            return True
+    return False
+
+
+def _sequence_is_catastrophic(seq: Any) -> bool:
+    # Four or more multi-repeats in one unbroken run are polynomial shapes
+    # (\d+\d+\d+\d+, .*.*.*.*): adjacent repeats partition the same input
+    # many ways. A literal between repeats bounds each one, so ordinary
+    # patterns like [^ ]+ from [^ ]+ port are not flagged.
+    run = 0
+    for op, arg in seq:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            if arg[1] > 1 and _subpattern_has_repeat_or_branch(arg[2]):
+                return True
+            if arg[1] > 1:
+                run += 1
+                if run >= 4:
+                    return True
+            if _sequence_is_catastrophic(arg[2]):
+                return True
+        elif op == _re_parser.POSSESSIVE_REPEAT:
+            if _sequence_is_catastrophic(arg[2]):
+                return True
+        elif op in (_re_parser.LITERAL, _re_parser.AT):
+            run = 0
+        elif op == _re_parser.BRANCH:
+            run = 0
+            for alternative in arg[1]:
+                if _sequence_is_catastrophic(alternative):
+                    return True
+        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
+            if _sequence_is_catastrophic(_wrapped_subpattern(arg)):
+                return True
+    return False
+
+
+def _pattern_is_catastrophic(pattern: str) -> bool:
+    try:
+        parsed = _re_parser.parse(pattern)
+    except re.error:
+        return True
+    return _sequence_is_catastrophic(parsed)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -253,7 +339,7 @@ def regex_problem(pattern):
         re.compile(pattern)
     except re.error as exc:
         return f"invalid regular expression {pattern!r}: {exc}"
-    if _NESTED_QUANTIFIER.search(pattern):
+    if _pattern_is_catastrophic(pattern):
         return f"regular expression {pattern!r} nests an unbounded quantifier (ReDoS risk)"
     return None
 
@@ -286,11 +372,18 @@ def _columns(events, extra):
     """Map every lowercased field name to its column. SQLite identifiers are
     case-insensitive, so `Image` and `image` are one column; one event that
     carries both would have a value silently dropped, so it is refused."""
-    canon = {}
+    canon: dict[str, str] = {}
     for name in sorted(extra) + sorted({str(k) for e in events if isinstance(e, dict) for k in e}):
         canon.setdefault(name.lower(), name)
     if INDEX_COLUMN in canon:
         raise ValueError(f"field name {INDEX_COLUMN!r} is reserved")
+    for name in canon.values():
+        if "\x00" in name:
+            raise ValueError(f"field name {name!r} contains a NUL byte")
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"field name {name!r} is not valid UTF-8 text") from exc
     if len(canon) > MAX_COLUMNS:
         raise ValueError(f"events carry {len(canon)} distinct fields (limit {MAX_COLUMNS})")
     for number, event in enumerate(events):
@@ -314,7 +407,13 @@ def matched_indices(rule_data, events):
     con = sqlite3.connect(":memory:")
     con.create_function("REGEXP", 2, _regexp)
     try:
-        coldefs = ", ".join(f"{qident(c)} TEXT" for c in names)
+        # NUMERIC affinity (not TEXT): a TEXT column compared with a bare
+        # numeric literal converts the literal to text, so gt/lt compare
+        # lexicographically ('100000' > '5000' is false). NUMERIC affinity
+        # converts well-formed numeric strings on insert and applies
+        # numeric affinity to the other operand of a comparison, so
+        # numeric modifiers compare numerically for int and string values.
+        coldefs = ", ".join(f"{qident(c)} NUMERIC" for c in names)
         con.execute(f"CREATE TABLE logs ({qident(INDEX_COLUMN)} INTEGER, {coldefs})")
         collist = ", ".join(qident(c) for c in [INDEX_COLUMN, *names])
         marks = ", ".join("?" for _ in range(len(names) + 1))
@@ -322,8 +421,9 @@ def matched_indices(rule_data, events):
             row = {}
             if isinstance(event, dict):  # a non-object event contributes no fields
                 row = {canon[str(k).lower()]: _cell(v) for k, v in event.items()}
+            # collist/marks are qident-quoted identifiers and "?" placeholders only.
             con.execute(
-                f"INSERT INTO logs ({collist}) VALUES ({marks})",
+                f"INSERT INTO logs ({collist}) VALUES ({marks})",  # noqa: S608
                 [index, *(row.get(name) for name in names)],
             )
         matched = set()
@@ -373,7 +473,12 @@ def cmd_lint(corpus: Path, report):
     if intel_dir.is_dir():
         for path in sorted(intel_dir.glob("*.json")):
             try:
-                drop = json.loads(path.read_text())
+                text = _read_text_limited(path, corpus)
+            except (ValueError, OSError) as exc:
+                problems.append(f"{path}: intel drop unreadable: {exc}")
+                continue
+            try:
+                drop = json.loads(text)
             except json.JSONDecodeError as exc:
                 problems.append(f"{path}: intel JSON parse failed: {exc}")
                 continue
@@ -386,19 +491,30 @@ def cmd_lint(corpus: Path, report):
     bindings_path = corpus / "deploy" / "bindings.json"
     if bindings_path.is_file():
         try:
-            bindings = json.loads(bindings_path.read_text())
-        except json.JSONDecodeError as exc:
-            problems.append(f"bindings.json: parse failed: {exc}")
+            bindings_text = _read_text_limited(bindings_path, corpus)
+        except (ValueError, OSError) as exc:
+            problems.append(str(exc))
             bindings = None
+        else:
+            try:
+                bindings = json.loads(bindings_text)
+            except json.JSONDecodeError as exc:
+                problems.append(f"bindings.json: parse failed: {exc}")
+                bindings = None
         if bindings is not None:
             if not isinstance(bindings, dict):
                 problems.append("bindings.json: top level must be an object")
-            elif bindings.get("bindings") is not None and not isinstance(bindings.get("bindings"), list):
+            elif not isinstance(bindings.get("bindings"), list):
                 problems.append("bindings.json: 'bindings' must be an array")
+            elif not bindings.get("bindings"):
+                problems.append("bindings.json: 'bindings' must be a non-empty array")
             else:
-                rule_ids = {
-                    str(r["data"].get("id")) for r in rules if r["data"] and r["data"].get("id")
+                rules_by_id = {
+                    str(r["data"].get("id")): r["data"]
+                    for r in rules
+                    if r["data"] and r["data"].get("id")
                 }
+                rule_ids = set(rules_by_id)
                 bound_ids = set()
                 for entry in bindings.get("bindings") or []:
                     if not isinstance(entry, dict):
@@ -414,6 +530,8 @@ def cmd_lint(corpus: Path, report):
                         if rid in bound_ids:
                             problems.append(f"bindings.json: rule {rid} is bound twice")
                         bound_ids.add(rid)
+                        if rules_by_id.get(rid, {}).get("status") == "deprecated":
+                            problems.append(f"bindings.json: binds deprecated rule {rid}")
                         if rid not in rule_ids:
                             unparsed = sum(1 for r in rules if r["error"])
                             problems.append(
@@ -424,6 +542,8 @@ def cmd_lint(corpus: Path, report):
                                     else ""
                                 )
                             )
+                    else:
+                        problems.append(f"bindings.json: 'id' must be a string: {entry!r}")
     result = {"stage": "lint", "problems": problems, "rules": len(rules)}
     emit(report, result)
     fail_lines(problems)
@@ -432,8 +552,8 @@ def cmd_lint(corpus: Path, report):
 
 def cmd_conventions(corpus: Path, report):
     problems = []
-    seen_ids = {}
-    stems = {}
+    seen_ids: dict[str, str] = {}
+    stems: dict[str, str] = {}
     for rule in load_rules(corpus):
         data, path = rule["data"], rule["path"]
         if data is None:
@@ -451,9 +571,9 @@ def cmd_conventions(corpus: Path, report):
                 uuid.UUID(str(rid))
             except (ValueError, AttributeError, TypeError):
                 problems.append(f"{path}: id is not a UUID: {rid}")
-            if rid in seen_ids:
-                problems.append(f"{path}: duplicate id {rid} (also in {seen_ids[rid]})")
-            seen_ids[rid] = str(path)
+            if str(rid) in seen_ids:
+                problems.append(f"{path}: duplicate id {rid} (also in {seen_ids[str(rid)]})")
+            seen_ids[str(rid)] = str(path)
         for key in ("title", "description", "author", "date", "logsource", "detection", "falsepositives"):
             if key not in data:
                 problems.append(f"{path}: missing required field '{key}'")
@@ -520,7 +640,10 @@ def replay_rule(corpus: Path, rule):
 def cmd_replay(corpus: Path, report):
     failures, details = [], {}
     for rule in load_rules(corpus):
-        if rule["data"] is None or rule["data"].get("status") == "deprecated":
+        if rule["data"] is None:
+            failures.append(f"{rule['path']}: unparseable rule (see lint stage)")
+            continue
+        if rule["data"].get("status") == "deprecated":
             continue
         status, detail = replay_rule(corpus, rule)
         details[rule["stem"]] = {"status": status, "detail": detail}
@@ -563,7 +686,10 @@ def baseline_events(corpus: Path, product: str):
 def cmd_sweep(corpus: Path, report):
     failures, notes, cache = [], {}, {}
     for rule in load_rules(corpus):
-        if rule["data"] is None or rule["data"].get("status") == "deprecated":
+        if rule["data"] is None:
+            failures.append(f"{rule['path']}: unparseable rule (see lint stage)")
+            continue
+        if rule["data"].get("status") == "deprecated":
             continue
         product = logsource_product(rule["data"])
         if product not in cache:
@@ -575,12 +701,17 @@ def cmd_sweep(corpus: Path, report):
                 continue
         events = cache[product]
         if not events:
-            notes[rule["stem"]] = f"no baseline corpus for logsource product '{product}'"
+            if rule["data"].get("status") == "stable":
+                failures.append(
+                    f"{rule['path']}: stable rule has no baseline corpus for product '{product}'"
+                )
+            else:
+                notes[rule["stem"]] = f"no baseline corpus for logsource product '{product}'"
             continue
         try:
             hits = match_count(rule["data"], events)
         except Exception as exc:
-            failures.append(f"{rule['path']}: sweep error: {exc}")
+            failures.append(f"{rule['path']}: sweep error: {_describe(exc)}")
             continue
         if hits:
             line = f"{rule['path']}: matched {hits}/{len(events)} baseline events"
@@ -598,8 +729,8 @@ def bound_backends(corpus: Path):
     bindings_path = corpus / "deploy" / "bindings.json"
     if bindings_path.is_file():
         try:
-            parsed = json.loads(bindings_path.read_text())
-        except json.JSONDecodeError:
+            parsed = json.loads(_read_text_limited(bindings_path, corpus))
+        except (ValueError, OSError):
             parsed = None
         if isinstance(parsed, dict):
             backends = parsed.get("backends")
@@ -612,7 +743,10 @@ def cmd_compile(corpus: Path, report):
     failures = []
     backends = bound_backends(corpus)
     for rule in load_rules(corpus):
-        if rule["data"] is None or rule["data"].get("status") == "deprecated":
+        if rule["data"] is None:
+            failures.append(f"{rule['path']}: unparseable rule (see lint stage)")
+            continue
+        if rule["data"].get("status") == "deprecated":
             continue
         for backend in backends:
             if backend != "sqlite":
@@ -625,7 +759,7 @@ def cmd_compile(corpus: Path, report):
             try:
                 rule_queries(rule["data"])
             except Exception as exc:
-                failures.append(f"{rule['path']}: sqlite conversion failed: {exc}")
+                failures.append(f"{rule['path']}: sqlite conversion failed: {_describe(exc)}")
         for pattern in rule_regexes(rule["data"]):
             problem = regex_problem(pattern)
             if problem:
@@ -636,11 +770,11 @@ def cmd_compile(corpus: Path, report):
     return 1 if failures else 0
 
 
-def pack_techniques(corpus: Path):
+def pack_techniques(corpus: Path, errors: list[str] | None = None) -> set[str]:
     """Technique ids tagged by the JSON query packs under packs/ (the schema
     directory is not a pack). Packs are proven by the packs' own runner, so
     this harness scores them 2 at most: they exist, they are not replayed here."""
-    found = set()
+    found: set[str] = set()
     packs = corpus / "packs"
     if not packs.is_dir():
         return found
@@ -648,8 +782,10 @@ def pack_techniques(corpus: Path):
         if "schema" in path.relative_to(packs).parts or not inside(path, corpus):
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            data = json.loads(_read_text_limited(path, corpus))
+        except (ValueError, OSError) as exc:
+            if errors is not None:
+                errors.append(f"{path}: pack JSON unreadable: {exc}")
             continue
         tags = data.get("tags") if isinstance(data, dict) else None
         for tag in tags if isinstance(tags, list) else []:
@@ -660,10 +796,13 @@ def pack_techniques(corpus: Path):
 
 
 def cmd_coverage(corpus: Path, report, write: bool):
-    techniques = {}
+    techniques: dict[str, int] = {}
     errors = []
     for rule in load_rules(corpus):
-        if rule["data"] is None or rule["data"].get("status") == "deprecated":
+        if rule["data"] is None:
+            errors.append(f"{rule['path']}: unparseable rule (see lint stage)")
+            continue
+        if rule["data"].get("status") == "deprecated":
             continue
         status, _ = replay_rule(corpus, rule)
         product = logsource_product(rule["data"])
@@ -680,7 +819,8 @@ def cmd_coverage(corpus: Path, report, write: bool):
         if events:
             try:
                 base_clean = match_count(rule["data"], events) == 0
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{rule['path']}: sweep error: {_describe(exc)}")
                 base_clean = False
         if status in ("fail", "error"):
             quality = 1  # the rule exists but its own fixtures do not hold
@@ -694,8 +834,8 @@ def cmd_coverage(corpus: Path, report, write: bool):
             if match:
                 tid = match.group(1).upper()
                 techniques[tid] = max(techniques.get(tid, 0), quality)
-    for tid in pack_techniques(corpus):
-        techniques[tid] = max(techniques.get(tid, 0), 2)
+    for tid in pack_techniques(corpus, errors):
+        techniques.setdefault(tid, 2)
     layer = {
         "name": "swcstudiospace detections — ATT&CK coverage",
         "versions": {"attack": "17", "navigator": "5.1.0", "layer": "4.5"},
@@ -729,13 +869,29 @@ def cmd_coverage(corpus: Path, report, write: bool):
 
 def pack_hash(pack: Path):
     digest = hashlib.sha256()
-    files = sorted((pack / "rules").rglob("*.yml")) + sorted((pack / "rules").rglob("*.yaml"))
-    bindings = pack / "deploy" / "bindings.json"
-    if bindings.is_file():
-        files.append(bindings)
-    for path in files:
-        digest.update(str(path.relative_to(pack)).encode())
-        digest.update(path.read_bytes())
+    found: dict[str, Path] = {}
+    candidates = (
+        sorted((pack / "rules").rglob("*.yml"))
+        + sorted((pack / "rules").rglob("*.yaml"))
+        + sorted((pack / "packs").rglob("*.json"))
+        + sorted((pack / "deploy").rglob("*.json"))
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pack)
+        if rel.parts[0] == "packs" and "schema" in rel.parts:
+            continue
+        if not inside(path, pack):
+            raise ValueError(f"{path}: resolves outside the pack (symlink)")
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+        found[rel.as_posix()] = path
+    for name in sorted(found):
+        path = found[name]
+        for part in (name.encode("utf-8", "surrogateescape"), path.read_bytes()):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
     return digest.hexdigest()
 
 
@@ -747,15 +903,16 @@ def verdict_key(rule_id, event):
     distinct occurrences must therefore differ in content: producers stamp
     `timestamp` and a unique `event_id` (docs/dac/event-schema.md)."""
     blob = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(f"{rule_id}\n{blob}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{rule_id}\n{blob}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def seen_verdict_keys(verdicts_path: Path):
+def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
     """Keys of verdicts already on disk. Lines written before `verdict_key`
     existed are keyed from their own rule_id and event, so the first run after
     an upgrade does not re-verdict the whole backlog. Unreadable lines cannot
     contribute a key; they are counted so the evaluator can say so."""
-    seen, unreadable = set(), 0
+    seen: set[str] = set()
+    unreadable = 0
     if not verdicts_path.is_file():
         return seen, unreadable
     for line in verdicts_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -763,7 +920,9 @@ def seen_verdict_keys(verdicts_path: Path):
             continue
         try:
             record = json.loads(line)
-            key = record.get("verdict_key") or verdict_key(record["rule_id"], record["event"])
+            key = record.get("verdict_key")
+            if not isinstance(key, str) or not key:
+                key = verdict_key(record["rule_id"], record["event"])
         except (json.JSONDecodeError, AttributeError, KeyError, TypeError):
             unreadable += 1
             continue
@@ -784,19 +943,29 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         print(f"::error::{events_path}: events file not found")
         return 2
     try:
-        bindings = json.loads(bindings_path.read_text())
+        bindings = json.loads(_read_text_limited(bindings_path, pack))
     except json.JSONDecodeError as exc:
         print(f"::error::{bindings_path}: malformed JSON: {exc}")
+        return 2
+    except (ValueError, OSError) as exc:
+        print(f"::error::{exc}")
         return 2
     if not isinstance(bindings, dict):
         print(f"::error::{bindings_path}: top level must be an object")
         return 2
-    entries = bindings.get("bindings") or []
+    entries = bindings.get("bindings")
     if not isinstance(entries, list):
         print(f"::error::{bindings_path}: 'bindings' must be an array")
         return 2
+    if not entries:
+        print(f"::error::{bindings_path}: 'bindings' must be a non-empty array")
+        return 2
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("id"), str)
+            or entry.get("mode") not in ("shadow", "live")
+        ):
             # A bindings entry without a string id is a malformed manifest
             # (the lint stage checks this too) - a named data error, not a
             # KeyError/TypeError traceback (review findings, PR #16).
@@ -805,8 +974,18 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     bound = {entry["id"]: entry for entry in entries}
     loaded = load_rules(pack)
     rules = [r for r in loaded if r["data"] and str(r["data"].get("id")) in bound]
+    rule_ids = [str(r["data"].get("id")) for r in rules]
+    if len(rule_ids) != len(set(rule_ids)) or len(entries) != len(bound):
+        print(f"::error::{bindings_path}: duplicate rule id in pack or bindings")
+        return 2
     errors = 0
     missing_ids = sorted(set(bound) - {str(r["data"].get("id")) for r in rules})
+    deprecated = [r for r in rules if r["data"].get("status") == "deprecated"]
+    if deprecated:
+        rules = [r for r in rules if r["data"].get("status") != "deprecated"]
+        for rule in deprecated:
+            print(f"::error::{rule['path']}: bound rule {rule['data'].get('id')} is deprecated")
+            errors += 1
     unloadable = [r for r in loaded if r["error"]] if missing_ids else []
     for rule in unloadable:
         # A bound rule that cannot load is indistinguishable from an absent
@@ -825,18 +1004,34 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     except UnicodeDecodeError as exc:
         print(f"::error::{events_path}: not UTF-8: {exc}")
         return 2
-    events = []
+    events: list[dict[str, Any]] = []
+    bad_events: set[int] = set()
     for lineno, line in enumerate(events_text.splitlines(), 1):
         if not line.strip():
             continue
+        index = len(events)
+        events.append({})
         try:
-            events.append(json.loads(line))
+            parsed = json.loads(line)
+            _columns([parsed], set())
+            if isinstance(parsed, dict):
+                for value in parsed.values():
+                    if isinstance(value, str):
+                        value.encode("utf-8")
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback
             # mid-stream (review finding, PR #16).
             print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
-            return 2
+            errors += 1
+            bad_events.add(index)
+            continue
+        except (ValueError, TypeError) as exc:
+            print(f"::error::{events_path}:{lineno}: invalid event: {exc}")
+            errors += 1
+            bad_events.add(index)
+            continue
+        events[index] = parsed
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={len(events)}")
     written = deduped = 0
     seen, unreadable = seen_verdict_keys(verdicts_path)
@@ -855,6 +1050,8 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                 errors += 1
                 continue
             for index in sorted(hits):
+                if index in bad_events:
+                    continue
                 event = events[index]
                 key = verdict_key(str(rule["data"]["id"]), event)
                 if key in seen:
@@ -905,9 +1102,11 @@ def main(argv=None):
         return dispatch(args)
     except Exception as exc:  # a crash is not a verdict: exit 2, never the 1 of "fail"
         print(f"::error::{args.cmd}: internal error: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
         report = getattr(args, "report", None)
         if report:
-            emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
+            with contextlib.suppress(OSError):
+                emit(report, {"stage": args.cmd, "error": f"{type(exc).__name__}: {exc}"})
         return 2
 
 

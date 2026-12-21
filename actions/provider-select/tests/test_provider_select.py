@@ -4,7 +4,13 @@
 Run: python3 -m unittest discover -s actions/provider-select/tests -v
      (or python3 actions/provider-select/tests/test_provider_select.py)
 """
-import json, os, re, subprocess, sys, tempfile, unittest
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -30,7 +36,9 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(classify("muse", fx("muse-auth-invalid.txt"), 1)["classification"], "auth-invalid")
 
     def test_muse_subscription_inactive(self):
-        self.assertEqual(classify("muse", fx("muse-subscription-inactive.txt"), 1)["classification"], "subscription-inactive")
+        self.assertEqual(
+    classify("muse", fx("muse-subscription-inactive.txt"), 1)["classification"],
+    "subscription-inactive")
 
     def test_muse_outage(self):
         self.assertEqual(classify("muse", fx("muse-outage.txt"), 1)["classification"], "provider-outage")
@@ -135,7 +143,8 @@ def run_select(env_extra):
                       "if os.environ.get('FAKE_GH_EXIT'): sys.exit(int(os.environ['FAKE_GH_EXIT']))\n"
                       "m = re.search(r'/collaborators/([^/]+)/permission', ' '.join(sys.argv))\n"
                       "actor = m.group(1) if m else ''\n"
-                      "if not re.fullmatch(r'(?=[A-Za-z0-9-]{1,39}(?:\\[bot\\])?\\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\\[bot\\])?', actor): sys.exit(1)\n"
+                    "if not re.fullmatch(r'(?=[A-Za-z0-9-]{1,39}(?:\\[bot\\])?\\Z)"
+                    "[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\\[bot\\])?', actor): sys.exit(1)\n"
                       "print(os.environ.get('FAKE_GH_PERMISSION') or ('admin' if actor == 'boss' else 'write'))\n")
         gh.chmod(0o755)
         env = {**os.environ, "BACKOFF_SECONDS": "0", "SELECTION_FILE": sel,
@@ -168,7 +177,7 @@ def run_select(env_extra):
             if v is None:
                 env.pop(k, None)
         p = subprocess.run([sys.executable, str(ACTION / "select_provider.py")],
-                           capture_output=True, text=True, env=env)
+                           capture_output=True, text=True, env=env, check=False)
         data = json.loads(Path(sel).read_text()) if Path(sel).exists() else None
         return p, data
 
@@ -335,7 +344,9 @@ class ProviderOrderTests(unittest.TestCase):
             self.assertIsNone(d)
 
     def test_single_provider_exhausted_fails_closed(self):
-        p, d = run_select({"PROVIDER_ORDER": "muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss", "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
+        p, d = run_select(
+    {"PROVIDER_ORDER": "muse", "ACTOR_PERMISSION": "admin", "ACTOR": "boss",
+     "MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt")})
         self.assertEqual(p.returncode, 3, p.stderr)
         self.assertEqual(d["reason"], "all-providers-usage-exhausted")
         # F-1: message names the configured hierarchy, not a hard-coded three.
@@ -437,7 +448,8 @@ class AdminGateTrustTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIsNone(d)
         self.assertNotIn("\n::error::forged", p.stdout + p.stderr)
-        self.assertEqual(len([ln for ln in (p.stdout + p.stderr).splitlines() if ln.startswith("::error::")]), 1, p.stdout + p.stderr)
+        errors = [ln for ln in (p.stdout + p.stderr).splitlines() if ln.startswith("::error::")]
+        self.assertEqual(len(errors), 1, p.stdout + p.stderr)
 
     def test_dot_only_or_leading_dot_repository_segments_fail_closed(self):
         # F-3: '.'/'..' (or any leading-dot / '..'-bearing) owner or repo
@@ -544,7 +556,8 @@ class AdminGateTrustTests(unittest.TestCase):
                     buf = []
                     i += 1
                     while i < len(lines) and lines[i] != delim:
-                        buf.append(lines[i]); i += 1
+                        buf.append(lines[i])
+                        i += 1
                     outputs[key] = "\n".join(buf)
                 i += 1
             self.assertEqual(outputs["model"], model)
@@ -554,11 +567,11 @@ class AdminGateTrustTests(unittest.TestCase):
 
     def test_forced_and_actor_newlines_cannot_forge_workflow_command(self):
         # F-3: raw forced/actor values must not break out of ::error:: lines.
-        p, d = run_select({"FORCE_PROVIDER": "qwen\n::error::forged", "ACTOR": "boss",
+        p, _d = run_select({"FORCE_PROVIDER": "qwen\n::error::forged", "ACTOR": "boss",
                            "GITHUB_ACTOR": "boss", "FAKE_GH_PERMISSION": "admin"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertNotIn("\n::error::forged", p.stderr)
-        p, d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "eve\n::error::forged",
+        p, _d = run_select({"FORCE_PROVIDER": "qwen", "ACTOR": "eve\n::error::forged",
                            "GITHUB_ACTOR": "eve\n::error::forged", "FAKE_GH_PERMISSION": "write"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertNotIn("\n::error::forged", p.stderr)
@@ -570,7 +583,7 @@ class AdminGateTrustTests(unittest.TestCase):
         fd, summary_path = tempfile.mkstemp(suffix=".md")
         os.close(fd)
         try:
-            p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
+            p, _d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
                                "MUSE_MODEL": "evil\n::error::forged",
                                "GITHUB_STEP_SUMMARY": summary_path})
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -698,7 +711,10 @@ class CompositeWiringTests(unittest.TestCase):
     def test_composite_declares_provider_order_output(self):
         # F-1: select_provider writes provider_order to $GITHUB_OUTPUT, so
         # the composite must map it or callers silently read empty.
-        m = re.search(r"(?ms)^outputs:.*?^\s+provider_order:.*?^\s+value:\s*(\$\{\{ steps\.select\.outputs\.provider_order \}\})\s*$", self.yml)
+        pattern = (
+    r"(?ms)^outputs:.*?^\s+provider_order:.*?^\s+value:\s*"
+    r"(\$\{\{ steps\.select\.outputs\.provider_order \}\})\s*$")
+        m = re.search(pattern, self.yml)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "${{ steps.select.outputs.provider_order }}")
 

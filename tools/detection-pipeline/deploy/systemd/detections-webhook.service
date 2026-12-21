@@ -1,0 +1,55 @@
+[Unit]
+Description=Detection-as-Code GitHub webhook receiver (appends to the evaluator inbox)
+After=network.target
+
+[Service]
+# The webhook secret lives in /etc/detections-evaluator/github-webhook.secret
+# (mode 0600 root, one line, the same value as in the GitHub webhook settings).
+# systemd hands it over as a credential, so the process never needs to see
+# /etc/detections-evaluator (which also holds the Actions producer's token).
+LoadCredential=github-webhook-secret:/etc/detections-evaluator/github-webhook.secret
+# The port must match proxy_pass in deploy/nginx/detections-webhook.conf.
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/producers/webhook_receiver.py --port 8791 --secret-file %d/github-webhook-secret --inbox /var/lib/detections-evaluator/events.jsonl --state-file /var/lib/detections-evaluator/github-webhook.deliveries
+Restart=on-failure
+RestartSec=5
+# Exit 2 is a configuration error (empty or unreadable secret, bad arguments): restarting cannot fix it.
+RestartPreventExitStatus=2
+
+# uid 0 with NO capabilities, not a dedicated or dynamic user: every inbox writer
+# (the timer-driven producers, the evaluator host) runs as root, and an inbox trim
+# replaces events.jsonl with a mode-0600 file owned by whoever trimmed. A second
+# uid would lose access at the first trim. Without CAP_DAC_OVERRIDE this process
+# can only use files that root OWNS, so /var/lib/detections-evaluator and the
+# files in it must be owned by root.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Loopback only: nginx is the sole client and the receiver makes no outbound calls.
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadWritePaths=/var/lib/detections-evaluator
+# Root-owned secrets a capability-less uid 0 could otherwise still read.
+InaccessiblePaths=-/etc/shadow -/etc/gshadow -/etc/ssh -/etc/detections-evaluator
+
+[Install]
+WantedBy=multi-user.target

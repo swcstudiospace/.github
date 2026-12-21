@@ -10,9 +10,13 @@ name: Detection Deploy & Promote (reusable)
 #     this record is how drift (stage 10) becomes visible: if the
 #     evaluator's logged hash and this issue disagree, the estate is
 #     not running what the repo says.
-#   mode=promote-check: for each shadow binding whose rule has been
-#     unchanged on main for at least the soak window, opens a PR
-#     flipping the binding to live. NOTE the recorded tension: 12.6
+#   mode=promote-check: for each shadow binding whose rule, fixtures
+#     and binding entry have been unchanged on main for at least the
+#     soak window AND which the evaluator host's soak report (one open
+#     issue labelled soak-report in the caller repository) lists as
+#     ready, opens a PR flipping the binding to live. No report, a
+#     stale report or an unparseable one proposes nothing. Standard:
+#     docs/dac/promotion-standard.md. NOTE the recorded tension: 12.6
 #     step 5 calls promote PRs the one auto-merge-eligible detection
 #     change, but the detections repo's merge law (owner-directed) is
 #     human-merge-only with auto-merge disabled - the merge law wins;
@@ -27,7 +31,7 @@ on:
         type: string
         default: "deploy"
       soak-days:
-        description: "Shadow soak window in days before a promote PR opens"
+        description: "Shadow soak window in whole days before a promote PR opens (minimum 1)"
         required: false
         type: number
         default: 14
@@ -36,7 +40,7 @@ permissions:
   contents: read
 
 jobs:
-  # An unknown mode, or a deploy record from anything but main, must be a red
+  # An unknown mode, or either mode run from anything but main, must be a red
   # run: the two real jobs below are skipped by `if`, which reads as success.
   mode:
     name: Check the mode
@@ -44,19 +48,18 @@ jobs:
     timeout-minutes: 2
     permissions: {}
     steps:
-      - name: Refuse an unknown mode or a deploy record off main
+      - name: Refuse an unknown mode or a run off main
         env:
           MODE: ${{ inputs.mode }}
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           case "$MODE" in
-            deploy)
+            deploy|promote-check)
               if [ "$REF" != "refs/heads/main" ]; then
-                echo "::error::deploy mode records what main deploys; this run is on $REF"
+                echo "::error::$MODE records and promotes what main deploys; this run is on $REF"
                 exit 1
               fi ;;
-            promote-check) ;;
             *)
               echo "::error::mode must be deploy or promote-check, got: $MODE"
               exit 1 ;;
@@ -77,6 +80,19 @@ jobs:
       contents: read
       issues: write
     steps:
+      # An empty job.workflow_* would make the checkout below fall back to the
+      # caller repository, and the harness would then come from the corpus.
+      - name: Refuse an unresolved harness source
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WF_REPO" ] || [ -z "$WF_SHA" ]; then
+            echo "::error::job.workflow_repository or job.workflow_sha is empty; refusing to load the harness from the caller repository"
+            exit 1
+          fi
+
       - name: Checkout org CI home (for the harness)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +120,16 @@ jobs:
         run: |
           set -euo pipefail
           harness=.org-ci/tools/detection-pipeline/pipeline.py
+          # The same checks as the pull-request gate (detection-pipeline.yml
+          # stages 1-5), so "passes its own proof" means what the gate means.
+          targets=()
+          for d in work/rules work/tests; do
+            if [ -d "$d" ]; then targets+=("$d"); fi
+          done
+          if [ "${#targets[@]}" -gt 0 ]; then
+            .venv/bin/yamllint -d relaxed "${targets[@]}"
+          fi
+          .venv/bin/sigma check --fail-on-error --fail-on-issues work/rules
           for stage in lint conventions replay sweep compile; do
             .venv/bin/python "$harness" "$stage" work
           done
@@ -119,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           hash="$(cut -d= -f2 pack-hash.txt)"
-          rules="$(find work/rules -name '*.yml' | wc -l)"
+          rules="$(find work/rules \( -name '*.yml' -o -name '*.yaml' \) | wc -l)"
           {
             echo "<!-- muse-deployed-pack -->"
             echo "## Deployed pack"
@@ -149,8 +175,22 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      issues: read
       pull-requests: write
     steps:
+      # An empty job.workflow_* would make the checkout below fall back to the
+      # caller repository, and the harness would then come from the corpus.
+      - name: Refuse an unresolved harness source
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WF_REPO" ] || [ -z "$WF_SHA" ]; then
+            echo "::error::job.workflow_repository or job.workflow_sha is empty; refusing to load the harness from the caller repository"
+            exit 1
+          fi
+
       - name: Checkout org CI home (for the harness)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,67 +216,213 @@ jobs:
       - name: Refuse to promote from a red main
         run: |
           set -euo pipefail
+          harness=.org-ci/tools/detection-pipeline/pipeline.py
+          # The same checks as the pull-request gate (detection-pipeline.yml
+          # stages 1-5): a main that fails any of them is not promoted from.
+          targets=()
+          for d in work/rules work/tests; do
+            if [ -d "$d" ]; then targets+=("$d"); fi
+          done
+          if [ "${#targets[@]}" -gt 0 ]; then
+            .venv/bin/yamllint -d relaxed "${targets[@]}"
+          fi
+          .venv/bin/sigma check --fail-on-error --fail-on-issues work/rules
           for stage in lint conventions replay sweep compile; do
-            .venv/bin/python .org-ci/tools/detection-pipeline/pipeline.py "$stage" work
+            .venv/bin/python "$harness" "$stage" work
           done
 
-      - name: Promote check (deterministic soak scan)
+      # The token is held only by this step and the last one, and they run
+      # nothing but gh and git: the scan, PyYAML and the harness never see it.
+      - name: Fetch the soak report and the open pull requests
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh issue list --label soak-report --state open --limit 100 --json number,body > soak-issues.json
+          gh pr list --state open --limit 1000 --json number,headRefName,isCrossRepository > open-prs.json
+
+      - name: Promote check (deterministic soak scan)
+        id: scan
+        env:
           SOAK_DAYS: ${{ inputs.soak-days }}
         run: |
           set -euo pipefail
           .venv/bin/python - <<'PY'
-          import glob, json, os, subprocess, time
+          import datetime, glob, json, os, re, subprocess, time
           import yaml
+          MARKER = "<!-- detection-soak-report -->"
+          MAX_REPORT_AGE_DAYS = 3
+          # What the scan and the PR body read from each binding of the report.
+          REPORT_FIELDS = {"id": str, "ready": bool, "reasons": list, "events_in_window": int,
+                           "verdicts_in_window": int, "producer_health_ratio": (int, float), "canary_seen": bool}
           soak = int(os.environ["SOAK_DAYS"])
+          if soak < 1:
+              raise SystemExit("soak-days must be >= 1")
           bindings = json.load(open("work/deploy/bindings.json"))["bindings"]
           def git(*args):
               return subprocess.run(["git", "-C", "work"] + list(args),
                                     text=True, capture_output=True, check=True).stdout.strip()
           def last_change(*args):
-              out = git("log", "-1", "--format=%ct", "main", *args)
+              # --first-parent: only main's own commits date a change. A commit
+              # that arrived through a merge carries the date its author gave it.
+              out = git("log", "-1", "--first-parent", "--format=%ct", "main", *args)
               return int(out) if out else 0
+          def bindings_at(rev: str) -> dict[str, dict]:
+              """deploy/bindings.json at rev as {id: entry}; empty where it is absent or does not parse."""
+              try:
+                  entries = json.loads(git("show", f"{rev}:deploy/bindings.json"))["bindings"]
+                  return {str(entry["id"]): entry for entry in entries}
+              except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                  return {}
+          log = git("log", "--first-parent", "--format=%H %ct", "main", "--", "deploy/bindings.json")
+          history = [(int(ct), bindings_at(sha), bindings_at(f"{sha}~1"))
+                     for sha, ct in (line.split() for line in log.splitlines())]
+          def binding_changed(bid: str) -> int:
+              """When main last changed this binding's entry: its introduction, a demotion, a new target or backend."""
+              return next((ct for ct, after, before in history if after.get(bid) != before.get(bid)), 0)
+          def soak_report() -> tuple[dict | None, str]:
+              """The evaluator host's soak report, or None and why this run cannot rely on one."""
+              # Oldest first: the publisher keeps the oldest marked issue current.
+              issues = sorted(json.load(open("soak-issues.json")), key=lambda issue: issue["number"])
+              body = next((issue["body"] for issue in issues if MARKER in issue["body"]), None)
+              if body is None:
+                  return None, "no open issue labelled soak-report carries the report marker"
+              block = re.search(r"```json\s*\n(.*?)```", body, re.S)
+              if block is None:
+                  return None, "the soak report issue has no fenced json block"
+              try:
+                  report = json.loads(block.group(1))
+                  generated = datetime.datetime.fromisoformat(report["generated_at"]).timestamp()
+                  if not isinstance(report["window_days"], int):
+                      raise ValueError("window_days is not a whole number")
+                  for entry in report["bindings"]:
+                      for key, kind in REPORT_FIELDS.items():
+                          if not isinstance(entry[key], kind):
+                              raise ValueError(f"binding {entry['id']!r}: {key} has the wrong type")
+              except (ValueError, KeyError, TypeError) as exc:
+                  return None, f"the soak report does not parse ({type(exc).__name__}: {exc})"
+              if now - generated > MAX_REPORT_AGE_DAYS * 86400:
+                  return None, (f"the soak report is stale: generated_at {report['generated_at']} is more than "
+                                f"{MAX_REPORT_AGE_DAYS} days old")
+              if generated - now > 300:
+                  return None, f"the soak report is dated in the future: generated_at {report['generated_at']}"
+              return report, ""
           by_id = {}
-          for path in glob.glob("work/rules/*/*.yml"):
+          # Every rule file the harness loads: both suffixes, at any depth.
+          rule_files = (glob.glob("work/rules/**/*.yml", recursive=True)
+                        + glob.glob("work/rules/**/*.yaml", recursive=True))
+          for path in sorted(rule_files):
               data = yaml.safe_load(open(path))
               if isinstance(data, dict) and data.get("id"):
                   by_id[str(data["id"])] = path
           # Wall-clock now: the last commit on main is a stale "now" when main
           # has been quiet, which is exactly when soak windows elapse.
           now = int(time.time())
-          ripe = []
-          for b in bindings:
-              if b.get("mode") != "shadow":
-                  continue
-              path = by_id.get(str(b.get("id")))
-              if not path:
-                  continue
-              rel = path.replace("work/", "", 1)
-              stem = os.path.splitext(os.path.basename(rel))[0]
-              # The soak restarts on any change to the rule, its fixtures, or
-              # the binding's introduction (-S finds the commit that added the id).
-              changed = max(
-                  last_change("--", rel),
-                  last_change("--", f"tests/{stem}"),
-                  last_change(f"-S{b['id']}", "--", "deploy/bindings.json"),
-              )
-              if changed == 0:
-                  print(f"{b['id']}: no history found; not promoted")
-                  continue
-              age_days = (now - changed) // 86400
-              print(f"{b['id']}: shadow for {age_days}d (soak {soak}d)")
-              if age_days >= soak:
-                  ripe.append(b["id"])
-          json.dump(ripe, open("ripe.json", "w"))
-          print(f"{len(ripe)} binding(s) ripe for promotion")
+          def scan(report: dict) -> tuple[list[tuple[str, int, dict]], list[str]]:
+              """Bindings to propose as (id, days unchanged in shadow, report entry), and a line per shadow binding."""
+              reported = {entry["id"]: entry for entry in report["bindings"]}
+              ripe, lines = [], []
+              for b in bindings:
+                  if b.get("mode") != "shadow":
+                      continue
+                  bid = str(b.get("id"))
+                  path = by_id.get(bid)
+                  if not path:
+                      continue
+                  rel = path.replace("work/", "", 1)
+                  stem = os.path.splitext(os.path.basename(rel))[0]
+                  # The soak restarts on any change to the rule, its fixtures or
+                  # the binding's own entry (introduction, demotion, new target).
+                  changed = max(
+                      last_change("--", rel),
+                      last_change("--", f"tests/{stem}"),
+                      binding_changed(bid),
+                  )
+                  if changed == 0:
+                      lines.append(f"- `{bid}`: no history found; not proposed")
+                      continue
+                  age_days = (now - changed) // 86400
+                  entry = reported.get(bid)
+                  if age_days < soak:
+                      lines.append(f"- `{bid}`: unchanged in shadow for {age_days}d, the soak window is {soak}d; "
+                                   "not proposed")
+                  elif entry is None:
+                      lines.append(f"- `{bid}`: unchanged in shadow for {age_days}d, not listed in the soak report; "
+                                   "not proposed")
+                  elif not entry["ready"]:
+                      reasons = "; ".join(str(reason) for reason in entry["reasons"]) or "no reason given"
+                      lines.append(f"- `{bid}`: unchanged in shadow for {age_days}d, the soak report says not ready "
+                                   f"({reasons}); not proposed")
+                  else:
+                      lines.append(f"- `{bid}`: unchanged in shadow for {age_days}d and ready in the soak report; "
+                                   "proposed")
+                      ripe.append((bid, age_days, entry))
+              return ripe, lines
+          # One promote PR at a time. A fork's branch of the same name is not ours
+          # and must not be able to hold promotion up.
+          promote_prs = sorted(pr["number"] for pr in json.load(open("open-prs.json"))
+                               if pr["headRefName"].startswith("muse/promote-") and not pr["isCrossRepository"])
+          if promote_prs:
+              report, refusal = None, f"promote PR #{promote_prs[0]} is still open; merge or close it first"
+          else:
+              report, refusal = soak_report()
+          if report is None:
+              ripe, lines = [], [f"Nothing proposed: {refusal}."]
+          else:
+              ripe, lines = scan(report)
+              headline = f"{len(ripe)} binding(s) proposed" if ripe else "Nothing proposed"
+              lines = [f"{headline}: soak window {soak}d, soak report generated at {report['generated_at']}.", "", *lines]
+          json.dump([bid for bid, _, _ in ripe], open("ripe.json", "w"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"count={len(ripe)}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(["### Promote check", "", *lines]) + "\n")
+          print("\n".join(lines))
+          if ripe:
+              generated = report["generated_at"]
+              run_url = "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}".format(**os.environ)
+              rows = [
+                  f"| `{bid}` | {age} | {entry['events_in_window']} | {entry['verdicts_in_window']} "
+                  f"| {entry['producer_health_ratio']} | {'yes' if entry['canary_seen'] else 'no'} | {generated} |"
+                  for bid, age, entry in ripe
+              ]
+              body = [
+                  "Promote check proposes flipping the bindings below from shadow to live. "
+                  "It checked this, and no more:",
+                  "",
+                  "- **Soak window.** Each binding's rule file, its fixtures and its entry in `deploy/bindings.json` "
+                  f"have been unchanged on main for at least {soak} days, dated by main's own (first-parent) commits.",
+                  f"- **Soak report.** The evaluator host's report, generated at {generated} over a "
+                  f"{report['window_days']}-day window, lists each binding with `ready: true`. The figures below "
+                  "are copied from that report; this check did not recompute them.",
+                  "- **Proof.** main passed yamllint, `sigma check` and the lint, conventions, replay, sweep and "
+                  "compile stages before the flip, and this branch's tree passed them again after it "
+                  f"([run]({run_url})).",
+                  "",
+                  "| Binding | Days unchanged in shadow | Events in window | Verdicts in window "
+                  "| Producer health ratio | Canary seen | Report generated at |",
+                  "|---|---|---|---|---|---|---|",
+                  *rows,
+                  "",
+                  "Not checked: whether the verdicts in the window were true or false positives. "
+                  "Review them before merging.",
+                  "",
+                  "This PR was opened with the workflow token, so `pull_request` workflows do not run on it; "
+                  "the linked run is its proof.",
+                  "",
+                  "**Human-merge-only** (the repo merge law overrides 12.6 step 5's auto-merge eligibility - "
+                  "recorded in docs/catalogue.md). Promoting a binding changes what the evaluator enforces; "
+                  "the owner's click is the approval.",
+              ]
+              with open("promote-body.md", "w") as fh:
+                  fh.write("\n".join(body) + "\n")
           PY
-          count="$(python3 -c "import json; print(len(json.load(open('ripe.json'))))")"
-          if [ "$count" = "0" ]; then
-            echo "nothing ripe; no PR"
-            exit 0
-          fi
+
+      - name: Flip the ripe bindings and re-prove the tree
+        if: steps.scan.outputs.count != '0'
+        run: |
+          set -euo pipefail
           python3 - <<'PY'
           import json
           ripe = set(json.load(open("ripe.json")))
@@ -248,10 +434,35 @@ jobs:
           json.dump(data, open(path, "w"), indent=2)
           open(path, "a").write("\n")
           PY
+          # A PR opened with the workflow token triggers no pull_request
+          # workflow, so the tree that is about to be pushed is proven here,
+          # with the same checks main had to pass above.
+          harness=.org-ci/tools/detection-pipeline/pipeline.py
+          targets=()
+          for d in work/rules work/tests; do
+            if [ -d "$d" ]; then targets+=("$d"); fi
+          done
+          if [ "${#targets[@]}" -gt 0 ]; then
+            .venv/bin/yamllint -d relaxed "${targets[@]}"
+          fi
+          .venv/bin/sigma check --fail-on-error --fail-on-issues work/rules
+          for stage in lint conventions replay sweep compile; do
+            .venv/bin/python "$harness" "$stage" work
+          done
+
+      - name: Open the promote PR
+        if: steps.scan.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
           cd work
           git config user.name "Muse Detection Deploy"
           git config user.email "muse-detection-deploy@localhost"
-          branch="muse/promote-$(date -u +%Y%m%d)"
+          # Unique per run and attempt: a branch left behind by a closed promote
+          # PR or a failed attempt must not turn the next push into a rejection.
+          branch="muse/promote-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           git checkout -b "$branch"
           git add deploy/bindings.json
           git commit -m "detections: promote soaked shadow bindings to live"
@@ -264,11 +475,4 @@ jobs:
             GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
             git push origin "$branch"
-          {
-            echo "Promote check: the bindings in this PR have soaked in shadow for at least the configured window with their rules, fixtures and binding unchanged on main, and main passes every pipeline stage."
-            echo ""
-            echo "**Human-merge-only** (the repo merge law overrides 12.6 step 5's auto-merge eligibility - recorded in docs/catalogue.md). Promoting a binding changes what the evaluator enforces; the owner's click is the approval."
-            echo ""
-            echo "Soak is calendar-based today: shadow alert and false-positive counts are not yet a promotion condition, so review them before merging."
-          } > ../promote-body.md
           gh pr create --title "detections: promote soaked bindings to live" --body-file ../promote-body.md --head "$branch"

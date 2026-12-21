@@ -1,17 +1,61 @@
 [Unit]
 Description=Detection-as-Code dead-man checks
-# Wire the estate's notifier here once one exists on this host, e.g.
-#   OnFailure=estate-alert@%n.service
-# None was found under /etc/systemd/system on 2026-12-20, so a failure is
-# visible in the journal and in /var/lib/detections-evaluator/deadman.status.json.
+# A failing check is reported as an issue in the --notify-repo repository (one
+# open issue per check, closed on recovery) through root's `gh` login. Every run
+# is also recorded in /var/lib/detections-evaluator/deadman-history.jsonl.
+# A dead-man that never runs reports nothing: that needs a watcher off this host.
 
 [Service]
 Type=oneshot
+# gh reads its login under the invoking user's home, and systemd sets no HOME
+# for a unit without User=.
+Environment=HOME=/root
 # Probe the loopback bind: this host cannot resolve its own public hostname.
-ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/deadman.py --status-file /var/lib/detections-evaluator/deadman.status.json --inbox /var/lib/detections-evaluator/events.jsonl --sandchest-url http://127.0.0.1:3000/api/health
-TimeoutStartSec=120
+# Drop the detections-actions-producer flag while that producer is not installed.
+ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/deadman.py \
+    --status-file /var/lib/detections-evaluator/deadman.status.json \
+    --inbox /var/lib/detections-evaluator/events.jsonl \
+    --inbox-source journald=45 \
+    --producer-unit detections-journal-producer.service=20 \
+    --producer-unit detections-actions-producer.service=35 \
+    --sandchest-url http://127.0.0.1:3000/api/health \
+    --notify-repo swcstudiospace/detections
+# Up to 30 s per systemctl call, 10 s for the health probe, 60 s for a hung gh.
+TimeoutStartSec=300
+
+# Runs as root (the state directory is shared with the evaluator and gh's login
+# is root's) with every capability dropped.
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 ReadWritePaths=/var/lib/detections-evaluator
+# Of root's home only gh's config is visible, read-only.
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/root/.config/gh
+# The Actions producer's token is none of this unit's business.
+InaccessiblePaths=-/etc/detections-evaluator
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+KeyringMode=private
+# Loopback for the health probe, the systemd socket for `systemctl show`, and
+# HTTPS plus DNS for gh: no PrivateNetwork= and no IPAddressDeny=.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryMax=512M
+TasksMax=64

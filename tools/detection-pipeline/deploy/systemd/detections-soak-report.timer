@@ -1,0 +1,11 @@
+[Unit]
+Description=Write and publish the soak report once a day, after the canary
+
+[Timer]
+# Two hours after detections-canary.timer: the hourly evaluator has run on the canaries by then.
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+Unit=detections-soak-report.service
+
+[Install]
+WantedBy=timers.target

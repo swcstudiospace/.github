@@ -1,0 +1,16 @@
+# Detection pipeline toolchain: the direct pins. `requirements.txt` is compiled
+# from this file with hashes and is what every job and the evaluator install:
+#
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras \
+#     --output-file=requirements.txt requirements.in      (Python 3.12)
+#
+# Change a pin here, recompile, commit both files. Dependabot does the same.
+#
+# sigma-cli drives pySigma; the SQLite backend is the evaluator's matcher
+# (DESIGN.md section 12.4, T1/T2 evaluator): the same conversion path proves
+# fixtures in CI and evaluates events on the VPS, so a rule that passes here
+# behaves identically there. PyYAML must satisfy pySigma's pyyaml>=6.0.4,<7.
+sigma-cli==4.2.0
+pysigma-backend-sqlite==2.3.0
+PyYAML==6.0.5
+yamllint==1.38.0

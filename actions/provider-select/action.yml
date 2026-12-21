@@ -156,6 +156,23 @@ runs:
         OPENROUTER_HTTP_STATUS: ${{ inputs.openrouter_http_status }}
         PAYLOAD_SIZE_BYTES: ${{ inputs.payload_size_bytes }}
         PAYLOAD_CHANNEL: ${{ inputs.payload_channel }}
+        # Keys select_provider.py reads that have no input. Pinned here because
+        # step env wins over job-level env: and over $GITHUB_ENV written by an
+        # earlier step, so neither can inject a probe command, a forged HTTP
+        # status or a forged probe exit code into the selection.
+        MUSE_USAGE_COMMAND: "muse usage"
+        MUSE_HTTP_STATUS: ""
+        QWEN_HTTP_STATUS: ""
+        MUSE_PROBE_EXIT_CODE: ""
+        CLAUDE_PROBE_EXIT_CODE: ""
+        DEEPSEEK_PROBE_EXIT_CODE: ""
+        QWEN_PROBE_EXIT_CODE: ""
+        OPENROUTER_PROBE_EXIT_CODE: ""
+        SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
-        python3 "${{ github.action_path }}/select_provider.py"
+        # The admin gate's gh api call asks the server this workflow runs on,
+        # never an ambient GH_HOST.
+        GH_HOST="${SERVER_URL#*://}"
+        export GH_HOST
+        python3 "$GITHUB_ACTION_PATH/select_provider.py"

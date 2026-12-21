@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 HANDOFF_PATH = Path(__file__).resolve().parent.parent / "handoff.py"
 _spec = importlib.util.spec_from_file_location("handoff_under_test", HANDOFF_PATH)
@@ -212,7 +213,7 @@ class AuthorTests(Case):
 
 
 class IntakeTests(Case):
-    ITEMS = [
+    ITEMS: ClassVar = [
         {"source": "cisa-kev", "id": "CVE-2026-0001", "title": "Acme Gateway RCE", "vendor": "Acme",
          "product": "Gateway", "description": "Acme Gateway 4.2 allows remote code execution.",
          "references": ["https://cisa.example/kev"]},
@@ -345,7 +346,8 @@ class TuneTests(Case):
     def test_a_malformed_proposals_payload_yields_no_proposals(self):
         for payload in ({"proposals": "all of them"}, [], {"other": 1}):
             with self.subTest(payload=payload):
-                self.assertIn("1 rule(s) crossed the false-positive threshold; no usable proposal", self.report(payload))
+                self.assertIn(
+    "1 rule(s) crossed the false-positive threshold; no usable proposal", self.report(payload))
 
     def test_truncation_is_stated(self):
         self.assertIn("lower bound", self.report(truncated=True))

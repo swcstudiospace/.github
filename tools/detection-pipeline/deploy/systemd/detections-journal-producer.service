@@ -5,8 +5,38 @@ Description=Detection-as-Code journald producer (appends to the evaluator inbox)
 Type=oneshot
 ExecStart=/usr/bin/python3 /opt/org-github/tools/detection-pipeline/producers/journal_producer.py --inbox /var/lib/detections-evaluator/events.jsonl --cursor-file /var/lib/detections-evaluator/journal.cursor
 TimeoutStartSec=120
+
+# Runs as root (the inbox is shared with the evaluator) with every capability
+# dropped: root reads the journal as the owner of its files.
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 ReadWritePaths=/var/lib/detections-evaluator
+ProtectHome=yes
+InaccessiblePaths=-/etc/detections-evaluator
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+KeyringMode=private
+# journalctl reads the journal files directly; nothing here needs a network.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=1G
+TasksMax=32

@@ -56,12 +56,23 @@ jobs:
       pull-requests: write
     outputs:
       pack-hash: ${{ steps.pack.outputs.hash }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      # PIPELINE_OUT is set by the toolchain step via $GITHUB_ENV: the
-      # `runner` context is not available in job-level env (actionlint
-      # expression check), only inside steps.
+    # PIPELINE_OUT is set by the toolchain step via $GITHUB_ENV: the
+    # `runner` context is not available in job-level env (actionlint
+    # expression check), only inside steps.
     steps:
+      # An empty job.workflow_* would make the harness checkout fall back to
+      # the caller repository: the harness would come from the PR under test.
+      - name: Refuse an unresolved harness source
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WF_REPO" ] || [ -z "$WF_SHA" ]; then
+            echo "::error::job.workflow_repository or job.workflow_sha is empty; refusing to load the harness from the caller repository"
+            exit 1
+          fi
+
       - name: Checkout the corpus under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,6 +195,9 @@ jobs:
       - name: Post the coverage comment
         if: inputs.pr-number != 0
         env:
+          # The only step that holds the PR-write token: every step above
+          # parses corpus files that a pull request controls.
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr-number }}
           # The job has no git checkout of the caller at the workspace root, so
           # `gh issue comment` cannot infer the repository (it failed with
@@ -196,10 +210,14 @@ jobs:
             echo "$marker"
             cat coverage-comment.md
           } > comment.md
-          existing="$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
-            --jq "[.[] | select(.body | contains(\"$marker\")) | .id] | first // empty")"
+          # Every page, and only this workflow's own comment: a marker posted by
+          # anyone else is not ours to overwrite. --jq runs once per page, so the
+          # first id is taken in the shell.
+          ids="$(gh api --paginate "repos/${GH_REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\") | select(.body | contains(\"$marker\")) | .id")"
+          existing="${ids%%$'\n'*}"
           if [ -n "$existing" ]; then
-            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@comment.md >/dev/null
+            gh api -X PATCH "repos/${GH_REPO}/issues/comments/$existing" -F body=@comment.md >/dev/null
           else
             gh issue comment "${PR_NUMBER}" --body-file comment.md
           fi
