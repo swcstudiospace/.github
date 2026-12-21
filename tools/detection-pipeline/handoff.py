@@ -520,8 +520,10 @@ def _anchor_value_span_range(text: bytes, anchor_start: int, anchor_end: int) ->
     # e.g. `&a >foo`, is a same-line value, not a block scalar (F-89).
     # Inside a flow collection a lone >/| is a plain scalar, not a block
     # header, so following lines must not be borrowed (F-115).
-    if not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) <= 0 and \
-            re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()):
+    # F-93: header fullmatch first (cheap), so the O(offset) flow-depth
+    # scan is only paid for actual block-header candidates.
+    if re.fullmatch(rb"[>|][+-]?\d*[+-]?[ \t]*(?:#[^\n]*)?", first.strip()) and \
+            not _in_flow_prefix(anchor_line) and _flow_depth_before(text, anchor_start) <= 0:
         if newline < 0:
             return anchor_end, anchor_end
         start = anchor_end + newline + 1
@@ -596,33 +598,37 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                           "cannot verify rule-id uniqueness")
         anchor_spans.setdefault(anchor.group(1), []).append(
             _anchor_value_span(text, anchor.start(), anchor.end()))
-    cache: dict[bytes, str] = {}
+    cache: dict[bytes, set[str]] = {}
 
-    def _resolve(name: bytes, seen: frozenset[bytes]) -> str | None:
-        # F-121/F-126: follow alias-to-alias chains (&a [*b], &b <uuid>)
-        # transitively instead of only a direct UUID in &a's own span.
+    def _resolve(name: bytes) -> set[str]:
+        # F-91/F-92: collect UUIDs from *every* span for every reachable
+        # anchor (position-insensitive over-approximation: a redefined
+        # anchor's earlier UUID must not be missed), following
+        # alias-to-alias chains (&a [*b], &b <uuid>) transitively.
+        # Iterative BFS with a visited set: no recursion depth bound, no
+        # exponential re-exploration of branching DAGs, memoised
+        # (including empty) results for repeated top-level names.
         if name in cache:
             return cache[name]
-        if name in seen:
-            return None
-        seen = seen | {name}
-        for span in anchor_spans.get(name, []):
-            uuid_match = _UUID_RE.search(span)
-            if uuid_match:
-                found = uuid_match.group(1).decode("ascii").lower()
-                cache[name] = found
-                return found
-            for target in re.findall(rb"\*([A-Za-z0-9_-]+)", span):
-                found = _resolve(target, seen)
-                if found:
-                    cache[name] = found
-                    return found
-        return None
+        found: set[str] = set()
+        visited: set[bytes] = set()
+        stack = [name]
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            for span in anchor_spans.get(current, []):
+                uuids = _UUID_RE.findall(span)
+                if uuids:
+                    found.update(u.decode("ascii").lower() for u in uuids)
+                else:
+                    stack.extend(re.findall(rb"\*([A-Za-z0-9_-]+)", span))
+        cache[name] = found
+        return found
 
     for m in _CORPUS_ALIAS_RE.finditer(text):
-        found = _resolve(m.group(1), frozenset())
-        if found:
-            ids.add(found)
+        ids.update(_resolve(m.group(1)))
     return ids
 
 
@@ -733,28 +739,26 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # different chunk (forward or backward) must still
                     # resolve: collect refs and anchor UUIDs across chunks.
                     pending_aliases: set[bytes] = set()
-                    anchor_uuids: dict[bytes, str] = {}
+                    anchor_uuids: dict[bytes, set[str]] = {}
                     anchor_aliases: dict[bytes, list[bytes]] = {}
 
                     def _collect(buf: bytes) -> None:
                         for m in _CORPUS_ALIAS_RE.finditer(buf):
                             pending_aliases.add(m.group(1))
                         for am in re.finditer(rb"&([A-Za-z0-9_-]+)(?![0-9A-Za-z_-])", buf):
-                            # F-70: last complete definition wins (YAML anchor
-                            # redefinition); a truncated/empty later span in
-                            # an overlapping buffer must not overwrite an
-                            # already-resolved entry with [].
+                            # F-91: accumulate (never replace/pop) across
+                            # redefinitions and overlapping buffers, so an
+                            # anchor redefined with a different UUID still
+                            # contributes every UUID/edge seen.
                             span = _anchor_value_span(buf, am.start(), am.end())
-                            um = _UUID_RE.search(span)
-                            if um:
-                                anchor_uuids[am.group(1)] = um.group(1).decode("ascii").lower()
-                                anchor_aliases.pop(am.group(1), None)
+                            uuids = _UUID_RE.findall(span)
+                            if uuids:
+                                anchor_uuids.setdefault(am.group(1), set()).update(
+                                    u.decode("ascii").lower() for u in uuids)
                             else:
                                 targets = re.findall(rb"\*([A-Za-z0-9_-]+)", span)
                                 if targets:
-                                    # F-126: alias-to-alias (&a [*b]) edges.
-                                    anchor_aliases[am.group(1)] = targets
-                                    anchor_uuids.pop(am.group(1), None)
+                                    anchor_aliases.setdefault(am.group(1), []).extend(targets)
                                 elif am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
                                     anchor_aliases[am.group(1)] = targets
 
@@ -783,22 +787,39 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     if size_at_open is not None and read_total != size_at_open:
                         raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                       "cannot verify rule-id uniqueness")
-                    def _resolve_chunked(name: bytes, seen: frozenset[bytes]) -> str | None:
-                        if name in anchor_uuids:
-                            return anchor_uuids[name]
-                        if name in seen:
-                            return None
-                        seen = seen | {name}
-                        for target in anchor_aliases.get(name, []):
-                            found = _resolve_chunked(target, seen)
-                            if found:
-                                return found
-                        return None
+                    # F-94: the loop stops at size_at_open, so an append
+                    # during the scan leaves read_total == size_at_open
+                    # while the file is now longer. Recheck size/EOF
+                    # under the same handle and refuse any change.
+                    if size_at_open is not None:
+                        try:
+                            current_size = handle.seek(0, 2)
+                        except OSError:
+                            current_size = None
+                        if not isinstance(current_size, int):
+                            with contextlib.suppress(Exception):
+                                current_size = os.fstat(handle.fileno()).st_size
+                        if isinstance(current_size, int) and current_size != size_at_open:
+                            raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                          "cannot verify rule-id uniqueness")
+
+                    def _resolve_chunked(name: bytes) -> set[str]:
+                        # F-91/F-92: iterative BFS, every UUID from every
+                        # reachable anchor; visited set bounds DAG/cycles.
+                        found: set[str] = set()
+                        visited: set[bytes] = set()
+                        stack = [name]
+                        while stack:
+                            cur = stack.pop()
+                            if cur in visited:
+                                continue
+                            visited.add(cur)
+                            found.update(anchor_uuids.get(cur, set()))
+                            stack.extend(anchor_aliases.get(cur, []))
+                        return found
 
                     for name in pending_aliases:
-                        found = _resolve_chunked(name, frozenset())
-                        if found:
-                            ids.add(found)
+                        ids.update(_resolve_chunked(name))
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -880,7 +901,18 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
     # decoding/newline translation normalizing the HEAD blob. The size bound
     # is enforced on the bytes actually parsed.
     try:
+        # F-95: check the blob size first so a huge HEAD blob is refused
+        # before its contents are loaded into memory.
+        size_raw = git_bytes(repo, "cat-file", "-s", f"HEAD:{BINDINGS}")
+        try:
+            blob_size = int(size_raw.decode("ascii").strip())
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes") from exc
+        if blob_size > MAX_BINDINGS_BYTES:
+            raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
         raw = git_bytes(repo, "show", f"HEAD:{BINDINGS}")
+    except Refused:
+        raise
     except (ValueError, subprocess.CalledProcessError, OSError) as exc:
         # F-118: a missing git binary (OSError) is a refusal, not a traceback.
         raise Refused(f"{BINDINGS}: cannot read HEAD version ({exc})") from exc
@@ -888,7 +920,7 @@ def with_shadow_binding(repo: Path, rule_id: str, existing: bytes | None = None)
         raise Refused(f"{BINDINGS}: larger than {MAX_BINDINGS_BYTES} bytes")
     try:
         doc = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # F-97: deep nesting -> Refused
         raise Refused(f"{BINDINGS}: not valid JSON ({exc})") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("bindings"), list):
         raise Refused(f"{BINDINGS}: not a bindings object")
@@ -1188,7 +1220,15 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
                 except OSError as exc:
                     print(f"warning: could not set mode on {path.name} ({exc})")
                     raise Refused(f"{path.name}: could not set safe file mode ({exc})") from exc
-            handle.write(data)
+            # F-96: write-all loop (a partial buffered write must not
+            # silently truncate the temp renamed over the destination).
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                n = handle.write(view[offset:])
+                if not n:
+                    raise OSError("short write")
+                offset += n
             handle.flush()
             with contextlib.suppress(OSError):
                 os.fsync(handle.fileno())

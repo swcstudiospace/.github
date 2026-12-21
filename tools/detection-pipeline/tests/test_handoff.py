@@ -896,6 +896,78 @@ class AuthorTests(Case):
                 H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
 
+    def test_round7_redefined_anchor_alias_depth_oversized_growth_and_bindings(self):
+        import unittest.mock as mock
+        # F-91: every span of a redefined anchor contributes its UUID.
+        self.assertEqual(H._scan_corpus_ids(
+            f"x: &a {RULE_ID}\ny: &a {OLD_ID}\nid: *a\n".encode()), {RULE_ID, OLD_ID})
+        # F-92: long alias chain (iterative) and branching negative DAG.
+        chain = [f"x0: &a0 {RULE_ID}"]
+        chain += [f"x{i}: &a{i} [*a{i - 1}]" for i in range(1, 3000)]
+        self.assertEqual(H._scan_corpus_ids(
+            ("\n".join(chain) + "\nid: *a2999\n").encode()), {RULE_ID})
+        dag = ["x0: &b0 foo"] + [f"x{i}: &b{i} [*b{i - 1}, *b{i - 1}]" for i in range(1, 30)]
+        self.assertEqual(H._scan_corpus_ids(
+            ("\n".join(dag) + "\nid: *b29\n").encode()), set())
+        # F-93: non-header anchors never pay the O(offset) flow-depth scan.
+        with mock.patch.object(H, "_flow_depth_before", side_effect=AssertionError("scanned")):
+            self.assertEqual(H._scan_corpus_ids(f"x: &a {RULE_ID}\nid: *a\n".encode()), {RULE_ID})
+        # F-94: append during the oversized scan (size grows after the
+        # size_at_open-bounded loop stops) refuses under the same handle.
+        data = b"x: y\n" + b"# " + b"z" * H.MAX_CORPUS_RULE_BYTES + b"\n"
+
+        class _GrowingHandle:
+            def __init__(self):
+                self.pos = 0
+                self.end_seeks = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def seek(self, offset=0, whence=0):
+                if whence == 2:
+                    self.end_seeks += 1
+                    return len(data) + 10 if self.end_seeks > 1 else len(data)
+                self.pos = offset
+                return self.pos
+
+            def read(self, size=-1):
+                chunk = data[self.pos:self.pos + size] if size >= 0 else data[self.pos:]
+                self.pos += len(chunk)
+                return chunk
+
+        with mock.patch.object(Path, "open", lambda self, *a, **k: _GrowingHandle()):
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
+        self.assertIn("changed size during scan", str(caught.exception))
+        # F-95: blob size is checked before `show` loads the contents.
+        shown = []
+        def fake_git_size(repo, *args):
+            if args and args[0] == "cat-file":
+                return str(H.MAX_BINDINGS_BYTES + 1).encode()
+            shown.append(args)
+            return b"{}"
+        with mock.patch.object(H, "git_bytes", fake_git_size):
+            with self.assertRaises(H.Refused):
+                H.with_shadow_binding(self.repo, RULE_ID)
+        self.assertEqual(shown, [])
+        # F-97: deeply nested bindings JSON refuses, not RecursionError.
+        def fake_git_deep(repo, *args):
+            return b"10" if args and args[0] == "cat-file" else b"[" * 10000 + b"]" * 10000
+        with mock.patch.object(H, "git_bytes", fake_git_deep):
+            with self.assertRaises(H.Refused):
+                H.with_shadow_binding(self.repo, RULE_ID)
+        # F-96: a failing partial write leaves the destination intact.
+        target = self.repo / "deploy/bindings.json"
+        original = target.read_bytes()
+        with _partial_open("bindings.json"):
+            with self.assertRaises(OSError):
+                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        self.assertEqual(target.read_bytes(), original)
+
     def test_broken_symlink_bindings_parent_is_refused_not_missing(self):
         # F-69: a broken symlink parent is Refused, never (False, None),
         # and a mkdir failure surfaces as Refused, not raw OSError.
