@@ -39,6 +39,14 @@ MAX_BINDINGS_BYTES = 8 * 1024 * 1024
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
+# Expanded (alias-resolved) YAML node budget. Anchors/aliases can expand a
+# 64KiB draft exponentially at construction; counting every alias encounter
+# (not just distinct nodes) bounds that expansion before construction.
+MAX_EXPANDED_NODES = 10_000
+MAX_CORPUS_EXPANDED_NODES = 200_000
+# Tune counts are counts: bound them to signed int64 so huge JSON integers
+# cannot ride exact big-int formatting/comparison paths (F-63).
+MAX_COUNT_VALUE = 2**63 - 1
 
 BINDINGS = "deploy/bindings.json"
 PLATFORMS = ("github", "linux", "stack")
@@ -80,6 +88,10 @@ TUNE_MARKER = "<!-- muse-detection-tune -->"
 
 class Refused(Exception):
     """The hand-off is not admitted; the message is the reason shown to the operator."""
+
+
+class _ParentMissing(Refused):
+    """Parent directory genuinely absent (typed, so callers never match on message text)."""
 
 
 def clean(value: object, limit: int = 600) -> str:
@@ -128,7 +140,54 @@ def git(repo: Path, *args: str) -> str:
 # --- author -----------------------------------------------------------------
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+class _BoundedLoader(yaml.SafeLoader):
+    """SafeLoader bounding alias expansion of the composed node graph.
+
+    `_check_tree` on the draft loader walks distinct nodes (visited set),
+    so nested aliases (`&b [*a, *a]`, `&c [*b, *b]`, ...) look small there
+    while construction expands them level by level. Counting every alias
+    encounter on the composed document -- before any construction -- caps
+    the expanded size; a recursive alias hits the cap instead of looping.
+    """
+
+    _max_expanded_nodes = MAX_EXPANDED_NODES
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._expanded_checked = False
+
+    def _check_expanded_size(self, root_node) -> None:
+        count = 0
+        stack = [root_node]
+        while stack:
+            node = stack.pop()
+            count += 1
+            if count > self._max_expanded_nodes:
+                raise Refused(
+                    f"YAML expands to more than {self._max_expanded_nodes} nodes "
+                    "(alias expansion); refusing to construct it")
+            if isinstance(node, yaml.MappingNode):
+                for key_node, value_node in node.value:
+                    stack.append(key_node)
+                    stack.append(value_node)
+            elif isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+        self._expanded_checked = True
+
+    def get_single_node(self):
+        node = super().get_single_node()
+        if node is not None:
+            self._check_expanded_size(node)
+        return node
+
+
+class _CorpusLoader(_BoundedLoader):
+    """Bounded loader for legacy corpus rules (larger files, same cap idea)."""
+
+    _max_expanded_nodes = MAX_CORPUS_EXPANDED_NODES
+
+
+class _UniqueKeyLoader(_BoundedLoader):
     """SafeLoader that refuses duplicate mapping keys.
 
     The detection pipeline's lint stage rejects duplicate keys, so a draft
@@ -156,6 +215,11 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         deep=True: a scalar cannot reference itself), preserving
         constructed-key duplicate semantics.
         """
+        if not self._expanded_checked:
+            # Entry via construct_mapping without get_single_node (the
+            # normal get_single_data path already checked the whole
+            # document): bound this subtree's expansion once, here.
+            self._check_expanded_size(root_node)
         visited = self._checked_tree_ids
         stack = [root_node]
         while stack:
@@ -194,13 +258,25 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         except yaml.YAMLError as exc:
             raise Refused(f"draft rule is not valid YAML ({exc})") from exc
 
+    def construct_sequence(self, node, deep=False):
+        # A sequence-rooted document never passes through construct_mapping
+        # first; check its subtree (merges/duplicates/expansion) up front.
+        self._check_tree(node)
+        try:
+            return super().construct_sequence(cast(yaml.SequenceNode, node), deep=deep)
+        except yaml.YAMLError as exc:
+            raise Refused(f"draft rule is not valid YAML ({exc})") from exc
+
 
 def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str,
                limit: int | None = None) -> Any:
     """Parse YAML through `loader_cls`, always disposing the loader.
 
     One error contract for every call site: Refused raised by the loader
-    passes through, yaml.YAMLError becomes a Refused naming `what`.
+    passes through, and any other failure from malformed/binary input --
+    yaml.YAMLError, UnicodeDecodeError/ValueError from decoding, TypeError
+    or RecursionError from pathological nesting -- becomes a Refused
+    naming `what`, so callers only ever see the exit-1 refusal.
     `limit` bounds the source size before parsing (OOM guard).
     """
     # `limit` is in bytes; a str source would count characters, so measure
@@ -214,7 +290,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
         return loader.get_single_data()
     except Refused:
         raise
-    except yaml.YAMLError as exc:
+    except Exception as exc:  # YAMLError, UnicodeDecodeError/ValueError, RecursionError, ...
         raise Refused(f"{what} is not valid YAML ({exc})") from exc
     finally:
         if loader is not None:
@@ -222,8 +298,13 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
                 loader.dispose()
 
 
+# Deliberately loose (fail-closed): any UUID-shaped `id:` value anywhere --
+# block or flow style, quoted or bare key/value, indented or after padding --
+# so an oversized/malformed legacy rule cannot hide its id from the scan.
 _CORPUS_ID_RE = re.compile(
-    rb"(?m)^[ \t]*id\s*:\s*['\"]?([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})['\"]?")
+    rb"(?i)(?<![0-9A-Za-z_-])['\"]?id['\"]?(?![0-9A-Za-z_-])\s*:\s*['\"]?"
+    rb"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})['\"]?")
+_SCAN_OVERLAP = 256
 
 
 def _scan_corpus_ids(text: bytes) -> set[str]:
@@ -255,10 +336,26 @@ def corpus_rule_ids(repo: Path) -> set[str]:
         if len(text) > MAX_CORPUS_RULE_BYTES:
             print(f"warning: skipping oversized corpus rule {path} "
                   f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+            # Scan the whole file in bounded chunks (with overlap so an id
+            # straddling a chunk boundary is still seen): padding before
+            # the id must not push it past the first bounded read.
             ids.update(_scan_corpus_ids(text))
+            overlap = text[-_SCAN_OVERLAP:]
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(len(text))
+                    while True:
+                        chunk = handle.read(64 * 1024)
+                        if not chunk:
+                            break
+                        ids.update(_scan_corpus_ids(overlap + chunk))
+                        overlap = (overlap + chunk)[-_SCAN_OVERLAP:]
+            except OSError as exc:
+                raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
+                              "cannot verify rule-id uniqueness") from exc
             continue
         try:
-            data = _load_yaml(text, yaml.SafeLoader, f"corpus rule {path.name}",
+            data = _load_yaml(text, _CorpusLoader, f"corpus rule {path.name}",
                               limit=MAX_CORPUS_RULE_BYTES)
         except Refused as exc:
             print(f"warning: skipping malformed corpus rule {path} ({exc})")
@@ -367,10 +464,24 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
     # write (when parent == root there are no components below it to pin).
     # Components below root still open O_NOFOLLOW via `flags`.
     anchor_flags = flags if root is None else flags & ~getattr(os, "O_NOFOLLOW", 0)
+    # Pin the anchor inode at entry: a root swapped for a symlink after the
+    # containment check opens a different directory, whose (dev, ino) will
+    # not match the fstat of the fd we actually opened (F-61). A legitimately
+    # symlinked root matches, since stat follows it to its target here too.
+    expected_anchor = None
+    if root is not None:
+        with contextlib.suppress(OSError):
+            info = os.stat(anchor)
+            expected_anchor = (info.st_dev, info.st_ino)
     try:
         current = os.open(anchor, anchor_flags)
     except OSError as exc:
         raise Refused(f"{anchor.name or anchor}: could not open parent directory ({exc})") from exc
+    if expected_anchor is not None:
+        opened = os.fstat(current)
+        if (opened.st_dev, opened.st_ino) != expected_anchor:
+            os.close(current)
+            raise Refused(f"{anchor.name or anchor}: parent directory changed during admission")
     cursor = anchor
     try:
         for part in parts:
@@ -383,7 +494,7 @@ def _parent_dir_fd(parent: Path, created_dirs: list[Path], root: Path | None = N
                 nxt = os.open(part, flags, dir_fd=current)
             except FileNotFoundError:
                 if not create:
-                    raise Refused(f"{part}: parent directory does not exist") from None
+                    raise _ParentMissing(f"{part}: parent directory does not exist") from None
                 try:
                     os.mkdir(part, dir_fd=current)
                 except FileExistsError:
@@ -564,10 +675,8 @@ def _read_existing_bindings(path: Path, root: Path) -> tuple[bool, bytes | None]
     """
     try:
         parent_fd = _parent_dir_fd(path.parent, [], root, create=False)
-    except Refused as exc:
-        if "does not exist" in str(exc):
-            return False, None
-        raise
+    except _ParentMissing:
+        return False, None
     try:
         try:
             info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -833,20 +942,22 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
 
 def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshold: float) -> str:
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
-    data = json.loads(clusters_path.read_text())
+    try:
+        data = json.loads(clusters_path.read_text())
+    except (OSError, ValueError) as exc:  # unreadable, bad JSON/encoding, huge-int digit limit
+        raise Refused(f"clusters file is not valid JSON ({exc})") from exc
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")
     clusters = data["clusters"]
     def _finite_number(value: object) -> bool:
-        # A JSON integer with hundreds of digits is a Python int too large
-        # for float conversion: math.isfinite raises OverflowError on it.
-        # Ints are finite as-is (comparisons with floats stay exact), so
-        # only floats need the isfinite check.
+        # Counts/threshold are int64-bounded: a JSON integer with hundreds
+        # of digits (or an equally huge Python-int threshold) is refused
+        # rather than carried through exact big-int comparison/formatting.
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False
         if isinstance(value, int):
-            return True
-        return math.isfinite(value)
+            return abs(value) <= MAX_COUNT_VALUE
+        return math.isfinite(value) and abs(value) <= MAX_COUNT_VALUE
 
     if not _finite_number(threshold):
         raise Refused("threshold must be a finite number")

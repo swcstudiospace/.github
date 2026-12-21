@@ -494,13 +494,23 @@ class AuthorTests(Case):
         self.assertNotIn("could not remove directory", out)
         self.assertFalse((self.repo / "deploy").exists())
 
-    def test_huge_int_cluster_counts_do_not_overflow(self):
-        # F-53: hundreds-of-digits JSON ints are finite-countable, no crash.
+    def test_huge_int_cluster_counts_are_refused(self):
+        # F-63: hundreds-of-digits JSON ints / huge thresholds are refused,
+        # not carried through big-int comparison/formatting; int64 max is ok.
         huge = "9" * 400
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": ' + huge + ', "false_positive": 1}]}')
-        body = H.build_tune_report(path, None, 10 ** 400)
-        self.assertIn(huge, body)
+        with self.assertRaises(H.Refused):
+            H.build_tune_report(path, None, 3.0)
+        big = 2**63 - 1
+        self.write("clusters/clusters.json", {"clusters": [
+            {"rule_id": "x", "alerts": big, "false_positive": big}]})
+        self.assertIn(str(big), H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0))
+        with self.assertRaises(H.Refused):  # huge Python-int threshold
+            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 10 ** 400)
+        self.write("clusters/clusters.json", "{not json")
+        with self.assertRaises(H.Refused):  # malformed JSON: Refused, not ValueError
+            H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
 
     def test_load_yaml_loader_init_failure_becomes_refused(self):
         # F-54: construction inside try; YAMLError -> Refused.
@@ -510,6 +520,85 @@ class AuthorTests(Case):
 
         with self.assertRaises(H.Refused):
             H._load_yaml(b"a: 1", BadLoader, "draft rule")
+
+    def test_load_yaml_non_yaml_error_becomes_refused(self):
+        # F-60: decoding/other loader failures are Refused, not propagated.
+        class DecodeLoader(H.yaml.SafeLoader):
+            def __init__(self, stream):
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+
+        class ValueLoader(H.yaml.SafeLoader):
+            def get_single_data(self):
+                raise ValueError("bad scalar")
+
+        for loader in (DecodeLoader, ValueLoader):
+            with self.subTest(loader=loader.__name__):
+                with self.assertRaises(H.Refused):
+                    H._load_yaml(b"a: 1", loader, "draft rule")
+        with self.assertRaises(H.Refused):  # real binary input decodes to Refused too
+            H._load_yaml(b"\xff\xfe\x00bad", H._UniqueKeyLoader, "draft rule")
+
+    def test_alias_expansion_bomb_is_refused(self):
+        # F-59: nested aliases expand exponentially; bounded before construction.
+        lines = ["a0: &a0 [x, x]"]
+        for i in range(1, 25):
+            lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+        lines.append("top: *a24")
+        with self.assertRaises(H.Refused):
+            H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule",
+                         limit=H.MAX_RULE_BYTES)
+        with self.assertRaises(H.Refused):  # recursive alias hits the same bound
+            H._load_yaml("a: &x [*x]\n", H._UniqueKeyLoader, "draft rule")
+        self.stage(rule=RULE + "extra: &a0 [x, x]\nmore: [*a0, *a0]\n")
+        self.assertEqual(self.admit()[0], 0)  # small, legit aliasing still admits
+
+    def test_oversized_corpus_id_after_padding_and_in_flow_mapping(self):
+        # F-58: padding before the id / flow-style quoted id must still be found.
+        self.write("work/rules/linux/huge.yml",
+                   "# " + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + f"\nid: {RULE_ID}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "padded dup")
+        self.assertRefused("already exists in the corpus")
+        (self.repo / "rules/linux/huge.yml").unlink()
+        self.write("work/rules/linux/flow.yml",
+                   "{'id': '" + RULE_ID + "', 'pad': '" + "x" * (H.MAX_CORPUS_RULE_BYTES + 1) + "'}\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "flow dup")
+        self.assertRefused("already exists in the corpus")
+
+    def test_read_existing_bindings_missing_is_typed_not_string_matched(self):
+        # F-62: missing parent -> (False, None) via the typed exception;
+        # a plain Refused containing the old substring still propagates.
+        import unittest.mock as mock
+
+        missing = self.repo / "deploy/bindings.json"
+        (self.repo / "deploy/bindings.json").unlink()
+        (self.repo / "deploy").rmdir()
+        self.assertEqual(H._read_existing_bindings(missing, self.repo), (False, None))
+        with mock.patch.object(H, "_parent_dir_fd", side_effect=H._ParentMissing("any wording")):
+            self.assertEqual(H._read_existing_bindings(missing, self.repo), (False, None))
+        with mock.patch.object(H, "_parent_dir_fd",
+                               side_effect=H.Refused("x: parent directory does not exist")):
+            with self.assertRaises(H.Refused):  # substring no longer flips semantics
+                H._read_existing_bindings(missing, self.repo)
+
+    def test_parent_dir_fd_refuses_a_swapped_root_anchor(self):
+        # F-61: root stat'd at entry vs fd opened: inode mismatch refuses.
+        import os
+        import types
+        import unittest.mock as mock
+
+        real_stat = os.stat
+        anchor = str(self.repo)
+
+        def swapped_stat(path, *args, **kwargs):
+            if str(path) == anchor:
+                return types.SimpleNamespace(st_dev=1, st_ino=999999937)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(os, "stat", swapped_stat):
+            with self.assertRaises(H.Refused):
+                H._parent_dir_fd(self.repo, [], self.repo)
 
     def test_open_new_file_closes_fd_when_fdopen_fails(self):
         # F-44: no fd leak on the fdopen error path.
