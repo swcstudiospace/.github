@@ -30,9 +30,9 @@ escalate to the session lane; adoption follows activity. "Split" =
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Review | per-repo caller from `workflow-templates/muse-review.yml` (ADR-0021) | PR opened/updated, dispatch | C reviews/fixes (three-bot hierarchy: Muse > Qwen > OpenRouter, ordered fallback, split trigger (gate exhaustion-only / advisory any-error), sticky per run — `docs/three-bot-review.md`) · D gates/merges | live | live-proven (org-wide gate; in this repo: PRs #14/#15); the three-bot hierarchy wiring is static-proven only — inert until the REVIEWER_REF bump lands the hierarchy driver |
 | 2 | Triage | `.github/workflows/muse-triage.yml` + template | issue/PR opened | C proposes · D applies | scaffold | static-proven |
-| 3 | Bug-fix | `.github/workflows/muse-bug-fix.yml` | `muse:fix` label / dispatch | C implements · D tests · gate merges | built (Wave 3d) | dispatch-proven machinery (guard/checkout/loop/diagnostic all run end-to-end on the scratch fixture); fix convergence NOT proven — two attempts (60-min timeout; bounded attempt, no verified fix, no verdict recorded). Parked with evidence; see RUNLOG |
+| 3 | Bug-fix | `.github/workflows/muse-bug-fix.yml` | `muse:fix` label / dispatch | C implements · D tests and publishes · gate merges; one attempt per dispatch, held nodes resumed by re-dispatch | built (Wave 3d) | dispatch-proven machinery (guard/checkout/loop/diagnostic all run end-to-end on the scratch fixture); fix convergence NOT proven — two attempts (60-min timeout; bounded attempt, no verified fix, no verdict recorded). Parked with evidence; see RUNLOG |
 | 4 | Feature-request | `.github/workflows/muse-feature-request.yml` | `muse:feature` label / dispatch | C uplifts · H confirms scope | built (Wave 3d) | dispatch-proven (scratch fixture: sub-issues created, uplift comment posted) |
-| 5 | Dependabot-fix | `.github/workflows/muse-dependabot-fix.yml` | failing Dependabot PR | C fixes · D re-runs checks | built (Wave 3d) | static-proven; first dispatch found the GH_REPO guard defect (fixed, PR #31) — re-proof pending that merge |
+| 5 | Dependabot-fix | `.github/workflows/muse-dependabot-fix.yml` | failing Dependabot PR | C fixes · D re-runs checks and pushes; one attempt per dispatch, held nodes resumed by re-dispatch | built (Wave 3d) | static-proven; first dispatch found the GH_REPO guard defect (fixed, PR #31) — re-proof pending that merge |
 | 6 | Docs / Changelog | `.github/workflows/muse-docs-changelog.yml` | `muse:docs` label / release prep | C drafts · D verifies scope | built (Wave 3d) | dispatch-proven (scratch: docs/changelog PR opened) |
 | 7 | Work-Order Emission + Drainer | ultrathink driver markers + review host + Substrate queue (§7) | escalation triggers / summons | D transports · session lane works | live | live-proven (substrate PR #295 + host emission landing) |
 | 8 | Summons Router | review host label path (§7.2d) | `@muse` mention / `muse: wonder` label | D routes · H authorises by role | live | live-proven for the label path; the `@muse` comment summons awaits an App event subscription (recorded limitation) |
@@ -87,7 +87,7 @@ action is report-only and its issues cite the baseline as a proposal.
 
 | # | Action | Code | Trigger | Split | Status | Proof |
 | --- | --- | --- | --- | --- | --- | --- |
-| 30 | CI First Responder | `.github/workflows/ci-first-responder.yml` | `workflow_run` failure | C classifies · D re-runs/records | built (Wave 3b) | dispatch-proven (scratch: diagnosed a real failed run) |
+| 30 | CI First Responder | `.github/workflows/ci-first-responder.yml` | `workflow_run` failure | C classifies · D re-runs once/records | built (Wave 3b) | dispatch-proven (scratch: diagnosed a real failed run) |
 | 31 | Runner & Queue Health | `.github/workflows/runner-queue-health.yml` | hourly | D only | built (Wave 3a) | dispatch-proven (scratch sweep completed) |
 | 32 | Cost & Usage Anomaly | `.github/workflows/cost-usage-anomaly.yml` | weekly | D gathers · C narrates | built (Wave 3d) | dispatch-proven (scratch: anomaly scan completed, issue filed) |
 

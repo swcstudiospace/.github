@@ -8,8 +8,10 @@
 #   Claude — classifies the failure (flake | infra | real | external) and
 #            proposes a diagnosis with evidence lines from the log.
 # Guardrails:
-#   - Exactly ONE re-run, only when class=flake: `gh run rerun --failed`.
-#     Never a loop, never a rerun of any other class.
+#   - At most ONE re-run, only when class=flake: `gh run rerun --failed`.
+#     A run whose own attempt counter is already above 1 is held and
+#     reported, so a workflow_run caller cannot loop.
+#   - A failed comment, label, issue or rerun call fails the job.
 #   - Unclassifiable = report only. No rerun, no session lane.
 #   - The diagnosis comment on a PR carries the marker
 #     <!-- muse-ci-first-responder --> and is updated in place, not spammed.
@@ -76,7 +78,7 @@ jobs:
           MAX_LOG_LINES: ${{ inputs.max-log-lines }}
         run: |
           set -euo pipefail
-          gh run view "$RUN_ID" --json databaseId,name,workflowName,conclusion,status,headBranch,headSha,event,url,createdAt > run-meta.json
+          gh run view "$RUN_ID" --json databaseId,name,workflowName,conclusion,status,headBranch,headSha,event,url,createdAt,attempt > run-meta.json
           gh run view "$RUN_ID" --log-failed > run-log-full.txt || true
           tail -n "$MAX_LOG_LINES" run-log-full.txt > run-log.txt
           wc -l run-log.txt
@@ -112,36 +114,7 @@ jobs:
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
 
-      - name: Validate verdict JSON
-        run: |
-          set -euo pipefail
-          python3 - <<'PYEOF'
-          import json, pathlib, re, sys
-          raw = pathlib.Path("verdict-raw.txt").read_text(encoding="utf-8")
-          match = re.search(r"\{.*\}", raw, re.DOTALL)
-          if not match:
-              print("no JSON object in model output", file=sys.stderr); sys.exit(1)
-          try:
-              verdict = json.loads(match.group(0))
-          except json.JSONDecodeError as exc:
-              print(f"invalid JSON: {exc}", file=sys.stderr); sys.exit(1)
-          for key in ("class", "diagnosis", "evidence_lines", "action"):
-              if key not in verdict:
-                  print(f"missing key {key}", file=sys.stderr); sys.exit(1)
-          if verdict["class"] not in ("flake", "infra", "real", "external"):
-              print("invalid class", file=sys.stderr); sys.exit(1)
-          if verdict["action"] not in ("rerun", "session-lane", "report"):
-              print("invalid action", file=sys.stderr); sys.exit(1)
-          if not isinstance(verdict["evidence_lines"], list):
-              print("evidence_lines must be a list", file=sys.stderr); sys.exit(1)
-          # Deterministic guardrail: rerun is legal only for flake.
-          if verdict["action"] == "rerun" and verdict["class"] != "flake":
-              verdict["action"] = "report"
-              verdict["diagnosis"] += " [det: rerun downgraded to report — rerun is flake-only]"
-          pathlib.Path("verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-          PYEOF
-
-      - name: Apply deterministic disposition
+      - name: Validate the verdict and apply the disposition (deterministic)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -149,53 +122,17 @@ jobs:
           PR_NUMBER: ${{ inputs.pr-number }}
         run: |
           set -euo pipefail
-          python3 - <<'PYEOF'
-          import json, os, pathlib, subprocess
-          def run(cmd):
-              return subprocess.run(cmd, text=True, capture_output=True)
-          verdict = json.loads(pathlib.Path("verdict.json").read_text(encoding="utf-8"))
-          run_id = os.environ["RUN_ID"]; pr_number = int(os.environ["PR_NUMBER"] or 0)
-          marker = "<!-- muse-ci-first-responder -->"
-          evidence = "\n".join(f"- `{line}`" for line in verdict["evidence_lines"])
-          body = f"{marker}\n## CI first responder\n\nClass: **{verdict['class']}** — action: **{verdict['action']}**\n\n{verdict['diagnosis']}\n\nEvidence:\n{evidence}\n"
-          outcome = {"class": verdict["class"], "action": verdict["action"], "rerun_run_id": None}
-          # Post / update the diagnosis comment on the PR when one is known.
-          # The existing comment is found over the REST API (numeric ids,
-          # which the PATCH endpoint needs - gh pr view returns GraphQL
-          # node ids) and matched on the FULL HTML marker, so a user
-          # comment merely mentioning the responder's name is never
-          # edited (review findings, PR #17).
-          if pr_number:
-              repo_slug = os.environ["GITHUB_REPOSITORY"]
-              existing = run(["gh", "api", f"repos/{repo_slug}/issues/{pr_number}/comments",
-                              "--jq", "[.[] | select(.body | contains(\"<!-- muse-ci-first-responder -->\")) | .id] | first // empty"])
-              comment_id = existing.stdout.strip()
-              if comment_id:
-                  run(["gh", "api", "--method", "PATCH", f"repos/{repo_slug}/issues/comments/{comment_id}", "-f", f"body={body}"])
-              else:
-                  run(["gh", "pr", "comment", str(pr_number), "--body", body])
-              outcome["diagnosis_comment"] = "pr"
-          if verdict["action"] == "rerun":
-              result = run(["gh", "run", "rerun", run_id, "--failed"])
-              outcome["rerun_run_id"] = run_id if result.returncode == 0 else None
-              outcome["rerun_returncode"] = result.returncode
-          elif verdict["action"] == "session-lane":
-              run(["gh", "issue", "create", "--label", "muse:session-lane", "--title", f"CI failure (run {run_id}): {verdict['class']}", "--body", body])
-              outcome["diagnosis_comment"] = outcome.get("diagnosis_comment", "session-lane-issue")
-          elif not pr_number:
-              run(["gh", "issue", "create", "--title", f"CI failure report (run {run_id}): {verdict['class']}", "--body", body])
-              outcome["diagnosis_comment"] = "issue"
-          pathlib.Path("result.json").write_text(json.dumps(outcome, indent=2), encoding="utf-8")
-          PYEOF
+          rc=0
+          python3 .org-ci/tools/fix-lanes/first_responder.py || rc=$?
           {
             echo "## CI first responder"
             echo ""
-            cat verdict.json
-            echo ""
-            cat result.json
+            cat verdict.json result.json || true
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload result artifact
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ci-first-responder-result
