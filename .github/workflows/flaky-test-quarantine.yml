@@ -221,6 +221,9 @@ jobs:
           PY
 
       - name: Hand the statistics to the publish job
+        # Also after a later collection step fails: the expiry data is already
+        # written, and the publish job surfaces it.
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flaky-test-quarantine-record
