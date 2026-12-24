@@ -56,8 +56,10 @@ import io
 import json
 import re
 import re._parser as _re_parser
+import shutil
 import sqlite3
 import sys
+import tempfile
 import traceback
 import uuid
 from pathlib import Path
@@ -935,19 +937,34 @@ def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
     return seen, unreadable
 
 
+_LINE_SPLIT = re.compile(rb"\r\n|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e]")
+
+
 def _event_lines(path: Path):
-    """(line number, bytes) of each non-blank line, split on LF only. A line over
-    MAX_FILE_BYTES is skipped without being buffered and yielded as None."""
+    """(line number, bytes) of each non-blank line. Splits on the same
+    boundaries str.splitlines() used before streaming (LF, CRLF, CR, VT,
+    FF, FS/GS/RS, NEL as its UTF-8 bytes) so CR-separated files still count
+    as multiple events; every separator byte is ASCII or the exact UTF-8
+    encoding of U+0085, so none can occur inside a multibyte character. A
+    chunk over MAX_FILE_BYTES (one LF line) is drained without buffering
+    and yielded as None."""
     with path.open("rb") as handle:
         lineno = 0
         while line := handle.readline(MAX_FILE_BYTES + 1):
-            lineno += 1
             if len(line) > MAX_FILE_BYTES:
                 while line and not line.endswith(b"\n"):
                     line = handle.readline(MAX_FILE_BYTES)
+                lineno += 1
                 yield lineno, None
-            elif line.strip():
-                yield lineno, line
+                continue
+            parts = _LINE_SPLIT.split(line)
+            if _LINE_SPLIT.search(line[-2:]) or line.endswith((b"\n", b"\r", b"\x0b", b"\x0c",
+                                                              b"\x1c", b"\x1d", b"\x1e", b"\xc2\x85")):
+                parts.pop()  # trailing separator: splitlines() adds no extra empty line
+            for part in parts:
+                lineno += 1
+                if part.strip():
+                    yield lineno, part
 
 
 def _parse_event(line: bytes | None) -> Any:
@@ -977,7 +994,7 @@ def _event_batches(events_path: Path, tally: dict[str, int]):
     for lineno, line in _event_lines(events_path):
         tally["events"] += 1
         try:
-            batch.append(_parse_event(line))
+            event = _parse_event(line)
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback
@@ -989,7 +1006,16 @@ def _event_batches(events_path: Path, tally: dict[str, int]):
             print(f"::error::{events_path}:{lineno}: invalid event: {exc}")
             tally["errors"] += 1
             continue
-        size += len(line or b"")
+        # Bound the batch BEFORE appending: a near-cap line must not ride
+        # along on a partial batch and exceed MAX_FILE_BYTES (F-3). A
+        # single line is at most the cap (oversized lines yielded None and
+        # raised above), so it always fits an empty batch.
+        line_len = len(line or b"")
+        if batch and (len(batch) >= EVALUATE_BATCH_EVENTS or size + line_len > MAX_FILE_BYTES):
+            yield batch
+            batch, size, yielded = [], 0, True
+        batch.append(event)
+        size += line_len
         if len(batch) >= EVALUATE_BATCH_EVENTS or size >= MAX_FILE_BYTES:
             yield batch
             batch, size, yielded = [], 0, True
@@ -1078,11 +1104,16 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     if unreadable:
         print(f"::warning::{verdicts_path}: {unreadable} unreadable line(s) cannot be used for dedup")
     failed_rules: set[str] = set()
+    failed_batches = 0
     torn = _ends_mid_line(verdicts_path)
-    with verdicts_path.open("a") as out:
-        if torn:
-            # A killed run left a partial verdict: close that line so the next one is not glued onto it.
-            out.write("\n")
+    # Stage this run's verdicts beside the real file and commit only when
+    # every event line parsed (F-5): a corrupt/oversized/non-UTF-8 inbox
+    # must fail closed with no partial verdicts on disk (exit 2, below),
+    # so a corrected rerun is not suppressed by dedup. Rule failures
+    # alone still commit the other rules' verdicts, as before.
+    stage = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=verdicts_path.parent, delete=False)
+    stage_path = Path(stage.name)
+    with stage as out:
         for events in _event_batches(events_path, tally):
             for rule in rules:
                 rule_id = str(rule["data"]["id"])
@@ -1093,6 +1124,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                     # Fail closed: a rule that cannot evaluate must not read as
                     # "no detections". The other rules (and later batches) still
                     # run and write their verdicts; the exit code carries the failure.
+                    failed_batches += 1  # errors= counts failed batches; the ::error:: line prints once per rule
                     if rule_id not in failed_rules:
                         failed_rules.add(rule_id)
                         print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
@@ -1118,11 +1150,21 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                         + "\n"
                     )
                     written += 1
-    errors += tally["errors"] + len(failed_rules)
+    if tally["errors"]:
+        stage_path.unlink(missing_ok=True)
+        written = deduped = 0
+    else:
+        with verdicts_path.open("a") as real, stage_path.open(encoding="utf-8") as staged:
+            if torn:
+                # A killed run left a partial verdict: close that line so the next one is not glued onto it.
+                real.write("\n")
+            shutil.copyfileobj(staged, real)
+        stage_path.unlink(missing_ok=True)
+    errors += tally["errors"] + failed_batches
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={tally['events']}")
     print(f"verdicts_written={written} errors={errors}")
     print(f"verdicts_deduped={deduped}")
-    return 1 if errors else 0
+    return 2 if tally["errors"] else (1 if errors else 0)
 
 
 def emit(report, result):

@@ -128,11 +128,17 @@ ignored — remove it), `provider_order`, `backoff_seconds`,
 `openrouter_probe_output_file`, `openrouter_http_status`, and one
 `<provider>_probe_exit_code` per provider.
 
-Pass the captured call's exit code with every probe output file. Without it, a
-Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call (unless a
-2xx HTTP status is supplied): spawn errors classify `provider-outage` and
-unmatched text `malformed-output`. A `muse usage` capture without an exit code
-counts as a successful preflight. A missing output file is a failed call.
+The `<provider>_probe_exit_code` inputs are deprecated and ignored: the
+composite pins every `*_PROBE_EXIT_CODE` env var to `""` at step level (which
+beats job-level env / `$GITHUB_ENV`), so a caller-supplied exit code can never
+forge a success for a failed capture — the trust boundary is the composite,
+not the caller. Prove success with a 2xx `*_http_status` instead. Without one,
+a Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call: spawn
+errors classify `provider-outage` and unmatched text `malformed-output`. A
+`muse usage` capture without an exit code counts as a successful preflight. A
+missing output file is a failed call. (Direct script use of
+`select_provider.py` may still set a numeric exit code; a non-numeric one
+fails closed to these defaults instead of raising.)
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order

@@ -686,8 +686,22 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assert_outage("claude", muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
                            claude_probe_output_file=self.TRAP)
 
-    def test_exit_code_input_reaches_the_classifier(self):
-        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="127")
+    def test_caller_exit_code_input_is_pinned_and_cannot_forge_success(self):
+        # F-1: the composite pins *_PROBE_EXIT_CODE to "", so a forged 0
+        # cannot turn spawn/quota trap text into a successful response.
+        self.assert_outage("claude", muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
+                           claude_probe_output_file=self.TRAP, claude_probe_exit_code="0")
+
+    def test_non_numeric_exit_code_fails_closed_instead_of_crashing(self):
+        # F-2: direct script use with garbage exit codes classifies as a
+        # failed call (provider-outage on trap text), never a ValueError.
+        for raw in ("abc", "1.0", " 1 "):
+            with self.subTest(raw=raw):
+                p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                                   "CLAUDE_PROBE_OUTPUT_FILE": self.TRAP,
+                                   "CLAUDE_PROBE_EXIT_CODE": raw})
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertEqual(d["reason"], "failed-provider-outage")
 
     def test_missing_capture_file_is_not_a_success(self):
         self.assert_outage("muse", muse_usage_output_file=str(FIX / "does-not-exist.txt"))
@@ -756,6 +770,16 @@ class CompositeWiringTests(unittest.TestCase):
         m = re.search(pattern, self.yml)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "${{ steps.select.outputs.provider_order }}")
+
+    def test_composite_pins_probe_exit_codes_to_empty(self):
+        # F-1: no *_probe_exit_code input is wired into the step env.
+        for var, source in (("MUSE_PROBE_EXIT_CODE", "muse_probe_exit_code"),
+                            ("CLAUDE_PROBE_EXIT_CODE", "claude_probe_exit_code"),
+                            ("DEEPSEEK_PROBE_EXIT_CODE", "deepseek_probe_exit_code"),
+                            ("QWEN_PROBE_EXIT_CODE", "qwen_probe_exit_code"),
+                            ("OPENROUTER_PROBE_EXIT_CODE", "openrouter_probe_exit_code")):
+            self.assertIn(f'{var}: ""', self.yml)
+            self.assertNotIn(f"${{{{ inputs.{source} }}}}", self.yml)
 
     def test_composite_wires_actor_to_github_actor_only(self):
         m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)
