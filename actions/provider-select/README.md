@@ -132,7 +132,8 @@ Pass the captured call's exit code with every probe output file. Without it, a
 Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call (unless a
 2xx HTTP status is supplied): spawn errors classify `provider-outage` and
 unmatched text `malformed-output`. A `muse usage` capture without an exit code
-counts as a successful preflight. A missing output file is a failed call.
+counts as a successful preflight. A missing or unreadable output file, or an
+exit code that is not an integer, is a failed call.
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order

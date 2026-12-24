@@ -692,6 +692,12 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
     def test_missing_capture_file_is_not_a_success(self):
         self.assert_outage("muse", muse_usage_output_file=str(FIX / "does-not-exist.txt"))
 
+    def test_non_integer_exit_code_is_a_failed_call(self):
+        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="1.0")
+
+    def test_unreadable_capture_file_is_not_a_success(self):
+        self.assert_outage("muse", muse_usage_output_file=str(FIX))  # a directory
+
     def test_classify_cli_accepts_every_provider(self):
         for provider in ("muse", "claude", "deepseek", "qwen", "openrouter"):
             with self.subTest(provider=provider):

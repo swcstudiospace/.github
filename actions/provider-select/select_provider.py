@@ -108,9 +108,12 @@ def probe(provider, cfg):
     http = int(http) if http else None
     path = cfg.get(file_key)
     if path:
-        captured = Path(path).exists()
-        text = Path(path).read_text(encoding="utf-8", errors="replace") if captured else ""
-        exit_code = _file_exit(cfg, provider, http) if captured else 1  # nothing captured is never a success
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:  # missing or unreadable: nothing captured is never a success
+            text, exit_code = "", 1
+        else:
+            exit_code = _file_exit(cfg, provider, http)
         return classify(provider, text, exit_code=exit_code, http_status=http)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
@@ -142,7 +145,10 @@ def _file_exit(cfg, provider, http):
     """
     raw = cfg.get(f"{provider}_probe_exit_code", "")
     if raw not in ("", None):
-        return int(raw)
+        try:
+            return int(raw)
+        except ValueError:  # not an exit code, so no evidence of success
+            return 1
     return 0 if provider == "muse" or (http is not None and 200 <= http < 300) else 1
 
 

@@ -942,7 +942,8 @@ def _event_lines(path: Path):
         lineno = 0
         while line := handle.readline(MAX_FILE_BYTES + 1):
             lineno += 1
-            if len(line) > MAX_FILE_BYTES:
+            # The cap is on the line itself: its LF does not count.
+            if len(line) > MAX_FILE_BYTES and not line.endswith(b"\n"):
                 while line and not line.endswith(b"\n"):
                     line = handle.readline(MAX_FILE_BYTES)
                 yield lineno, None
@@ -985,7 +986,7 @@ def _event_batches(events_path: Path, tally: dict[str, int]):
             print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
             tally["errors"] += 1
             continue
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:  # RecursionError: nested too deeply
             print(f"::error::{events_path}:{lineno}: invalid event: {exc}")
             tally["errors"] += 1
             continue

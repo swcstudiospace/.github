@@ -622,6 +622,21 @@ class EvaluateTests(PipelineCase):
         numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
         self.assertEqual(numbers, list(range(400)))
 
+    def test_line_cap_does_not_count_the_newline(self):
+        self.events.write_bytes(b"12345678\n123456789\n12345678")
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
+            lines = list(P._event_lines(self.events))
+        self.assertEqual(lines, [(1, b"12345678\n"), (2, None), (3, b"12345678")])
+
+    def test_too_deeply_nested_line_does_not_stop_the_run(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text("[" * 100_000 + "]" * 100_000 + '\n{"hit": true}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:1: invalid event: ", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+
     def test_partial_verdict_from_a_killed_run_does_not_swallow_the_next_one(self):
         bound = self.rule("bound")
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
