@@ -59,6 +59,9 @@ jobs:
       - name: Workflow hardening guard tests
         run: python3 -m unittest discover -s tools/policy-checks/tests
 
+      - name: Fix-lane and first-responder tests
+        run: python3 -m unittest discover -s tools/fix-lanes/tests
+
       - name: setup-core tests
         run: python3 -m unittest discover -s actions/setup-core/tests
 
