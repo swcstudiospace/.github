@@ -21,6 +21,8 @@
 #   test-report artifact; when `test-report-artifact` is given, the
 #   latest artifacts in the window are parsed and per-test flake rates
 #   (fail in some runs, pass in others, same test id) are computed.
+#   Artifacts from fork runs are ignored: a fork controls their test names
+#   and outcomes.
 #
 # Guardrails:
 #   - Never silent: every quarantine gets an issue and an expiry date.
@@ -119,7 +121,7 @@ jobs:
           if [ -n "$TEST_REPORT_ARTIFACT" ]; then
             since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
             gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${TEST_REPORT_ARTIFACT}&per_page=100" \
-              --jq ".artifacts[] | select(.expired == false and .created_at >= \"${since}\") | .id" > artifact-ids.txt
+              --jq ".artifacts[] | select(.expired == false and .created_at >= \"${since}\" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .id" > artifact-ids.txt
             while IFS= read -r aid; do
               [ -n "$aid" ] || continue
               gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
