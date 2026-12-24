@@ -37,6 +37,14 @@ class ValidateTests(unittest.TestCase):
     def test_only_flakes_rerun(self):
         self.assertEqual(F.validate(raw("real"), 1)["action"], "report")
 
+    def test_braces_in_surrounding_prose_do_not_hide_the_verdict(self):
+        noisy = 'saw {x} and {"a": 1}\n' + raw() + "\nthen ${y}"
+        self.assertEqual(F.validate(noisy, 1)["class"], "flake")
+
+    def test_two_verdict_objects_are_refused(self):
+        with self.assertRaises(ValueError):
+            F.validate(raw() + raw("real", "report"), 1)
+
 
 class DisposeTests(unittest.TestCase):
     def dispose(self, verdict, gh, pr_number=0):
@@ -53,6 +61,27 @@ class DisposeTests(unittest.TestCase):
         outcome, failures = self.dispose(F.validate(raw("real", "session-lane"), 1), gh)
         self.assertEqual(len(failures), 1)
         self.assertNotIn("diagnosis_comment", outcome)
+
+    def test_a_failed_comment_lookup_does_not_post_a_duplicate(self):
+        gh = FakeGh(failing=[["api", "--paginate"]])
+        outcome, failures = self.dispose(F.validate(raw("real", "report"), 1), gh, pr_number=3)
+        self.assertEqual(gh.calls, [["api", "--paginate"]])
+        self.assertEqual(len(failures), 1)
+        self.assertNotIn("diagnosis_comment", outcome)
+
+    def test_evidence_cannot_break_out_of_its_line_or_forge_the_marker(self):
+        bodies = []
+
+        def gh(argv):
+            if argv[1:3] == ["pr", "comment"]:
+                bodies.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        verdict = F.validate(raw("real", "report"), 1)
+        verdict["evidence_lines"] = ["a`\n" + F.MARKER]
+        self.dispose(verdict, gh, pr_number=3)
+        self.assertEqual(bodies[0].count(F.MARKER), 1)
+        self.assertIn("- `a' &lt;!-- muse-ci-first-responder -->`", bodies[0])
 
     def test_a_failed_pr_comment_is_reported(self):
         gh = FakeGh(failing=[["pr", "comment"]])

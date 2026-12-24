@@ -37,6 +37,11 @@ escalate to the session lane; adoption follows activity. "Split" =
 | 7 | Work-Order Emission + Drainer | ultrathink driver markers + review host + Substrate queue (§7) | escalation triggers / summons | D transports · session lane works | live | live-proven (substrate PR #295 + host emission landing) |
 | 8 | Summons Router | review host label path (§7.2d) | `@muse` mention / `muse: wonder` label | D routes · H authorises by role | live | live-proven for the label path; the `@muse` comment summons awaits an App event subscription (recorded limitation) |
 
+Fix lanes (3, 5) and the Muse credential: it is installed only for the model
+step, and Dependabot-fix captures the initial failure in a job with no secret.
+Residual: repository code the model runs shares the job with the credential,
+and so can anything the setup command left running or changed on that runner.
+
 ## Security
 
 | # | Action | Code | Trigger | Split | Status | Proof |

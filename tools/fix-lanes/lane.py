@@ -11,6 +11,10 @@ The subcommands split by trust. `claim` and `publish` run in jobs that hold a
 write token and never run repository code. `prompt` and `export` run in the
 model job, which holds none; everything it hands over is re-checked by `apply`
 (test job and publish job) against the SHA recorded before the model ran.
+
+The model job installs the Muse credential only for the model step. Residual:
+repository code the model runs there can read it, as can anything the setup
+command left running or changed on that runner.
 """
 from __future__ import annotations
 
@@ -37,7 +41,9 @@ TAIL_CHARS = 6000
 MANIFEST_GLOBS = ["*.json", "*.toml", "*.yaml", "*.yml", "*.lock", "*.txt", "*.mod", "*.sum"]
 CI_PATHS = (".github/workflows/", ".github/actions/")
 SPEC = re.compile(r"(?P<op>[~^><=]*)\s*v?(?P<ver>\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
-KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)[\"']?\s*[:=@]")
+# The dependency a manifest line names: `name: v`, `name = v`, `name@v`, a requirement
+# (`name[extra]>=v`) or a space-separated entry (`module v1.2.3`, `name "^v"`).
+KEY = re.compile(r"[\"']?([@A-Za-z0-9_.\-/]+)(?:\[[^\]]*\])?[\"']?(?:\s*[:=@<>~!^]|\s+[\"']?[~^><=]*\s*v?\d+\.\d)")
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -102,7 +108,8 @@ def load_node(run: Runner, repo: str, number: int, kind: str) -> Node | None:
     """The newest record of this kind written by the workflow token, or None."""
     listed = checked(run, ["gh", "api", "--paginate", f"repos/{repo}/issues/{number}/comments", "--jq",
                            f'.[] | select(.user.login == "{NODE_AUTHOR}") | .body | @json'])
-    nodes = [parse(json.loads(line)) for line in listed.splitlines() if line]
+    # Split on "\n" only: jq leaves U+2028 and friends raw inside the encoded body.
+    nodes = [parse(json.loads(line)) for line in listed.split("\n") if line]
     return next((n for n in reversed(nodes) if n and n.kind == kind and n.number == number), None)
 
 
@@ -265,13 +272,13 @@ def _pairs(body: str) -> tuple[str, list[tuple[str, str]]]:
 
 def version_violations(proposal: str, fix: str) -> list[str]:
     """Versions the fix adds that neither the base nor Dependabot's proposal holds for that dependency."""
-    allowed_versions: set[str] = set()
+    allowed_specs: set[str] = set()
     allowed_pairs: set[tuple[str, str]] = set()
     for sign in "+-":
         for body in _diff_lines(proposal, sign):
             key, found = _pairs(body)
             for op, version in found:
-                allowed_versions.add(version)
+                allowed_specs.add(op + version)
                 allowed_pairs.add((key, op + version))
     bad: set[str] = set()
     for body in _diff_lines(fix, "+"):
@@ -279,10 +286,11 @@ def version_violations(proposal: str, fix: str) -> list[str]:
         for op, version in found:
             # A keyed line is bound to its dependency, so a version allowed for
             # one package cannot move to another; keyless lines use the set.
+            # Either way the operator counts: a proposed pin is not a range.
             if key and (key, op + version) not in allowed_pairs:
                 bad.add(f"{key} {op}{version}")
-            elif not key and version not in allowed_versions:
-                bad.add(version)
+            elif not key and op + version not in allowed_specs:
+                bad.add(op + version)
     return sorted(bad)
 
 
@@ -392,9 +400,12 @@ def publish(run: Runner, repo: Path, slug: str, node: Node, attempt: Attempt, en
 
     evidence = f"deterministic tests passed; commit {node.commit}"
     if node.kind == BUG_FIX:
-        listed = run(["gh", "pr", "list", "--repo", slug, "--head", attempt.branch, "--state", "open",
-                      "--json", "url", "--jq", ".[0].url // empty"])
-        url = listed.stdout.strip() if listed.returncode == 0 else ""
+        listed = run(["gh", "pr", "list", "--repo", slug, "--head", attempt.branch, "--state", "all",
+                      "--json", "url,state,headRefOid"])
+        prs = json.loads(listed.stdout or "[]") if listed.returncode == 0 else []
+        # A run cut off after opening its PR may resume after that PR merged.
+        url = next((pr["url"] for pr in prs if pr["state"] == "OPEN"
+                    or (pr["state"] == "MERGED" and pr["headRefOid"] == node.commit)), "")
         if not url:
             body = (f"Closes #{node.number}\n\nVerified by a deterministic test run in the runner.\n\n{summary}\n\n"
                     "This PR goes through the ordinary Review gate. Bug-fix never merges its own PR.\n")
@@ -438,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                       confirmed=env.get("MAINTAINER_CONFIRMED") == "true", run_url=run_url, context=args.context))
     elif args.command == "prompt":
         # A recorded tail wins; a first Dependabot attempt uses the fresh failing run.
-        tail = tail_of(args.context / "tail.txt") or tail_of(Path("initial-test.log"))
+        tail = tail_of(args.context / "tail.txt") or tail_of(Path("initial/initial-test.log"))
         sys.stdout.write(build_prompt(args.kind, args.context, env["TEST_COMMAND"], tail))
     elif args.command == "export":
         changed = export(run, args.repo, env["START_SHA"], Path("verdict-raw.txt"), args.work)

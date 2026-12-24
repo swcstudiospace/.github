@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location(
@@ -25,8 +24,9 @@ def done(argv, out="", rc=0, err=""):
 class FakeGitHub:
     """Serves `gh` from canned data and keeps posted comments; `git` runs for real."""
 
-    def __init__(self, api=None, pr_create_fails=False):
+    def __init__(self, api=None, pr_create_fails=False, prs=()):
         self.api = api or {}
+        self.prs = list(prs)
         self.pr_create_fails = pr_create_fails
         self.comments = []
 
@@ -34,7 +34,7 @@ class FakeGitHub:
         if argv[0] != "gh":
             return L.run_command(argv, stdin=stdin, env=env)
         if argv[1:3] == ["api", "--paginate"]:
-            return done(argv, "".join(json.dumps(body) + "\n" for body in self.comments))
+            return done(argv, "".join(json.dumps(body, ensure_ascii=False) + "\n" for body in self.comments))
         if argv[1] == "api" and "--input" in argv:
             self.comments.append(json.loads(stdin)["body"])
             return done(argv)
@@ -42,6 +42,8 @@ class FakeGitHub:
             if argv[2] in self.api:
                 return done(argv, json.dumps(self.api[argv[2]]))
             return done(argv, rc=1, err="gh: Not Found (HTTP 404)")
+        if argv[1:3] == ["pr", "list"]:
+            return done(argv, json.dumps(self.prs))
         if argv[1:3] == ["pr", "create"]:
             return done(argv, "https://github.com/o/r/pull/8\n", rc=int(self.pr_create_fails))
         return done(argv)
@@ -85,6 +87,12 @@ class ClaimTests(unittest.TestCase):
 
 
 class NodeTests(unittest.TestCase):
+    def test_a_line_separator_in_a_comment_does_not_break_loading(self):
+        node = L.Node(L.BUG_FIX, 1, "held", 1, "a")
+        gh = FakeGitHub()
+        gh.comments = [L.render(node, "log\u2028tail")]
+        self.assertEqual(L.load_node(gh, "o/r", 1, L.BUG_FIX), node)
+
     def test_record_survives_a_comment_terminator_in_the_tail(self):
         node = L.Node(L.BUG_FIX, 1, "held", 1, "a", tail="x --> y")
         self.assertEqual(L.parse(L.render(node)), node)
@@ -178,6 +186,15 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(node.state, "held")
         self.assertEqual(node.commit, self.git("rev-parse", "muse/fix-7", cwd=self.origin))
 
+    def test_a_resumed_commit_whose_pr_already_merged_lands(self):
+        gh = FakeGitHub(pr_create_fails=True,
+                        prs=[{"url": "https://github.com/o/r/pull/6", "state": "MERGED", "headRefOid": self.start}])
+        attempt = L.Attempt(mode="publish", branch="muse/fix-7", base="main", attempt_result="skipped", green=False,
+                            tested_sha256="", work=self.root / "none", test_log=self.root / "none.log")
+        node = L.Node(L.BUG_FIX, 7, "active", 1, self.start, commit=self.start)
+        self.assertTrue(L.publish(gh, self.work, "o/r", node, attempt, dict(os.environ)))
+        self.assertIn("pull/6", L.parse(gh.comments[-1]).evidence)
+
     def test_model_commit_is_refused(self):
         self.write(self.work, "fix.py", "x = 1\n")
         self.git("add", "-A")
@@ -194,6 +211,13 @@ class VersionTests(unittest.TestCase):
 
     def test_widened_range_is_refused(self):
         self.assertEqual(L.version_violations(self.PROPOSAL, '+  "left-pad": "^2.0.0"\n'), ["left-pad ^2.0.0"])
+
+    def test_a_requirement_line_cannot_add_a_dependency(self):
+        proposal = "-requests==2.30.0\n+requests==2.31.0\n"
+        for added, refused in (("evil>=2.30.0", "evil >=2.30.0"), ("evil[x] ~= 2.31.0", "evil ~=2.31.0"),
+                               ("example.com/evil v2.31.0", "example.com/evil 2.31.0")):
+            with self.subTest(added):
+                self.assertEqual(L.version_violations(proposal, f"+{added}\n"), [refused])
 
     def test_version_cannot_move_to_another_dependency(self):
         self.assertEqual(L.version_violations(self.PROPOSAL, '+  "other": "2.0.0"\n'), ["other 2.0.0"])

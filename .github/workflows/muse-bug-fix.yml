@@ -9,6 +9,11 @@
 # State: one dispatch is one attempt on a persisted node (marker comments on
 #   the issue): active -> gated -> landed, or held. Dispatch again to resume
 #   a held node with the last failure output (tools/fix-lanes/lane.py).
+# Credential: Muse and MUSE_AUTH_JSON are installed only right before the
+#   model step, after setup and the discard, and the file is removed right
+#   after it. Residual: repository code the model runs shares the job with
+#   that credential, and so can anything setup left on the runner (a
+#   background process, a changed PATH or environment).
 # Guardrails: the `muse:fix` label IS the authorisation. A dispatch
 #   without the label requires maintainer-confirmed=true, else the run
 #   refuses. If the bug is not reproduced, no files change or tests fail,
@@ -140,14 +145,6 @@ jobs:
           name: muse-bug-fix-context-${{ inputs.issue-number }}
           path: context
 
-      - name: Install Muse binary
-        uses: ./.org-ci/actions/install-muse-cli
-
-      - name: Install Muse credentials
-        uses: ./.org-ci/actions/muse-auth
-        with:
-          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
-
       - name: Run setup command
         if: ${{ inputs.setup-command != '' }}
         working-directory: work
@@ -156,6 +153,22 @@ jobs:
         run: |
           set -euo pipefail
           bash -c "$SETUP_COMMAND"
+
+      # The patch is the model's change only, not what setup or tests rewrote.
+      - name: Discard changes made before the model runs
+        run: |
+          set -euo pipefail
+          git -C work reset -q --hard
+          git -C work clean -qfd
+
+      # No step after this one may run repository code until the file is removed.
+      - name: Install Muse binary
+        uses: ./.org-ci/actions/install-muse-cli
+
+      - name: Install Muse credentials
+        uses: ./.org-ci/actions/muse-auth
+        with:
+          muse-auth-json: ${{ secrets.MUSE_AUTH_JSON }}
 
       - name: Muse proposes a fix
         env:
@@ -166,6 +179,11 @@ jobs:
           python3 .org-ci/tools/fix-lanes/lane.py prompt --kind bug-fix > prompt.txt
           (cd work && muse exec --model "$MODEL" "$(cat ../prompt.txt)" > ../verdict-raw.txt) \
             || echo "::warning::muse exec exited non-zero"
+
+      # Nothing after the model needs the credential.
+      - name: Remove Muse credentials
+        if: always()
+        run: rm -f "$HOME/.config/muse/auth.json"
 
       - name: Export the change as a patch
         id: export
