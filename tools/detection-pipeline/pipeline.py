@@ -1011,19 +1011,13 @@ def _event_lines(path: Path):
             # CRLF) so a separator split across blocks is one boundary.
             for suffix in (b"\xe2\x80", b"\xc2", b"\xe2"):
                 if tail.endswith(suffix):
-                    # F-47: suffix precedes a held CR in stream order,
-                    # so prepend it instead of overwriting the CR.
-                    pending = suffix + pending
+                    pending = suffix
                     tail = tail[:-len(suffix)]
                     break
             add(tail)
             yield from ready
     ready = []
-    if pending.endswith(b"\r"):
-        # F-47: pending is b"\r" or suffix+CR; the suffix is segment
-        # content and the CR terminates it.
-        if pending[:-1]:
-            add(pending[:-1])
+    if pending == b"\r":
         finish()
     else:
         if pending:
