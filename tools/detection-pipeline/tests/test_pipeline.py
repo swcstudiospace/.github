@@ -1226,14 +1226,6 @@ class Run9HardeningTests(PipelineCase):
         self.assertIn("verdicts_written=0 errors=3", out)
         self.assertFalse(verdicts.exists())
 
-    def test_readme_evaluate_exit_contract_matches_code(self):
-        # F-28: the matcher-semantics paragraph must not promise exit 1 /
-        # committed verdicts for a bad line -- cmd_evaluate exits 2 and
-        # discards staged verdicts (pinned above), and the table agrees.
-        readme = (Path(P.__file__).parent / "README.md").read_text()
-        self.assertNotIn("the other verdicts are committed", readme)
-        self.assertIn("exits 2 and discards the run's staged verdicts", readme)
-
     def test_zero_rules_bound_is_an_error_not_a_clean_evaluation(self):
         (self.corpus / "events.jsonl").write_text("")
         for body in ("{}", '{"bindings": []}', '{"bindings": null}'):

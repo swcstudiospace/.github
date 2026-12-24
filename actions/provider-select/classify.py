@@ -176,7 +176,6 @@ def main():
     ap.add_argument("--output-text", default="")
     a = ap.parse_args()
     text = a.output_text
-    exit_code = a.exit_code
     if a.output_file:
         # F-8: a missing/unreadable/directory capture is a failed call,
         # classified (spawn-shaped OSError text -> provider-outage),
@@ -186,11 +185,7 @@ def main():
                 text = fh.read()
         except OSError as exc:
             text = f"probe failed: {exc}"
-            # F-30: nothing was captured, so a caller-supplied/default 0
-            # must never read as success (cf. select_provider._file_exit
-            # forcing 1 when not captured) -- force a failed call.
-            exit_code = exit_code or 1
-    print(json.dumps(classify(a.provider, text, exit_code, a.http_status), indent=2))
+    print(json.dumps(classify(a.provider, text, a.exit_code, a.http_status), indent=2))
     return 0
 
 

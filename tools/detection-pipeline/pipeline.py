@@ -1160,9 +1160,9 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     torn = _ends_mid_line(verdicts_path)
     # Stage this run's verdicts beside the real file and commit them
     # after the run completes (F-11): a crash mid-run leaves no partial
-    # verdicts on disk, and any bad event line discards the staged
-    # verdicts below (F-5: fail-closed, exit 2), so a corrected rerun
-    # re-verdicts every event.
+    # verdicts on disk, and valid events commit even when another line
+    # is malformed (that line produced no verdict, so a corrected
+    # rerun is not dedup-suppressed for it).
     stage = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=verdicts_path.parent, delete=False)
     stage_path = Path(stage.name)
     try:

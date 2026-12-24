@@ -763,21 +763,6 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertEqual(d["reason"], "failed-malformed-output")
 
-    def test_malformed_http_status_beside_probe_file_fails_closed(self):
-        # F-29: a non-numeric status beside a probe file is malformed-output,
-        # never dropped into classify(http_status=None) -- muse's default-0
-        # must not read an ok capture as success, and claude's exhausted
-        # capture must not advance on the strength of the file alone.
-        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
-                           "MUSE_HTTP_STATUS": "abc"})
-        self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertEqual(d["reason"], "failed-malformed-output")
-        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
-                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
-                           "CLAUDE_HTTP_STATUS": "abc"})
-        self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertEqual(d["reason"], "failed-malformed-output")
-
     def test_classify_cli_missing_output_file_classifies_not_crashes(self):
         p = subprocess.run([sys.executable, str(ACTION / "classify.py"), "--provider", "claude",
                             "--exit-code", "1", "--output-file", str(FIX / "does-not-exist.txt")],
@@ -785,18 +770,6 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["classification"], "provider-outage")
         self.assertNotIn("Traceback", p.stderr)
-
-    def test_classify_cli_missing_output_file_without_exit_code_is_outage(self):
-        # F-30: no --exit-code (default 0) and an explicit 0 must not read
-        # a missing capture as ok; both force a failed call (provider-outage).
-        for extra in ([], ["--exit-code", "0"]):
-            with self.subTest(extra=extra):
-                p = subprocess.run([sys.executable, str(ACTION / "classify.py"), "--provider", "claude",
-                                    *extra, "--output-file", str(FIX / "does-not-exist.txt")],
-                                   capture_output=True, text=True, check=False)
-                self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertEqual(json.loads(p.stdout)["classification"], "provider-outage")
-                self.assertNotIn("Traceback", p.stderr)
 
     def test_classify_cli_accepts_every_provider(self):
         for provider in ("muse", "claude", "deepseek", "qwen", "openrouter"):

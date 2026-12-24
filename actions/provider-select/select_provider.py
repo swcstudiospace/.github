@@ -111,14 +111,6 @@ def probe(provider, cfg):
     except (TypeError, ValueError):
         http = None  # same non-numeric guard classify() applies (F-11)
         http_invalid = raw_http not in ("", None)
-    if http_invalid:
-        # F-14/F-20/F-29: a malformed status must fail closed
-        # (malformed-output) for every provider -- whether it is the sole
-        # probe signal (not "no probe supplied" or qwen's no-preflight
-        # tentative selection) or sits beside a probe file (not dropped
-        # into classify(http_status=None), where muse's default-0 or an
-        # unmatched capture could still read as success/other classes).
-        return classify(provider, f"malformed http status: {raw_http!r}", exit_code=1)
     path = cfg.get(file_key)
     if path:
         # F-8: a capture that vanished, is a directory, or is unreadable
@@ -130,6 +122,12 @@ def probe(provider, cfg):
             text, captured = "", False
         exit_code = _file_exit(cfg, provider, http) if captured else 1  # nothing captured is never a success
         return classify(provider, text, exit_code=exit_code, http_status=http)
+    if http_invalid:
+        # F-14/F-20: a malformed status that is the sole probe signal must
+        # fail closed (malformed-output) for every provider, not read as
+        # "no probe supplied" (claude/deepseek/openrouter) or qwen's
+        # no-preflight tentative selection.
+        return classify(provider, f"malformed http status: {raw_http!r}", exit_code=1)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
         try:
