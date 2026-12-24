@@ -46,9 +46,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from classify import classify
+from classify import PROVIDERS, classify
 
-DEFAULT_ORDER = "muse,claude,deepseek,qwen,openrouter"
+DEFAULT_ORDER = ",".join(PROVIDERS)
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "claude": "claude-haiku-5-5",
                   "deepseek": "deepseek-v4-flash-vision-exp", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
@@ -108,8 +108,10 @@ def probe(provider, cfg):
     http = int(http) if http else None
     path = cfg.get(file_key)
     if path:
-        text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else ""
-        return classify(provider, text, exit_code=_file_exit(cfg, provider, text), http_status=http)
+        captured = Path(path).exists()
+        text = Path(path).read_text(encoding="utf-8", errors="replace") if captured else ""
+        exit_code = _file_exit(cfg, provider, http) if captured else 1  # nothing captured is never a success
+        return classify(provider, text, exit_code=exit_code, http_status=http)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
         try:
@@ -130,11 +132,18 @@ def probe(provider, cfg):
             "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
 
 
-def _file_exit(cfg, provider, text):
+def _file_exit(cfg, provider, http):
+    """Exit code of the call behind an injected probe file.
+
+    Without one, a captured provider invocation counts as failed, so a local
+    launch failure is never read as a provider response. A 2xx status proves
+    success, and the `muse usage` preflight keeps 0 (its normal output matches
+    no pattern).
+    """
     raw = cfg.get(f"{provider}_probe_exit_code", "")
     if raw not in ("", None):
         return int(raw)
-    return 0
+    return 0 if provider == "muse" or (http is not None and 200 <= http < 300) else 1
 
 
 def check_admin(cfg):
