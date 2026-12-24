@@ -136,9 +136,13 @@ not the caller. Prove success with a 2xx `*_http_status` instead. Without one,
 a Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call: spawn
 errors classify `provider-outage` and unmatched text `malformed-output`. A
 `muse usage` capture without an exit code counts as a successful preflight. A
-missing output file is a failed call. (Direct script use of
-`select_provider.py` may still set a numeric exit code; a non-numeric one
-fails closed to these defaults instead of raising.)
+missing or unreadable capture file (deleted after the check, a directory,
+permission denied) is a failed call, classified — never a crash. (Direct
+script use of `select_provider.py` may still set a numeric exit code; a
+non-numeric one fails closed to these defaults instead of raising. Direct
+invocation is outside the composite trust boundary above: the step-env pin
+does not protect it, so any other caller must pin `*_PROBE_EXIT_CODE` /
+status env vars itself or keep them out of untrusted reach.)
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order

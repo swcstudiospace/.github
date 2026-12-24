@@ -24,6 +24,10 @@ non-zero exit classifies as provider-outage.
 
 No secret handling: evidence excerpts are truncated to 200 chars and this
 script only ever reads text the caller passes in (probe output files).
+
+The text patterns and HTTP map are provider-agnostic: every provider in
+PROVIDERS (muse, claude, deepseek, qwen, openrouter) classifies through
+the same rules, so a new provider's patterns cannot silently fall through.
 """
 import argparse
 import json
@@ -173,8 +177,14 @@ def main():
     a = ap.parse_args()
     text = a.output_text
     if a.output_file:
-        with open(a.output_file, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+        # F-8: a missing/unreadable/directory capture is a failed call,
+        # classified (spawn-shaped OSError text -> provider-outage),
+        # never a traceback crash.
+        try:
+            with open(a.output_file, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as exc:
+            text = f"probe failed: {exc}"
     print(json.dumps(classify(a.provider, text, a.exit_code, a.http_status), indent=2))
     return 0
 

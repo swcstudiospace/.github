@@ -938,6 +938,11 @@ def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
 
 
 _LINE_SPLIT = re.compile(rb"\r\n|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e]")
+# F-9: the trailing-separator test must anchor at the very end of the
+# chunk; searching the last two bytes also matched a separator in the
+# penultimate position (e.g. a CR-only file ending "...\rX" at EOF),
+# which popped and lost the final event.
+_LINE_SPLIT_END = re.compile(rb"(?:\r\n|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e])\Z")
 
 
 def _event_lines(path: Path):
@@ -958,8 +963,7 @@ def _event_lines(path: Path):
                 yield lineno, None
                 continue
             parts = _LINE_SPLIT.split(line)
-            if _LINE_SPLIT.search(line[-2:]) or line.endswith((b"\n", b"\r", b"\x0b", b"\x0c",
-                                                              b"\x1c", b"\x1d", b"\x1e", b"\xc2\x85")):
+            if _LINE_SPLIT_END.search(line):
                 parts.pop()  # trailing separator: splitlines() adds no extra empty line
             for part in parts:
                 lineno += 1
@@ -975,12 +979,17 @@ def _parse_event(line: bytes | None) -> Any:
         text = line.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"not UTF-8: {exc}") from exc
-    parsed = json.loads(text)
-    _columns([parsed], set())
-    if isinstance(parsed, dict):
-        for value in parsed.values():
-            if isinstance(value, str):
-                value.encode("utf-8")
+    # F-12: a deeply nested event raises RecursionError from json.loads
+    # (and can from _columns); that is an invalid event, never a crash.
+    try:
+        parsed = json.loads(text)
+        _columns([parsed], set())
+        if isinstance(parsed, dict):
+            for value in parsed.values():
+                if isinstance(value, str):
+                    value.encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError(f"excessively nested event: {exc}") from exc
     return parsed
 
 
@@ -1002,7 +1011,7 @@ def _event_batches(events_path: Path, tally: dict[str, int]):
             print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
             tally["errors"] += 1
             continue
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             print(f"::error::{events_path}:{lineno}: invalid event: {exc}")
             tally["errors"] += 1
             continue
@@ -1106,65 +1115,73 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     failed_rules: set[str] = set()
     failed_batches = 0
     torn = _ends_mid_line(verdicts_path)
-    # Stage this run's verdicts beside the real file and commit only when
-    # every event line parsed (F-5): a corrupt/oversized/non-UTF-8 inbox
-    # must fail closed with no partial verdicts on disk (exit 2, below),
-    # so a corrected rerun is not suppressed by dedup. Rule failures
-    # alone still commit the other rules' verdicts, as before.
+    # Stage this run's verdicts beside the real file and commit them
+    # after the run completes (F-11): a crash mid-run leaves no partial
+    # verdicts on disk, and valid events commit even when another line
+    # is malformed (that line produced no verdict, so a corrected
+    # rerun is not dedup-suppressed for it).
     stage = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=verdicts_path.parent, delete=False)
     stage_path = Path(stage.name)
-    with stage as out:
-        for events in _event_batches(events_path, tally):
-            for rule in rules:
-                rule_id = str(rule["data"]["id"])
-                entry = bound[rule_id]
-                try:
-                    hits = matched_indices(rule["data"], events)
-                except Exception as exc:
-                    # Fail closed: a rule that cannot evaluate must not read as
-                    # "no detections". The other rules (and later batches) still
-                    # run and write their verdicts; the exit code carries the failure.
-                    failed_batches += 1  # errors= counts failed batches; the ::error:: line prints once per rule
-                    if rule_id not in failed_rules:
-                        failed_rules.add(rule_id)
-                        print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
-                    continue
-                for index in sorted(hits):
-                    event = events[index]
-                    key = verdict_key(rule_id, event)
-                    if key in seen:
-                        deduped += 1
+    try:
+        with stage as out:
+            for events in _event_batches(events_path, tally):
+                for rule in rules:
+                    rule_id = str(rule["data"]["id"])
+                    entry = bound[rule_id]
+                    try:
+                        hits = matched_indices(rule["data"], events)
+                    except Exception as exc:
+                        # Fail closed: a rule that cannot evaluate must not read as
+                        # "no detections". The other rules (and later batches) still
+                        # run and write their verdicts; the exit code carries the failure.
+                        failed_batches += 1  # errors= counts failed batches; the ::error:: line prints once per rule
+                        if rule_id not in failed_rules:
+                            failed_rules.add(rule_id)
+                            print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
                         continue
-                    seen.add(key)
-                    out.write(
-                        json.dumps(
-                            {
-                                "verdict_key": key,
-                                "rule_id": rule_id,
-                                "rule": rule["data"].get("title"),
-                                "target": entry.get("target"),
-                                "mode": entry.get("mode"),
-                                "event": event,
-                            }
+                    for index in sorted(hits):
+                        event = events[index]
+                        key = verdict_key(rule_id, event)
+                        if key in seen:
+                            deduped += 1
+                            continue
+                        seen.add(key)
+                        out.write(
+                            json.dumps(
+                                {
+                                    "verdict_key": key,
+                                    "rule_id": rule_id,
+                                    "rule": rule["data"].get("title"),
+                                    "target": entry.get("target"),
+                                    "mode": entry.get("mode"),
+                                    "event": event,
+                                }
+                            )
+                            + "\n"
                         )
-                        + "\n"
-                    )
-                    written += 1
-    if tally["errors"]:
-        stage_path.unlink(missing_ok=True)
-        written = deduped = 0
-    else:
+                        written += 1
+    except BaseException:
+        stage_path.unlink(missing_ok=True)  # F-12: a crash must not leak the stage file
+        raise
+    # F-11: valid events' verdicts commit even when another line is
+    # malformed. Discarding the whole run suppresses real detections
+    # until the inbox is fixed (fail-open for detection); the malformed
+    # line itself produced no verdict, so a corrected rerun is not
+    # dedup-suppressed for it. Exit stays 1 via errors= below, as
+    # before the staging change. F-10: with nothing staged, do not
+    # touch the verdicts file at all (no torn-line newline, no create).
+    if written:
         with verdicts_path.open("a") as real, stage_path.open(encoding="utf-8") as staged:
             if torn:
                 # A killed run left a partial verdict: close that line so the next one is not glued onto it.
                 real.write("\n")
             shutil.copyfileobj(staged, real)
-        stage_path.unlink(missing_ok=True)
+    stage_path.unlink(missing_ok=True)
     errors += tally["errors"] + failed_batches
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={tally['events']}")
     print(f"verdicts_written={written} errors={errors}")
     print(f"verdicts_deduped={deduped}")
-    return 2 if tally["errors"] else (1 if errors else 0)
+    return 1 if errors else 0
 
 
 def emit(report, result):

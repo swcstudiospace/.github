@@ -603,10 +603,10 @@ class EvaluateTests(PipelineCase):
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
         self.events.write_bytes(b'{"a": "\xff"}\n{"hit": true}\n')
         rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: corrupt inbox fails closed, no partial verdicts
+        self.assertEqual(rc, 1)  # F-11: bad line skipped, valid verdicts still commit
         self.assertIn("events.jsonl:1: invalid event: not UTF-8", out)
-        self.assertIn("verdicts_written=0 errors=1", out)
-        self.assertFalse(self.verdicts.exists())
+        self.assertIn("verdicts_written=1 errors=1", out)
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 1)
 
     def test_events_file_over_the_size_cap_is_evaluated_in_batches(self):
         bound = self.rule("bound")
@@ -616,11 +616,11 @@ class EvaluateTests(PipelineCase):
         self.events.write_text("\n".join(lines) + "\n")
         with mock.patch.object(P, "MAX_FILE_BYTES", 4096), mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 7):
             rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: oversized line -> no partial verdicts committed
+        self.assertEqual(rc, 1)  # F-11: oversized line skipped, valid verdicts still commit
         self.assertIn("events.jsonl:201: invalid event: line is larger than 4096 bytes", out)
         self.assertIn("events=401", out)
-        self.assertIn("verdicts_written=0 errors=1", out)
-        self.assertFalse(self.verdicts.exists())
+        self.assertIn("verdicts_written=400 errors=1", out)
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 400)
 
     def test_failed_batches_are_counted_per_batch_but_printed_once(self):
         # F-3/F-6: errors= counts each failed batch; the ::error:: line is once per rule.
@@ -640,6 +640,42 @@ class EvaluateTests(PipelineCase):
         path.write_bytes(b'{"n": 1}\r\n{"n": 2}\r{"n": 3}\n{"n": 4}')
         lines = [line for _lineno, line in P._event_lines(path)]
         self.assertEqual([json.loads(line)["n"] for line in lines], [1, 2, 3, 4])
+
+    def test_cr_only_eof_final_short_line_is_not_lost(self):
+        # F-9: a separator in the penultimate byte (CR-only file ending
+        # "...\rX" with no trailing newline) must not pop the last event.
+        path = self.corpus / "cr-eof.jsonl"
+        path.write_bytes(b'a\rb')
+        self.assertEqual([line for _lineno, line in P._event_lines(path)], [b"a", b"b"])
+        path.write_bytes(b'x\r\ny')
+        self.assertEqual([line for _lineno, line in P._event_lines(path)], [b"x", b"y"])
+        path.write_bytes(b'a\x0bb')
+        self.assertEqual([line for _lineno, line in P._event_lines(path)], [b"a", b"b"])
+
+    def test_torn_verdicts_unchanged_when_run_writes_no_verdicts(self):
+        # F-10: a torn verdicts file is not mutated (no newline appended)
+        # by a run that staged nothing.
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.verdicts.write_text('{"verdict_key": "ab')
+        self.events.write_text('{"hit": false}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.verdicts.read_text(), '{"verdict_key": "ab')
+
+    def test_deeply_nested_event_line_is_a_named_error_not_a_crash(self):
+        # F-12: RecursionError from json.loads is an invalid-event error;
+        # valid lines in the same run still commit and no stage leaks.
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        deep = "[" * 5000 + "]" * 5000
+        self.events.write_text('{"hit": true}\n' + deep + "\n")
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("events.jsonl:2: invalid event:", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 1)
+        self.assertEqual(list(self.pack.glob(".tmp*")), [])
 
     def test_partial_verdict_from_a_killed_run_does_not_swallow_the_next_one(self):
         bound = self.rule("bound")
@@ -682,9 +718,10 @@ class EvaluateTests(PipelineCase):
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
         self.events.write_text('{"hit": true}\nnot json\n')
         rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: malformed line -> staged verdicts discarded
+        self.assertEqual(rc, 1)  # F-11: malformed line skipped, valid verdicts commit
         self.assertIn("events.jsonl:2: malformed JSON", out)
-        self.assertFalse(self.verdicts.exists())
+        self.assertIn("verdicts_written=1 errors=1", out)
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 1)
 
     def test_writes_one_verdict_per_matching_event_for_bound_rules_only(self):
         bound = self.rule("bound", title="Bound rule")

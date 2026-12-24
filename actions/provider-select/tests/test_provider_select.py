@@ -121,6 +121,22 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(classify("openrouter", fx("openrouter-outage.txt"), 1)["classification"], "provider-outage")
         self.assertEqual(classify("openrouter", "", 1, http_status=401)["classification"], "auth-invalid")
 
+    def test_claude_and_deepseek_classify_every_class(self):
+        # F-13: claude/deepseek go through the same provider-agnostic
+        # patterns and HTTP map as muse/qwen/openrouter, per class.
+        for provider in ("claude", "deepseek"):
+            with self.subTest(provider=provider):
+                self.assertEqual(classify(provider, "usage limit reached", 1)["classification"], "usage-exhausted")
+                self.assertEqual(classify(provider, "invalid api key", 1)["classification"], "auth-invalid")
+                self.assertEqual(classify(provider, "service unavailable", 1)["classification"], "provider-outage")
+                self.assertEqual(classify(provider, "not valid json", 1)["classification"], "malformed-output")
+                self.assertEqual(classify(provider, "subscription expired", 1)["classification"], "subscription-inactive")
+                self.assertEqual(classify(provider, "", 1, http_status=402)["classification"], "usage-exhausted")
+                self.assertEqual(classify(provider, "", 1, http_status=429)["classification"], "usage-exhausted")
+                self.assertEqual(classify(provider, "", 1, http_status=401)["classification"], "auth-invalid")
+                self.assertEqual(classify(provider, "", 1, http_status=503)["classification"], "provider-outage")
+                self.assertEqual(classify(provider, "anything", 0)["classification"], "ok")
+
 
 def run_select(env_extra):
     with tempfile.TemporaryDirectory() as td:
@@ -663,12 +679,30 @@ class SetupCoreGuardTests(unittest.TestCase):
             self.assertIn("working-directory: ${{ github.workspace }}", block, name)
 
 
+def _declared_defaults(text):
+    # F-15: line-based parse -- each input's own default line within its
+    # block, never a non-greedy cross-block regex that can capture a
+    # neighbouring input's default when one has none.
+    declared = text.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
+    defaults, current = {}, None
+    for line in declared.splitlines():
+        m = re.match(r"^  (\w+):\s*$", line)
+        if m:
+            current = m.group(1)
+            continue
+        m = re.match(r'^    default:\s*"([^"]*)"\s*$', line)
+        if m and current is not None:
+            defaults[current] = m.group(1)
+            current = None
+    return defaults
+
+
 def composite_env(**inputs):
     """The env the composite hands the script, with GitHub's input defaulting applied."""
     text = (ACTION / "action.yml").read_text()
-    declared = text.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
-    defaults = dict(re.findall(r'(?ms)^  (\w+):\n.*?^    default: "([^"]*)"', declared))
-    wired = re.findall(r"(?m)^        ([A-Z_]+): \$\{\{ inputs\.(\w+) \}\}$", text)
+    defaults = _declared_defaults(text)
+    # F-15: any indent / inner spacing, not exactly 8 spaces.
+    wired = re.findall(r"(?m)^\s+([A-Z_]+):\s*\$\{\{\s*inputs\.(\w+)\s*\}\}\s*$", text)
     # run_select points SELECTION_FILE into its own temp dir; keep it.
     return {name: inputs.get(source, defaults[source]) for name, source in wired if source != "selection_file"}
 
@@ -706,6 +740,27 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
     def test_missing_capture_file_is_not_a_success(self):
         self.assert_outage("muse", muse_usage_output_file=str(FIX / "does-not-exist.txt"))
 
+    def test_directory_as_capture_file_is_a_failed_call_not_a_crash(self):
+        # F-8: read_text on a directory raises OSError; that must classify
+        # as not-captured (provider-outage), never crash the selector.
+        self.assert_outage("muse", muse_usage_output_file=str(FIX))
+
+    def test_malformed_http_status_sole_signal_fails_closed(self):
+        # F-14: a non-numeric status as the only claude signal is a
+        # malformed failed call, not "no probe supplied" tentative-ok.
+        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
+                           "CLAUDE_HTTP_STATUS": "abc"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(d["reason"], "failed-malformed-output")
+
+    def test_classify_cli_missing_output_file_classifies_not_crashes(self):
+        p = subprocess.run([sys.executable, str(ACTION / "classify.py"), "--provider", "claude",
+                            "--exit-code", "1", "--output-file", str(FIX / "does-not-exist.txt")],
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["classification"], "provider-outage")
+        self.assertNotIn("Traceback", p.stderr)
+
     def test_classify_cli_accepts_every_provider(self):
         for provider in ("muse", "claude", "deepseek", "qwen", "openrouter"):
             with self.subTest(provider=provider):
@@ -724,9 +779,9 @@ class CompositeWiringTests(unittest.TestCase):
         cls.yml = (ACTION / "action.yml").read_text()
 
     def _input_default(self, name):
-        m = re.search(rf"(?ms)^\s+{re.escape(name)}:.*?^\s+default:\s*\"([^\"]*)\"", self.yml)
-        self.assertIsNotNone(m, name)
-        return m.group(1)
+        defaults = _declared_defaults(self.yml)
+        self.assertIn(name, defaults)
+        return defaults[name]
 
     def _order_env_expr(self):
         m = re.search(r"(?m)^\s+PROVIDER_ORDER:\s*(\$\{\{.*\}\})\s*$", self.yml)
