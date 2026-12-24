@@ -20,8 +20,7 @@ Probes
              402/429 and quota wording classify as usage-exhausted.
   qwen       NO reliable preflight signal exists (short-lived token, a
              probe could race host rotation -- see qwen-auth). Unless a
-             probe output file or HTTP status is injected, qwen is
-             selected tentatively
+             probe output file is injected, qwen is selected tentatively
              when muse is exhausted and its first real invocation must be
              classified by the caller with classify.py (plan n6 default).
   openrouter Optional injected probe output / HTTP status. HTTP 402/429
@@ -145,18 +144,13 @@ def probe(provider, cfg):
             return classify(provider, (p.stdout or "") + (p.stderr or ""), p.returncode, http)
         except Exception as exc:  # missing CLI etc. -> outage, never exhaustion
             return classify(provider, f"probe failed: {exc}", 1, http)
-    if http is not None:
-        # A supplied HTTP status is a real signal for every provider,
-        # qwen included: F-51 wired qwen_http_status through the
-        # composite, so a sole qwen status classifies here (402/429
-        # advance, 401 fails) instead of being ignored by the
-        # no-preflight tentative selection below.
-        return classify(provider, "", http_status=http)
     if provider == "qwen":
         return {"provider": "qwen", "classification": "ok", "action": "select",
                 "matched_pattern": "no-preflight-by-design",
                 "evidence_excerpt": ("qwen has no reliable preflight; classification deferred to first real "
                                     "invocation (see README)")}
+    if http is not None:
+        return classify(provider, "", http_status=http)
     # claude/deepseek/openrouter: API-key providers with no preflight signal
     # -- selected tentatively; the first real invocation is classified.
     return {"provider": provider, "classification": "ok", "action": "select",

@@ -107,10 +107,6 @@ inputs:
     description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A capture counts as failed unless a 2xx HTTP status is supplied."
     required: false
     default: ""
-  qwen_http_status:
-    description: "Optional HTTP status observed from Qwen: 401/403 classify auth-invalid, 402/429 usage-exhausted, 5xx transient. A 2xx status proves a captured invocation succeeded."
-    required: false
-    default: ""
   openrouter_probe_output_file:
     description: "Optional path to captured Omp/OpenRouter output to classify when the hierarchy reaches OpenRouter."
     required: false
@@ -176,7 +172,6 @@ runs:
         DEEPSEEK_PROBE_OUTPUT_FILE: ${{ inputs.deepseek_probe_output_file }}
         DEEPSEEK_HTTP_STATUS: ${{ inputs.deepseek_http_status }}
         QWEN_PROBE_OUTPUT_FILE: ${{ inputs.qwen_probe_output_file }}
-        QWEN_HTTP_STATUS: ${{ inputs.qwen_http_status }}
         OPENROUTER_PROBE_OUTPUT_FILE: ${{ inputs.openrouter_probe_output_file }}
         OPENROUTER_HTTP_STATUS: ${{ inputs.openrouter_http_status }}
         PAYLOAD_SIZE_BYTES: ${{ inputs.payload_size_bytes }}
@@ -187,6 +182,7 @@ runs:
         # status into the selection.
         MUSE_USAGE_COMMAND: "muse usage"
         MUSE_HTTP_STATUS: ""
+        QWEN_HTTP_STATUS: ""
         # Probe exit codes are NOT caller-supplied: pinned "" like the keys
         # above, so no caller/job env can forge a 0 for a failed capture.
         # Prove success with a 2xx *_http_status input instead.
