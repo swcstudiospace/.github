@@ -73,7 +73,7 @@ refused. Fixtures, baselines and rules are capped at 16 MiB each, a batch at
 1000 distinct fields, and a fixture or baseline that is a symlink leaving the
 corpus is refused. The evaluator's events file has no size cap: it is streamed
 and matched in batches of 5000 lines (or 16 MiB), and a single line over 16 MiB
-or not valid UTF-8 is named as an error, the run exits 1, that line is skipped, and the other verdicts are committed (batching still bounds memory while reading the file).
+or not valid UTF-8 is named as an error, the run exits 2 and discards the run's staged verdicts (`verdicts_written=0`, the real verdicts file untouched — see `evaluate` above), so a corrected rerun verdicts every event cleanly (batching still bounds memory while reading the file).
 
 ## Dependencies
 
