@@ -173,6 +173,18 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(self.publish(gh))
         self.assertEqual(self.pushed(), "")
 
+    def test_composite_actions_outside_dot_github_are_never_published(self):
+        self.write(self.work, "actions/muse-auth/action.yml", "runs: {using: composite, steps: []}\n")
+        self.assertFalse(self.publish(FakeGitHub()))
+        self.assertEqual(self.pushed(), "")
+
+    def test_a_forks_pr_on_the_same_branch_name_is_not_taken_as_landed(self):
+        self.write(self.work, "fix.py", "x = 1\n")
+        gh = FakeGitHub(prs=[{"url": "https://github.com/o/r/pull/6", "state": "OPEN", "headRefOid": "f" * 40,
+                              "isCrossRepository": True}])
+        self.assertTrue(self.publish(gh))
+        self.assertIn("pull/8", L.parse(gh.comments[-1]).evidence)
+
     def test_an_untested_patch_is_not_published(self):
         self.write(self.work, "fix.py", "x = 1\n")
         self.assertFalse(self.publish(FakeGitHub(), tested="0" * 64))
@@ -188,7 +200,8 @@ class PublishTests(unittest.TestCase):
 
     def test_a_resumed_commit_whose_pr_already_merged_lands(self):
         gh = FakeGitHub(pr_create_fails=True,
-                        prs=[{"url": "https://github.com/o/r/pull/6", "state": "MERGED", "headRefOid": self.start}])
+                        prs=[{"url": "https://github.com/o/r/pull/6", "state": "MERGED", "headRefOid": self.start,
+                              "isCrossRepository": False}])
         attempt = L.Attempt(mode="publish", branch="muse/fix-7", base="main", attempt_result="skipped", green=False,
                             tested_sha256="", work=self.root / "none", test_log=self.root / "none.log")
         node = L.Node(L.BUG_FIX, 7, "active", 1, self.start, commit=self.start)

@@ -40,6 +40,8 @@ TAIL_LINES = 150
 TAIL_CHARS = 6000
 MANIFEST_GLOBS = ["*.json", "*.toml", "*.yaml", "*.yml", "*.lock", "*.txt", "*.mod", "*.sum"]
 CI_PATHS = (".github/workflows/", ".github/actions/")
+# A composite action runs in CI wherever it lives (this org's sit under actions/).
+ACTION_FILES = ("action.yml", "action.yaml")
 SPEC = re.compile(r"(?P<op>[~^><=]*)\s*v?(?P<ver>\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)")
 # The dependency a manifest line names: `name: v`, `name = v`, `name@v`, a requirement
 # (`name[extra]>=v`) or a space-separated entry (`module v1.2.3`, `name "^v"`).
@@ -310,7 +312,7 @@ def apply_patch(run: Runner, repo: Path, patch: Path, start_sha: str, kind: str,
         return Violation(f"patch does not apply: {applied.stderr.strip()[:500]}", False)
     raw = checked(run, [*git, "diff", "--cached", "--raw", "-z", "--no-renames", start_sha]).split("\0")
     for meta, path in zip(raw[0::2], raw[1::2], strict=False):
-        if path.lower().startswith(CI_PATHS):
+        if path.lower().startswith(CI_PATHS) or path.lower().rsplit("/", 1)[-1] in ACTION_FILES:
             return Violation("the fix touched CI workflow or action files", True)
         if meta.split()[1] in ("120000", "160000"):
             return Violation("the fix adds a symlink or submodule", True)
@@ -401,11 +403,12 @@ def publish(run: Runner, repo: Path, slug: str, node: Node, attempt: Attempt, en
     evidence = f"deterministic tests passed; commit {node.commit}"
     if node.kind == BUG_FIX:
         listed = run(["gh", "pr", "list", "--repo", slug, "--head", attempt.branch, "--state", "all",
-                      "--json", "url,state,headRefOid"])
+                      "--json", "url,state,headRefOid,isCrossRepository"])
         prs = json.loads(listed.stdout or "[]") if listed.returncode == 0 else []
         # A run cut off after opening its PR may resume after that PR merged.
-        url = next((pr["url"] for pr in prs if pr["state"] == "OPEN"
-                    or (pr["state"] == "MERGED" and pr["headRefOid"] == node.commit)), "")
+        # `--head` matches the branch name alone, so a fork's PR can be listed too.
+        url = next((pr["url"] for pr in prs if not pr["isCrossRepository"] and (
+            pr["state"] == "OPEN" or (pr["state"] == "MERGED" and pr["headRefOid"] == node.commit))), "")
         if not url:
             body = (f"Closes #{node.number}\n\nVerified by a deterministic test run in the runner.\n\n{summary}\n\n"
                     "This PR goes through the ordinary Review gate. Bug-fix never merges its own PR.\n")
