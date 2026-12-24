@@ -26,6 +26,8 @@
 #     labelled as characterisation tests in a header comment, and must
 #     not change behaviour. The PR body states this for the Review gate.
 #   - New files only: an existing path in the verdict is skipped.
+#   - The model runs in a read-only job; only the publish job, where no
+#     model runs, holds a write token.
 name: Test Gap Hunter (reusable)
 
 on:
@@ -70,19 +72,17 @@ permissions:
   contents: read
 
 jobs:
-  hunt:
+  draft:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
     steps:
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,6 +142,15 @@ jobs:
           print(f"gaps={len(gaps)}")
           PY
 
+      - name: Hand the gaps to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-gap-record-${{ inputs.head-sha }}
+          path: gaps.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
 
@@ -194,6 +203,47 @@ jobs:
         run: |
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Hand the model's answer to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-gap-answer-${{ inputs.head-sha }}
+          path: verdict-raw.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  hunt:
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download the gaps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-gap-record-${{ inputs.head-sha }}
+          path: ${{ runner.temp }}/record
+
+      - name: Download the model's answer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-gap-answer-${{ inputs.head-sha }}
+          path: ${{ runner.temp }}/answer
+
+      - name: Stage the handed-over files
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/gaps.json" "$RUNNER_TEMP/answer/verdict-raw.txt" .
 
       - name: Validate verdict
         run: |
@@ -267,11 +317,14 @@ jobs:
             git config user.name "muse-ci"
             git config user.email "muse-ci@users.noreply.github.com"
             git checkout -B "$branch"
-            while IFS= read -r f; do git add "$f"; done < written.txt
+            while IFS= read -r f || [ -n "$f" ]; do git add -- "$f"; done < written.txt
             git commit -m "test: characterisation tests for uncovered changes"
             git push --force-with-lease origin "$branch"
-            gh pr create --head "$branch" --title "Characterisation tests: ${short}" \
-              --body "These are CHARACTERISATION tests pinning current behaviour, drafted by test-gap-hunter for source files changed without tests. They assert what the code does today; the Review gate scores them. New files only." || true
+            existing="$(gh pr list --head "$branch" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')"
+            if [ -z "$existing" ]; then
+              gh pr create --head "$branch" --title "Characterisation tests: ${short}" \
+                --body "These are CHARACTERISATION tests pinning current behaviour, drafted by test-gap-hunter for source files changed without tests. They assert what the code does today; the Review gate scores them. New files only."
+            fi
           fi
 
       - name: Write summary

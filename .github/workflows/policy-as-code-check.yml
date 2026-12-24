@@ -10,6 +10,8 @@
 # Split: OPA decides (deterministic); Muse's only role is explaining a
 # denial in plain language in the same comment - it cannot flip a verdict,
 # and the job fails on violations whether or not the explanation ran.
+# Evaluation and explanation run in the read-only `evaluate` job; only the
+# `policy` job, where no model runs, can write to the pull request.
 #
 # Honest limits, in the open: the seed's W-R4 grant table names ultrathink's
 # own files, so against another repo W-R4 flags that repo's legitimate job
@@ -71,15 +73,17 @@ permissions:
   contents: read
 
 jobs:
-  policy:
-    name: Policy-as-Code check
+  evaluate:
+    name: Policy-as-Code evaluation (read-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      count: ${{ steps.eval.outputs.count }}
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ inputs.pr-number }}
       OPA_VERSION: "v1.21.3"
       OPA_SHA256: "add7c9dcf56e1ce1538426a6ee595ea1cc7ee830bbedd4c23219825b02b19a79"
@@ -126,6 +130,8 @@ jobs:
           python3 -m pip install --quiet 'PyYAML==6.0.4'
 
       - name: Collect the policy input document
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -253,6 +259,19 @@ jobs:
           print(f"{len(violations)} violation(s)")
           PY
 
+      # Uploaded before any model runs, so the publish job reads OPA's output
+      # exactly as the evaluation wrote it.
+      - name: Hand the evaluation to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: policy-check-record-${{ inputs.pr-number }}
+          path: |
+            policy-input.json
+            policy-report.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Install Muse binary
         if: inputs.explain && steps.eval.outputs.count != '0'
         uses: ./.org-ci/actions/install-muse-cli
@@ -285,21 +304,74 @@ jobs:
           } > prompt.txt
           muse exec --model "$EXPLAIN_MODEL" "$(cat prompt.txt)" > explanation.md || true
 
+      - name: Hand the explanation to the publish job
+        if: inputs.explain && steps.eval.outputs.count != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: policy-check-answer-${{ inputs.pr-number }}
+          path: explanation.md
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
+  policy:
+    name: Policy-as-Code check
+    needs: evaluate
+    # Runs even when evaluation failed: a skipped required check would pass.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ inputs.pr-number }}
+      VIOLATIONS: ${{ needs.evaluate.outputs.count }}
+    steps:
+      - name: Require a completed evaluation
+        if: needs.evaluate.result != 'success'
+        run: |
+          echo "::error::Policy-as-Code evaluation did not complete"
+          exit 1
+
+      - name: Download the evaluation
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: policy-check-record-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/record
+
+      - name: Download the explanation
+        if: inputs.explain && needs.evaluate.outputs.count != '0'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: policy-check-answer-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/answer
+
+      - name: Stage the handed-over files
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/policy-input.json" "$RUNNER_TEMP/record/policy-report.json" .
+          if [ -f "$RUNNER_TEMP/answer/explanation.md" ]; then
+            cp "$RUNNER_TEMP/answer/explanation.md" .
+          fi
+
       - name: Post the verdict comment
         if: inputs.pr-number != 0
         env:
-          PR_NUMBER: ${{ inputs.pr-number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           marker="<!-- muse-policy-check -->"
           {
             echo "$marker"
-            if [ "${{ steps.eval.outputs.count }}" = "0" ]; then
+            if [ "$VIOLATIONS" = "0" ]; then
               echo "## Policy-as-Code check: pass"
               echo ""
               echo "No violations under the evaluated policy set."
             else
-              echo "## Policy-as-Code check: ${{ steps.eval.outputs.count }} violation(s)"
+              echo "## Policy-as-Code check: ${VIOLATIONS} violation(s)"
               echo ""
               echo "| Rule | File | Detail |"
               echo "| --- | --- | --- |"
@@ -330,8 +402,8 @@ jobs:
           retention-days: 30
 
       - name: Fail on violations
-        if: steps.eval.outputs.count != '0'
+        if: needs.evaluate.outputs.count != '0'
         run: |
           set -euo pipefail
-          echo "::error::Policy-as-Code check found ${{ steps.eval.outputs.count }} violation(s)"
+          echo "::error::Policy-as-Code check found ${VIOLATIONS} violation(s)"
           exit 1

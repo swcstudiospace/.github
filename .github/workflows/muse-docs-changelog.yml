@@ -11,6 +11,8 @@
 #   full-file replacements when the verdict carries the entire new file
 #   content; partial edits are listed in the PR body as proposals instead
 #   — that is an honest constraint of this shape, not a silent truncation.
+#   The model runs in a read-only job; only the publish job, where no model
+#   runs, holds a write token.
 name: Muse Docs Changelog (reusable)
 
 on:
@@ -53,23 +55,19 @@ permissions:
   contents: read
 
 jobs:
-  docs-changelog:
-    name: Draft docs and changelog updates
+  draft:
+    name: Draft docs and changelog text (read-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # This checkout is the push target for the drafted PR branch:
-          # credentials must persist or the later git push cannot
-          # authenticate (review finding, PR #19). The org CI checkout
-          # stays persist-credentials: false.
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,6 +133,15 @@ jobs:
           print(f"prs={sorted(pr_numbers)} changed={len(record['changed_files'])}")
           PY
 
+      - name: Hand the range record to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: muse-docs-changelog-record-${{ inputs.pr-number }}
+          path: range-record.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
 
@@ -167,6 +174,51 @@ jobs:
         run: |
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Hand the model's answer to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: muse-docs-changelog-answer-${{ inputs.pr-number }}
+          path: verdict-raw.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  docs-changelog:
+    name: Draft docs and changelog updates
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # This checkout is the push target for the drafted PR branch:
+          # credentials must persist or the later git push cannot
+          # authenticate (review finding, PR #19). The org CI checkout
+          # stays persist-credentials: false.
+          persist-credentials: true
+
+      - name: Download the range record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: muse-docs-changelog-record-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/record
+
+      - name: Download the model's answer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: muse-docs-changelog-answer-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/answer
+
+      - name: Stage the handed-over files
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/range-record.json" "$RUNNER_TEMP/answer/verdict-raw.txt" .
 
       - name: Validate verdict — docs paths only, citations in range
         env:

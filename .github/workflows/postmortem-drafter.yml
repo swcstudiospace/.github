@@ -7,7 +7,8 @@
 # Guardrails: every timestamp and run/PR id Muse cites is checked by set
 #   membership against the gathered record — a fabricated citation fails
 #   the run. Run records that cannot be resolved from the runner are
-#   recorded as such, never invented.
+#   recorded as such, never invented. The model runs in a read-only job;
+#   only the publish job, where no model runs, holds a write token.
 name: Postmortem Drafter (reusable)
 
 on:
@@ -35,24 +36,20 @@ permissions:
   contents: read
 
 jobs:
-  draft-postmortem:
-    name: Draft postmortem from incident issue
+  draft:
+    name: Draft postmortem text (read-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
+      pull-requests: read
+      issues: read
     steps:
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # This checkout is the push target for the drafted PR branch:
-          # credentials must persist or the later git push cannot
-          # authenticate (review finding, PR #19). The org CI checkout
-          # stays persist-credentials: false.
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,6 +115,15 @@ jobs:
           print(f"linked_prs={len(linked)} runs={len(runs)} notes={notes}")
           PY
 
+      - name: Hand the incident record to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postmortem-drafter-record-${{ inputs.issue-number }}
+          path: gathered.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
 
@@ -145,6 +151,52 @@ jobs:
         run: |
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Hand the model's answer to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postmortem-drafter-answer-${{ inputs.issue-number }}
+          path: verdict-raw.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  draft-postmortem:
+    name: Draft postmortem from incident issue
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # This checkout is the push target for the drafted PR branch:
+          # credentials must persist or the later git push cannot
+          # authenticate (review finding, PR #19). The org CI checkout
+          # stays persist-credentials: false.
+          persist-credentials: true
+
+      - name: Download the incident record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: postmortem-drafter-record-${{ inputs.issue-number }}
+          path: ${{ runner.temp }}/record
+
+      - name: Download the model's answer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: postmortem-drafter-answer-${{ inputs.issue-number }}
+          path: ${{ runner.temp }}/answer
+
+      - name: Stage the handed-over files
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/gathered.json" "$RUNNER_TEMP/answer/verdict-raw.txt" .
 
       - name: Validate verdict against gathered record
         run: |
