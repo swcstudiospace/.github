@@ -938,7 +938,6 @@ def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
 
 
 _LINE_SPLIT = re.compile(rb"\r\n|\xe2\x80[\xa8\xa9]|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e]")
-_LINE_SPLIT_END = re.compile(rb"(?:\r\n|\xe2\x80[\xa8\xa9]|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e])\Z")
 
 
 def _event_lines(path: Path):
@@ -975,7 +974,16 @@ def _event_lines(path: Path):
         if oversized:
             ready.append((lineno, None))
         elif seg.strip():
-            ready.append((lineno, bytes(seg)))
+            # bytes.strip() is ASCII-only; str.strip() also removes
+            # Unicode whitespace (NBSP, EM SPACE), matching the old
+            # splitlines()/strip() blank-line suppression.
+            try:
+                text = bytes(seg).decode("utf-8")
+            except UnicodeDecodeError:
+                ready.append((lineno, bytes(seg)))
+            else:
+                if text.strip():
+                    ready.append((lineno, bytes(seg)))
         seg.clear()
         oversized = False
         has_content = False
@@ -987,6 +995,11 @@ def _event_lines(path: Path):
                 break
             data = pending + block
             pending = b""
+            if data.endswith(b"\r"):
+                # A trailing CR may be half of a CRLF split across
+                # blocks; hold it so CRLF is one separator, not two.
+                pending = b"\r"
+                data = data[:-1]
             ready = []
             pos = 0
             for match in _LINE_SPLIT.finditer(data):
@@ -996,7 +1009,7 @@ def _event_lines(path: Path):
             tail = data[pos:]
             # Hold a trailing partial separator (or CR that may become
             # CRLF) so a separator split across blocks is one boundary.
-            for suffix in (b"\xe2\x80", b"\r", b"\xc2", b"\xe2"):
+            for suffix in (b"\xe2\x80", b"\xc2", b"\xe2"):
                 if tail.endswith(suffix):
                     pending = suffix
                     tail = tail[:-len(suffix)]
@@ -1214,7 +1227,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     # staged and no bad line, do not touch the verdicts file at all.
     errors += tally["errors"] + failed_batches
     if tally["errors"]:
-        written = 0
+        written = deduped = 0
         stage_path.unlink(missing_ok=True)
     elif written:
         # F-23: commit atomically -- build the merged file beside the

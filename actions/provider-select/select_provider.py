@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from classify import PROVIDERS, classify
+from classify import PROVIDERS, classify, result as classify_result
 
 DEFAULT_ORDER = ",".join(PROVIDERS)
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "claude": "claude-haiku-5-5",
@@ -111,14 +111,6 @@ def probe(provider, cfg):
     except (TypeError, ValueError):
         http = None  # same non-numeric guard classify() applies (F-11)
         http_invalid = raw_http not in ("", None)
-    if http_invalid:
-        # F-14/F-20/F-29: a malformed status must fail closed
-        # (malformed-output) for every provider -- whether it is the sole
-        # probe signal (not "no probe supplied" or qwen's no-preflight
-        # tentative selection) or sits beside a probe file (not dropped
-        # into classify(http_status=None), where muse's default-0 or an
-        # unmatched capture could still read as success/other classes).
-        return classify(provider, f"malformed http status: {raw_http!r}", exit_code=1)
     path = cfg.get(file_key)
     if path:
         # F-8: a capture that vanished, is a directory, or is unreadable
@@ -129,7 +121,22 @@ def probe(provider, cfg):
         except OSError:
             text, captured = "", False
         exit_code = _file_exit(cfg, provider, http) if captured else 1  # nothing captured is never a success
-        return classify(provider, text, exit_code=exit_code, http_status=http)
+        genuine = classify(provider, text, exit_code=exit_code, http_status=http)
+        if http_invalid and genuine["classification"] == "ok":
+            # F-41: a malformed status vetoes success but must not discard
+            # a genuine failure signal (usage-exhausted, auth-invalid, ...)
+            # from the capture; construct malformed-output directly rather
+            # than relying on synthesized text matching a pattern.
+            return classify_result(provider, "malformed-output", "malformed-http-status",
+                                   f"malformed http status: {raw_http!r}")
+        return genuine
+    if http_invalid:
+        # F-14/F-20/F-41: as the sole signal a malformed status fails
+        # closed (malformed-output) for every provider -- not "no probe
+        # supplied" or qwen's no-preflight tentative selection -- built
+        # directly, not via pattern-matching synthesized text.
+        return classify_result(provider, "malformed-output", "malformed-http-status",
+                               f"malformed http status: {raw_http!r}")
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
         try:
