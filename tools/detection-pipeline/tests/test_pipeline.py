@@ -683,6 +683,20 @@ class EvaluateTests(PipelineCase):
         path.write_bytes(b"x" * 65535 + b"\r\nnotjson\n")
         self.assertEqual(list(P._event_lines(path)), [(1, b"x" * 65535), (2, b"notjson")])
 
+    def test_partial_separator_before_cr_at_block_end_keeps_cr(self):
+        # F-47: a block ending in partial-separator bytes + CR must
+        # hold suffix+CR in stream order; overwriting the CR glues
+        # the next line onto the segment before it.
+        path = self.corpus / "suffix-cr-split.jsonl"
+        for suffix in (b"\xe2\x80", b"\xc2", b"\xe2"):
+            with self.subTest(suffix=suffix):
+                first = b"a" * (65536 - len(suffix) - 1) + suffix
+                path.write_bytes(first + b"\r" + b"b\n")
+                self.assertEqual(list(P._event_lines(path)), [(1, first), (2, b"b")])
+                # Same hold at EOF: suffix is content, CR terminates it.
+                path.write_bytes(first + b"\r")
+                self.assertEqual(list(P._event_lines(path)), [(1, first)])
+
     def test_unicode_whitespace_only_line_is_blank(self):
         # F-42: NBSP/EM-SPACE-only lines are blank (str.strip parity),
         # skipped but still counted in line numbers.
@@ -738,7 +752,9 @@ class EvaluateTests(PipelineCase):
         self.assertIn("events.jsonl:2: invalid event:", out)
         self.assertIn("verdicts_written=0 errors=1", out)
         self.assertFalse(self.verdicts.exists())
-        self.assertEqual(list(self.pack.glob(".tmp*")), [])
+        # F-48: stage files are NamedTemporaryFile "tmp*" in the
+        # verdicts directory, not ".tmp*" in the pack directory.
+        self.assertEqual(list(self.verdicts.parent.glob("tmp*")), [])
 
     def test_partial_verdict_from_a_killed_run_does_not_swallow_the_next_one(self):
         bound = self.rule("bound")
