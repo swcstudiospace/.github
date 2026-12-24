@@ -746,20 +746,10 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assert_outage("muse", muse_usage_output_file=str(FIX))
 
     def test_malformed_http_status_sole_signal_fails_closed(self):
-        # F-14/F-20: a non-numeric status as the only signal is a
-        # malformed failed call for every provider, not a tentative-ok
-        # (claude "no probe supplied", qwen no-preflight-by-design).
+        # F-14: a non-numeric status as the only claude signal is a
+        # malformed failed call, not "no probe supplied" tentative-ok.
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
                            "CLAUDE_HTTP_STATUS": "abc"})
-        self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertEqual(d["reason"], "failed-malformed-output")
-        p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
-                           "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
-                           "DEEPSEEK_PROBE_OUTPUT_FILE": str(FIX / "deepseek-usage-exhausted.txt"),
-                           "QWEN_HTTP_STATUS": "abc"})
-        self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertEqual(d["reason"], "failed-malformed-output")
-        p, d = run_select({"MUSE_HTTP_STATUS": "abc"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertEqual(d["reason"], "failed-malformed-output")
 

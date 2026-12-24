@@ -122,11 +122,9 @@ def probe(provider, cfg):
             text, captured = "", False
         exit_code = _file_exit(cfg, provider, http) if captured else 1  # nothing captured is never a success
         return classify(provider, text, exit_code=exit_code, http_status=http)
-    if http_invalid:
-        # F-14/F-20: a malformed status that is the sole probe signal must
-        # fail closed (malformed-output) for every provider, not read as
-        # "no probe supplied" (claude/deepseek/openrouter) or qwen's
-        # no-preflight tentative selection.
+    if http_invalid and provider in ("claude", "deepseek", "openrouter"):
+        # F-14: a malformed status that is the sole probe signal must fail
+        # closed (malformed-output), not read as "no probe supplied".
         return classify(provider, f"malformed http status: {raw_http!r}", exit_code=1)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
