@@ -54,7 +54,6 @@ import functools
 import hashlib
 import io
 import json
-import os
 import re
 import re._parser as _re_parser
 import sqlite3
