@@ -937,38 +937,81 @@ def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
     return seen, unreadable
 
 
-_LINE_SPLIT = re.compile(rb"\r\n|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e]")
-# F-9: the trailing-separator test must anchor at the very end of the
-# chunk; searching the last two bytes also matched a separator in the
-# penultimate position (e.g. a CR-only file ending "...\rX" at EOF),
-# which popped and lost the final event.
-_LINE_SPLIT_END = re.compile(rb"(?:\r\n|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e])\Z")
+_LINE_SPLIT = re.compile(rb"\r\n|\xe2\x80[\xa8\xa9]|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e]")
+_LINE_SPLIT_END = re.compile(rb"(?:\r\n|\xe2\x80[\xa8\xa9]|\xc2\x85|[\n\r\x0b\x0c\x1c\x1d\x1e])\Z")
 
 
 def _event_lines(path: Path):
-    """(line number, bytes) of each non-blank line. Splits on the same
-    boundaries str.splitlines() used before streaming (LF, CRLF, CR, VT,
-    FF, FS/GS/RS, NEL as its UTF-8 bytes) so CR-separated files still count
-    as multiple events; every separator byte is ASCII or the exact UTF-8
-    encoding of U+0085, so none can occur inside a multibyte character. A
-    chunk over MAX_FILE_BYTES (one LF line) is drained without buffering
-    and yielded as None."""
+    """(line number, bytes) of each non-blank splitlines() segment. Splits
+    on every str.splitlines() boundary (LF, CRLF, CR, VT, FF, FS/GS/RS,
+    NEL U+0085 and LS/PS U+2028/U+2029 as their UTF-8 bytes); every
+    separator is ASCII or an exact UTF-8 encoding, so none can occur
+    inside a multibyte character. The size cap applies per segment, not
+    per LF chunk: an oversized segment is drained without buffering and
+    yielded as None once, with line numbers counting each segment."""
+    lineno = 0
+    seg = bytearray()
+    oversized = False
+    has_content = False
+    pending = b""
+    ready: list[tuple[int, bytes | None]] = []
+
+    def add(frag: bytes) -> None:
+        nonlocal oversized, has_content
+        if not frag:
+            return
+        has_content = True
+        if oversized:
+            return
+        if len(seg) + len(frag) > MAX_FILE_BYTES:
+            oversized = True
+            seg.clear()
+            return
+        seg.extend(frag)
+
+    def finish() -> None:
+        nonlocal lineno, oversized, has_content
+        lineno += 1
+        if oversized:
+            ready.append((lineno, None))
+        elif seg.strip():
+            ready.append((lineno, bytes(seg)))
+        seg.clear()
+        oversized = False
+        has_content = False
+
     with path.open("rb") as handle:
-        lineno = 0
-        while line := handle.readline(MAX_FILE_BYTES + 1):
-            if len(line) > MAX_FILE_BYTES:
-                while line and not line.endswith(b"\n"):
-                    line = handle.readline(MAX_FILE_BYTES)
-                lineno += 1
-                yield lineno, None
-                continue
-            parts = _LINE_SPLIT.split(line)
-            if _LINE_SPLIT_END.search(line):
-                parts.pop()  # trailing separator: splitlines() adds no extra empty line
-            for part in parts:
-                lineno += 1
-                if part.strip():
-                    yield lineno, part
+        while True:
+            block = handle.read(65536)
+            if not block:
+                break
+            data = pending + block
+            pending = b""
+            ready = []
+            pos = 0
+            for match in _LINE_SPLIT.finditer(data):
+                add(data[pos:match.start()])
+                finish()
+                pos = match.end()
+            tail = data[pos:]
+            # Hold a trailing partial separator (or CR that may become
+            # CRLF) so a separator split across blocks is one boundary.
+            for suffix in (b"\xe2\x80", b"\r", b"\xc2", b"\xe2"):
+                if tail.endswith(suffix):
+                    pending = suffix
+                    tail = tail[:-len(suffix)]
+                    break
+            add(tail)
+            yield from ready
+    ready = []
+    if pending == b"\r":
+        finish()
+    else:
+        if pending:
+            add(pending)
+        if has_content:
+            finish()
+    yield from ready
 
 
 def _parse_event(line: bytes | None) -> Any:
@@ -1160,28 +1203,66 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                             + "\n"
                         )
                         written += 1
+            out.flush()
+            os.fsync(out.fileno())
     except BaseException:
         stage_path.unlink(missing_ok=True)  # F-12: a crash must not leak the stage file
         raise
-    # F-11: valid events' verdicts commit even when another line is
-    # malformed. Discarding the whole run suppresses real detections
-    # until the inbox is fixed (fail-open for detection); the malformed
-    # line itself produced no verdict, so a corrected rerun is not
-    # dedup-suppressed for it. Exit stays 1 via errors= below, as
-    # before the staging change. F-10: with nothing staged, do not
-    # touch the verdicts file at all (no torn-line newline, no create).
-    if written:
-        with verdicts_path.open("a") as real, stage_path.open(encoding="utf-8") as staged:
-            if torn:
-                # A killed run left a partial verdict: close that line so the next one is not glued onto it.
-                real.write("\n")
-            shutil.copyfileobj(staged, real)
-    stage_path.unlink(missing_ok=True)
+    # F-5: any bad event line discards this run's staged verdicts
+    # fail-closed (exit 2, verdicts_written=0, real file untouched);
+    # a corrected rerun re-verdicts every event. F-10: with nothing
+    # staged and no bad line, do not touch the verdicts file at all.
     errors += tally["errors"] + failed_batches
+    if tally["errors"]:
+        written = 0
+        stage_path.unlink(missing_ok=True)
+    elif written:
+        # F-23: commit atomically -- build the merged file beside the
+        # target, fsync it, then rename over the target, so a crash
+        # during the copy leaves the original verdicts file intact.
+        target = verdicts_path.resolve() if verdicts_path.is_symlink() else verdicts_path
+        merged_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile("wb", dir=target.parent, delete=False) as merged:
+                merged_path = Path(merged.name)
+                if verdicts_path.is_file():
+                    with verdicts_path.open("rb") as existing, stage_path.open("rb") as staged:
+                        shutil.copyfileobj(existing, merged)
+                        if torn:
+                            # A killed run left a partial verdict: close
+                            # that line so the next one is not glued to it.
+                            merged.write(b"\n")
+                        shutil.copyfileobj(staged, merged)
+                else:
+                    with stage_path.open("rb") as staged:
+                        shutil.copyfileobj(staged, merged)
+                merged.flush()
+                os.fsync(merged.fileno())
+            try:
+                mode = (verdicts_path.stat().st_mode & 0o7777) if verdicts_path.exists() else 0o644
+                os.chmod(merged_path, mode)
+            except OSError:
+                pass
+            os.replace(merged_path, target)
+            merged_path = None
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except BaseException:
+            if merged_path is not None:
+                merged_path.unlink(missing_ok=True)
+            stage_path.unlink(missing_ok=True)
+            raise
+        stage_path.unlink(missing_ok=True)
+    else:
+        stage_path.unlink(missing_ok=True)
     print(f"pack_hash={pack_hash(pack)} rules_bound={len(rules)} events={tally['events']}")
     print(f"verdicts_written={written} errors={errors}")
     print(f"verdicts_deduped={deduped}")
-    return 1 if errors else 0
+    return 2 if tally["errors"] else (1 if errors else 0)
 
 
 def emit(report, result):
