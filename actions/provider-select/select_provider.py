@@ -105,10 +105,7 @@ def probe(provider, cfg):
                 "deepseek": "deepseek_http_status", "qwen": "qwen_http_status",
                 "openrouter": "openrouter_http_status"}[provider]
     http = cfg.get(http_key) or None
-    try:
-        http = int(str(http).strip()) if http else None
-    except (TypeError, ValueError):
-        http = None  # same non-numeric guard classify() applies (F-11)
+    http = int(http) if http else None
     path = cfg.get(file_key)
     if path:
         captured = Path(path).exists()
@@ -138,22 +135,14 @@ def probe(provider, cfg):
 def _file_exit(cfg, provider, http):
     """Exit code of the call behind an injected probe file.
 
-    Trust boundary: the composite action pins every *_PROBE_EXIT_CODE env
-    var to "" (step env beats job env / $GITHUB_ENV), so a caller-supplied
-    exit code can never forge success through the composite. Only direct
-    script use may supply one, and there a non-numeric value ('abc',
-    '1.0', ...) fails closed to the default below instead of raising.
-    Without an explicit code, a captured invocation counts as failed, so a
-    local launch failure is never read as a provider response; success is
-    proven only by a 2xx HTTP status, and the `muse usage` preflight keeps
-    0 (its normal output matches no pattern).
+    Without one, a captured provider invocation counts as failed, so a local
+    launch failure is never read as a provider response. A 2xx status proves
+    success, and the `muse usage` preflight keeps 0 (its normal output matches
+    no pattern).
     """
     raw = cfg.get(f"{provider}_probe_exit_code", "")
     if raw not in ("", None):
-        try:
-            return int(str(raw).strip())
-        except (TypeError, ValueError):
-            pass  # fall through to the fail-closed default
+        return int(raw)
     return 0 if provider == "muse" or (http is not None and 200 <= http < 300) else 1
 
 

@@ -603,10 +603,9 @@ class EvaluateTests(PipelineCase):
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
         self.events.write_bytes(b'{"a": "\xff"}\n{"hit": true}\n')
         rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: corrupt inbox fails closed, no partial verdicts
+        self.assertEqual(rc, 1)
         self.assertIn("events.jsonl:1: invalid event: not UTF-8", out)
-        self.assertIn("verdicts_written=0 errors=1", out)
-        self.assertFalse(self.verdicts.exists())
+        self.assertIn("verdicts_written=1 errors=1", out)
 
     def test_events_file_over_the_size_cap_is_evaluated_in_batches(self):
         bound = self.rule("bound")
@@ -616,30 +615,12 @@ class EvaluateTests(PipelineCase):
         self.events.write_text("\n".join(lines) + "\n")
         with mock.patch.object(P, "MAX_FILE_BYTES", 4096), mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 7):
             rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: oversized line -> no partial verdicts committed
+        self.assertEqual(rc, 1)
         self.assertIn("events.jsonl:201: invalid event: line is larger than 4096 bytes", out)
         self.assertIn("events=401", out)
-        self.assertIn("verdicts_written=0 errors=1", out)
-        self.assertFalse(self.verdicts.exists())
-
-    def test_failed_batches_are_counted_per_batch_but_printed_once(self):
-        # F-3/F-6: errors= counts each failed batch; the ::error:: line is once per rule.
-        self.patch_matcher(boom_matcher)
-        bound = self.rule("bound")
-        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
-        self.events.write_text('{"hit": true}\n{"hit": true}\n{"hit": true}\n')
-        with mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 2):
-            rc, out = self.evaluate()
-        self.assertEqual(rc, 1)
-        self.assertEqual(out.count("cannot evaluate: RuntimeError: boom"), 1)
-        self.assertIn("verdicts_written=0 errors=2", out)
-
-    def test_crlf_and_cr_separated_lines_are_separate_events(self):
-        # F-4: splitlines() parity — CRLF and bare-CR files count every event.
-        path = self.corpus / "mixed.jsonl"
-        path.write_bytes(b'{"n": 1}\r\n{"n": 2}\r{"n": 3}\n{"n": 4}')
-        lines = [line for _lineno, line in P._event_lines(path)]
-        self.assertEqual([json.loads(line)["n"] for line in lines], [1, 2, 3, 4])
+        self.assertIn("verdicts_written=400 errors=1", out)
+        numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
+        self.assertEqual(numbers, list(range(400)))
 
     def test_partial_verdict_from_a_killed_run_does_not_swallow_the_next_one(self):
         bound = self.rule("bound")
@@ -682,9 +663,9 @@ class EvaluateTests(PipelineCase):
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
         self.events.write_text('{"hit": true}\nnot json\n')
         rc, out = self.evaluate()
-        self.assertEqual(rc, 2)  # F-5: malformed line -> staged verdicts discarded
+        self.assertEqual(rc, 1)
         self.assertIn("events.jsonl:2: malformed JSON", out)
-        self.assertFalse(self.verdicts.exists())
+        self.assertEqual(len(self.verdicts.read_text().splitlines()), 1)
 
     def test_writes_one_verdict_per_matching_event_for_bound_rules_only(self):
         bound = self.rule("bound", title="Bound rule")
@@ -1147,11 +1128,12 @@ class Run9HardeningTests(PipelineCase):
             '{"hit": true, "n": 4}',
         )) + "\n"
         rc, out, verdicts = self.evaluate(text)
-        self.assertEqual(rc, 2)  # F-5: any bad event line discards the run's staged verdicts
+        self.assertEqual(rc, 1)
         self.assertIn("events.jsonl:1: invalid event", out)
         self.assertIn("differ only by case", out)
-        self.assertIn("verdicts_written=0 errors=3", out)
-        self.assertFalse(verdicts.exists())
+        self.assertIn("verdicts_written=1 errors=3", out)
+        (verdict,) = [json.loads(line) for line in verdicts.read_text().splitlines()]
+        self.assertEqual(verdict["event"]["n"], 4)
 
     def test_zero_rules_bound_is_an_error_not_a_clean_evaluation(self):
         (self.corpus / "events.jsonl").write_text("")

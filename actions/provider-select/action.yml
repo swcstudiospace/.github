@@ -72,7 +72,7 @@ inputs:
     required: false
     default: ""
   muse_probe_exit_code:
-    description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A muse capture without an HTTP status counts as a successful preflight (0)."
+    description: "Exit code of the `muse usage` call captured in muse_usage_output_file. Empty means 0 (the preflight succeeded); pass the real code when it failed."
     required: false
     default: ""
   claude_probe_output_file:
@@ -80,7 +80,7 @@ inputs:
     required: false
     default: ""
   claude_probe_exit_code:
-    description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A capture counts as failed unless a 2xx HTTP status is supplied."
+    description: "Exit code of the Claude call captured in claude_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
     required: false
     default: ""
   claude_http_status:
@@ -92,7 +92,7 @@ inputs:
     required: false
     default: ""
   deepseek_probe_exit_code:
-    description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A capture counts as failed unless a 2xx HTTP status is supplied."
+    description: "Exit code of the DeepSeek call captured in deepseek_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
     required: false
     default: ""
   deepseek_http_status:
@@ -104,7 +104,7 @@ inputs:
     required: false
     default: ""
   qwen_probe_exit_code:
-    description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A capture counts as failed unless a 2xx HTTP status is supplied."
+    description: "Exit code of the Qwen call captured in qwen_probe_output_file. Empty counts as a failed call (non-zero)."
     required: false
     default: ""
   openrouter_probe_output_file:
@@ -112,7 +112,7 @@ inputs:
     required: false
     default: ""
   openrouter_probe_exit_code:
-    description: "Deprecated and ignored (pinned to \"\" in the step env): a caller-supplied exit code could forge success. A capture counts as failed unless a 2xx HTTP status is supplied."
+    description: "Exit code of the OpenRouter call captured in openrouter_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
     required: false
     default: ""
   openrouter_http_status:
@@ -183,14 +183,11 @@ runs:
         MUSE_USAGE_COMMAND: "muse usage"
         MUSE_HTTP_STATUS: ""
         QWEN_HTTP_STATUS: ""
-        # Probe exit codes are NOT caller-supplied: pinned "" like the keys
-        # above, so no caller/job env can forge a 0 for a failed capture.
-        # Prove success with a 2xx *_http_status input instead.
-        MUSE_PROBE_EXIT_CODE: ""
-        CLAUDE_PROBE_EXIT_CODE: ""
-        DEEPSEEK_PROBE_EXIT_CODE: ""
-        QWEN_PROBE_EXIT_CODE: ""
-        OPENROUTER_PROBE_EXIT_CODE: ""
+        MUSE_PROBE_EXIT_CODE: ${{ inputs.muse_probe_exit_code }}
+        CLAUDE_PROBE_EXIT_CODE: ${{ inputs.claude_probe_exit_code }}
+        DEEPSEEK_PROBE_EXIT_CODE: ${{ inputs.deepseek_probe_exit_code }}
+        QWEN_PROBE_EXIT_CODE: ${{ inputs.qwen_probe_exit_code }}
+        OPENROUTER_PROBE_EXIT_CODE: ${{ inputs.openrouter_probe_exit_code }}
         SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
