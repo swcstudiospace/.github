@@ -30,6 +30,8 @@
 #   - Expired entries are surfaced: this run re-opens/updates a single
 #     `quarantine-expired` issue. CI failing on expiry is the adopting
 #     repo's own check, not this workflow's.
+#   - The model runs in a read-only job; only the publish job, where no
+#     model runs, holds a write token.
 name: Flaky Test Quarantine (reusable)
 
 on:
@@ -83,20 +85,18 @@ permissions:
   contents: read
 
 jobs:
-  quarantine:
+  draft:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
       actions: read
     steps:
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,8 +117,9 @@ jobs:
           set -euo pipefail
           mkdir -p reports
           if [ -n "$TEST_REPORT_ARTIFACT" ]; then
-            gh api "repos/${{ github.repository }}/actions/artifacts?name=${TEST_REPORT_ARTIFACT}&per_page=30" \
-              --jq '.artifacts[] | select(.expired == false) | .id' > artifact-ids.txt || true
+            since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${TEST_REPORT_ARTIFACT}&per_page=100" \
+              --jq ".artifacts[] | select(.expired == false and .created_at >= \"${since}\") | .id" > artifact-ids.txt
             while IFS= read -r aid; do
               [ -n "$aid" ] || continue
               gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
@@ -198,12 +199,12 @@ jobs:
         run: |
           set -euo pipefail
           since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
-          gh api "repos/${{ github.repository }}/actions/runs?created=>=${since}&per_page=100" \
-            --jq '[.workflow_runs[] | {workflow: .name, head: .head_sha, conclusion: .conclusion}]' \
-            > runs.json || echo '[]' > runs.json
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?created=>=${since}&per_page=100" \
+            --jq '.workflow_runs[] | {workflow: .name, head: .head_sha, conclusion: .conclusion}' \
+            > runs.jsonl
           python3 - <<'PY'
           import collections, json
-          runs = json.load(open("runs.json", encoding="utf-8"))
+          runs = [json.loads(line) for line in open("runs.jsonl", encoding="utf-8")]
           groups = collections.defaultdict(set)
           counts = collections.Counter()
           for r in runs:
@@ -219,32 +220,14 @@ jobs:
           print(f"mixed-head groups={len(mixed)}")
           PY
 
-      - name: Surface expired quarantines
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          stats = json.load(open("flake-stats.json", encoding="utf-8"))
-          if not stats["expired"]:
-              raise SystemExit(0)
-          lines = ["Expired quarantine entries still present in .github/muse-quarantine.json:", ""]
-          for e in stats["expired"]:
-              lines.append(f"- {e.get('test')} (expired {e.get('expiry')}, issue {e.get('issue')})")
-          open("expired.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
-          PY
-          if [ -f expired.md ]; then
-            existing="$(gh issue list --state open --search "quarantine-expired in:title" \
-              --json number --jq '.[0].number // empty')"
-            if [ -n "$existing" ]; then
-              gh issue comment "$existing" --body-file expired.md
-            else
-              gh issue create --title "quarantine-expired: entries past expiry" \
-                --label flake-quarantine --body-file expired.md || \
-              gh issue create --title "quarantine-expired: entries past expiry" --body-file expired.md
-            fi
-          fi
+      - name: Hand the statistics to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-test-quarantine-record
+          path: flake-stats.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
@@ -277,9 +260,77 @@ jobs:
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
 
+      - name: Hand the model's answer to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-test-quarantine-answer
+          path: verdict-raw.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  quarantine:
+    needs: draft
+    # Expired entries are surfaced even when drafting failed; the answer
+    # download below then fails the job.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download the statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flaky-test-quarantine-record
+          path: ${{ runner.temp }}/record
+
+      - name: Surface expired quarantines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/flake-stats.json" .
+          python3 - <<'PY'
+          import json
+          stats = json.load(open("flake-stats.json", encoding="utf-8"))
+          if not stats["expired"]:
+              raise SystemExit(0)
+          lines = ["Expired quarantine entries still present in .github/muse-quarantine.json:", ""]
+          for e in stats["expired"]:
+              lines.append(f"- {e.get('test')} (expired {e.get('expiry')}, issue {e.get('issue')})")
+          open("expired.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          PY
+          if [ -f expired.md ]; then
+            gh label create flake-quarantine --force
+            existing="$(gh issue list --state open --search "quarantine-expired in:title" \
+              --json number --jq '.[0].number // empty')"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body-file expired.md
+            else
+              gh issue create --title "quarantine-expired: entries past expiry" \
+                --label flake-quarantine --body-file expired.md
+            fi
+          fi
+
+      - name: Download the model's answer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flaky-test-quarantine-answer
+          path: ${{ runner.temp }}/answer
+
       - name: Validate verdict
         run: |
           set -euo pipefail
+          cp "$RUNNER_TEMP/answer/verdict-raw.txt" .
           python3 - <<'PY'
           import json, sys
           raw = open("verdict-raw.txt", encoding="utf-8").read()
@@ -322,15 +373,11 @@ jobs:
           # Dedupe: a flagged test with an OPEN tracking issue reuses it -
           # re-running this workflow must not open a fresh issue per test
           # per run (review finding, PR #18).
+          subprocess.run(["gh", "label", "create", "flake-quarantine", "--force"], check=True)
           listed = subprocess.run(["gh", "issue", "list", "--label", "flake-quarantine",
-                                   "--state", "open", "--json", "title,number"],
-                                  capture_output=True, text=True, check=False)
-          open_issues = {}
-          if listed.returncode == 0:
-              try:
-                  open_issues = {i["title"]: str(i["number"]) for i in json.loads(listed.stdout or "[]")}
-              except (json.JSONDecodeError, KeyError, TypeError):
-                  open_issues = {}
+                                   "--state", "open", "--limit", "1000", "--json", "title,number"],
+                                  stdout=subprocess.PIPE, text=True, check=True)
+          open_issues = {i["title"]: str(i["number"]) for i in json.loads(listed.stdout)}
           def porcelain_paths():
               out = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, check=False)
               paths = set()
@@ -355,9 +402,8 @@ jobs:
               else:
                   out = subprocess.run(["gh", "issue", "create", "--title", title,
                                         "--label", "flake-quarantine", "--body-file", "issue-body.md"],
-                                       capture_output=True, text=True, check=False)
-                  url = out.stdout.strip()
-                  number = url.rstrip("/").split("/")[-1] if url else ""
+                                       stdout=subprocess.PIPE, text=True, check=True)
+                  number = out.stdout.strip().rstrip("/").split("/")[-1]
               if test not in known:
                   data.setdefault("quarantined", []).append(
                       {"test": test, "issue": number, "expiry": expiry,
@@ -392,8 +438,11 @@ jobs:
             while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
             git commit -m "chore: quarantine flaky tests"
             git push --force-with-lease origin "$branch"
-            gh pr create --head "$branch" --title "Quarantine flaky tests" \
-              --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry." || true
+            existing="$(gh pr list --head "$branch" --json number --jq '.[0].number // empty')"
+            if [ -z "$existing" ]; then
+              gh pr create --head "$branch" --title "Quarantine flaky tests" \
+                --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry."
+            fi
           fi
 
       - name: Write summary

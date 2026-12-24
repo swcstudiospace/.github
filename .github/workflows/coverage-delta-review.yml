@@ -24,6 +24,8 @@
 #   - Drafted tests are applied as NEW files only; an existing path is
 #     skipped and noted, never overwritten.
 #   - The delta table is deterministic; Muse cannot edit its numbers.
+#   - The model runs in a read-only job; only the publish job, where no
+#     model runs, holds a write token.
 name: Coverage Delta Review (reusable)
 
 on:
@@ -72,19 +74,17 @@ permissions:
   contents: read
 
 jobs:
-  review:
+  draft:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
     steps:
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Checkout org CI home (for composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,6 +150,15 @@ jobs:
           print(f"changed={len(rows)} critical_gaps={len(critical_gaps)}")
           PY
 
+      - name: Hand the delta to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-delta-record-${{ inputs.pr-number }}
+          path: coverage-delta.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Install Muse binary
         uses: ./.org-ci/actions/install-muse-cli
 
@@ -186,6 +195,47 @@ jobs:
         run: |
           set -euo pipefail
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
+
+      - name: Hand the model's answer to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-delta-answer-${{ inputs.pr-number }}
+          path: verdict-raw.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  review:
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download the delta
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-delta-record-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/record
+
+      - name: Download the model's answer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-delta-answer-${{ inputs.pr-number }}
+          path: ${{ runner.temp }}/answer
+
+      - name: Stage the handed-over files
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/record/coverage-delta.json" "$RUNNER_TEMP/answer/verdict-raw.txt" .
 
       - name: Validate verdict
         run: |
@@ -285,9 +335,12 @@ jobs:
             while IFS= read -r f; do git add "$f"; done < written.txt
             git commit -m "test: drafted coverage tests for PR ${PR_NUMBER}"
             git push --force-with-lease origin "$branch"
-            gh pr create --head "$branch" \
-              --title "Drafted tests for coverage gaps in #${PR_NUMBER}" \
-              --body "Tests drafted by coverage-delta-review for material gaps. New files only; skipped existing paths are listed in the workflow artifact." || true
+            existing="$(gh pr list --head "$branch" --json number --jq '.[0].number // empty')"
+            if [ -z "$existing" ]; then
+              gh pr create --head "$branch" \
+                --title "Drafted tests for coverage gaps in #${PR_NUMBER}" \
+                --body "Tests drafted by coverage-delta-review for material gaps. New files only; skipped existing paths are listed in the workflow artifact."
+            fi
           fi
 
       - name: Write summary
