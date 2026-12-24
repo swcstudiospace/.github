@@ -745,6 +745,41 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         # as not-captured (provider-outage), never crash the selector.
         self.assert_outage("muse", muse_usage_output_file=str(FIX))
 
+    def test_qwen_capture_succeeds_with_2xx_http_status_through_composite(self):
+        # F-51: _file_exit requires a 2xx status to prove a qwen capture
+        # succeeded, so the composite must wire qwen_http_status (it was
+        # pinned to "" with no input, making those proofs unreachable).
+        fd, benign = tempfile.mkstemp(suffix=".txt")
+        try:
+            os.write(fd, b"review complete\n")
+            os.close(fd)
+            p, d = run_select(composite_env(
+                backoff_seconds="0",
+                muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
+                claude_probe_output_file=str(FIX / "claude-usage-exhausted.txt"),
+                deepseek_probe_output_file=str(FIX / "deepseek-usage-exhausted.txt"),
+                qwen_probe_output_file=benign, qwen_http_status="200"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(d["provider"], "qwen")
+            self.assertEqual(d["evidence"][-1]["classification"], "ok")
+        finally:
+            Path(benign).unlink(missing_ok=True)
+
+    def test_qwen_http_status_sole_signal_classifies_through_composite(self):
+        # F-51: without a capture file, a sole qwen_http_status must
+        # classify (402 advances to openrouter; 200 selects qwen), not
+        # fall through to the no-preflight tentative selection.
+        base = dict(backoff_seconds="0",
+                    muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
+                    claude_probe_output_file=str(FIX / "claude-usage-exhausted.txt"),
+                    deepseek_probe_output_file=str(FIX / "deepseek-usage-exhausted.txt"))
+        p, d = run_select(composite_env(**base, qwen_http_status="402"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "openrouter")
+        p, d = run_select(composite_env(**base, qwen_http_status="200"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "qwen")
+
     def test_malformed_http_status_sole_signal_fails_closed(self):
         # F-14/F-20: a non-numeric status as the only signal is a
         # malformed failed call for every provider, not a tentative-ok
@@ -875,6 +910,15 @@ class CompositeWiringTests(unittest.TestCase):
                             ("OPENROUTER_PROBE_EXIT_CODE", "openrouter_probe_exit_code")):
             self.assertIn(f'{var}: ""', self.yml)
             self.assertNotIn(f"${{{{ inputs.{source} }}}}", self.yml)
+
+    def test_composite_wires_qwen_http_status_unpinned(self):
+        # F-51: like claude/deepseek/openrouter, qwen_http_status is a
+        # declared input wired into the step env -- never pinned to "".
+        self.assertEqual(self._input_default("qwen_http_status"), "")
+        m = re.search(r"(?m)^\s+QWEN_HTTP_STATUS:\s*(\$\{\{.*\}\})\s*$", self.yml)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "${{ inputs.qwen_http_status }}")
+        self.assertNotIn('QWEN_HTTP_STATUS: ""', self.yml)
 
     def test_composite_wires_actor_to_github_actor_only(self):
         m = re.search(r"(?m)^\s+ACTOR:\s*(\$\{\{.*\}\})\s*$", self.yml)
