@@ -764,22 +764,19 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assertEqual(d["reason"], "failed-malformed-output")
 
     def test_malformed_http_status_beside_probe_file_fails_closed(self):
-        # F-29/F-41: a non-numeric status beside an ok probe file vetoes
-        # success (malformed-output, built directly -- not via pattern
-        # matching), but a genuine failure classification from the capture
-        # (claude usage-exhausted) is preserved, not discarded in favour
-        # of malformed-output.
+        # F-29: a non-numeric status beside a probe file is malformed-output,
+        # never dropped into classify(http_status=None) -- muse's default-0
+        # must not read an ok capture as success, and claude's exhausted
+        # capture must not advance on the strength of the file alone.
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-ok.txt"),
                            "MUSE_HTTP_STATUS": "abc"})
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertEqual(d["reason"], "failed-malformed-output")
         p, d = run_select({"MUSE_USAGE_OUTPUT_FILE": str(FIX / "muse-usage-exhausted.txt"),
                            "CLAUDE_PROBE_OUTPUT_FILE": str(FIX / "claude-usage-exhausted.txt"),
-                           "CLAUDE_HTTP_STATUS": "abc", "DEEPSEEK_PROBE_OUTPUT_FILE": str(FIX / "deepseek-usage-exhausted.txt")})
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d["provider"], "qwen")
-        self.assertTrue(any(e["provider"] == "claude" and e["classification"] == "usage-exhausted"
-                            for e in d["evidence"]))
+                           "CLAUDE_HTTP_STATUS": "abc"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(d["reason"], "failed-malformed-output")
 
     def test_classify_cli_missing_output_file_classifies_not_crashes(self):
         p = subprocess.run([sys.executable, str(ACTION / "classify.py"), "--provider", "claude",

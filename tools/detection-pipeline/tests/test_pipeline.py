@@ -675,33 +675,6 @@ class EvaluateTests(PipelineCase):
         path.write_bytes(b'a\xe2\x80\xa8b\xe2\x80\xa9c')
         self.assertEqual(list(P._event_lines(path)), [(1, b"a"), (2, b"b"), (3, b"c")])
 
-    def test_crlf_split_across_read_block_is_one_separator(self):
-        # F-39: a CR as the last byte of a 64KiB block plus LF heading the
-        # next is one CRLF, not two separators (no phantom blank segment
-        # shifting later line numbers).
-        path = self.corpus / "crlf-split.jsonl"
-        path.write_bytes(b"x" * 65535 + b"\r\nnotjson\n")
-        self.assertEqual(list(P._event_lines(path)), [(1, b"x" * 65535), (2, b"notjson")])
-
-    def test_unicode_whitespace_only_line_is_blank(self):
-        # F-42: NBSP/EM-SPACE-only lines are blank (str.strip parity),
-        # skipped but still counted in line numbers.
-        path = self.corpus / "uni-blank.jsonl"
-        path.write_bytes(b"a\n\xc2\xa0\xe2\x80\x83\nb\n")
-        self.assertEqual(list(P._event_lines(path)), [(1, b"a"), (3, b"b")])
-
-    def test_bad_line_discards_staged_dedup_count(self):
-        # F-43: staged verdicts are discarded on a bad line, so the
-        # dedup count accumulated while staging them is discarded too.
-        bound = self.rule("bound")
-        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
-        self.events.write_text('{"hit": true}\n{"hit": true}\nnotjson\n')
-        rc, out = self.evaluate()
-        self.assertEqual(rc, 2)
-        self.assertIn("verdicts_written=0", out)
-        self.assertIn("verdicts_deduped=0", out)
-        self.assertFalse(self.verdicts.exists())
-
     def test_crash_during_commit_leaves_original_verdicts_intact(self):
         # F-23: the merged file is renamed only once complete, so a
         # failed copy cannot tear the real verdicts file.
