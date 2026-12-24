@@ -332,10 +332,10 @@ jobs:
             git config user.name "muse-ci"
             git config user.email "muse-ci@users.noreply.github.com"
             git checkout -B "$branch"
-            while IFS= read -r f; do git add "$f"; done < written.txt
+            while IFS= read -r f || [ -n "$f" ]; do git add -- "$f"; done < written.txt
             git commit -m "test: drafted coverage tests for PR ${PR_NUMBER}"
             git push --force-with-lease origin "$branch"
-            existing="$(gh pr list --head "$branch" --json number --jq '.[0].number // empty')"
+            existing="$(gh pr list --head "$branch" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')"
             if [ -z "$existing" ]; then
               gh pr create --head "$branch" \
                 --title "Drafted tests for coverage gaps in #${PR_NUMBER}" \

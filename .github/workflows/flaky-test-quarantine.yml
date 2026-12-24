@@ -440,10 +440,10 @@ jobs:
             git config user.email "muse-ci@users.noreply.github.com"
             git checkout -B "$branch"
             git add .github/muse-quarantine.json
-            while IFS= read -r f; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
+            while IFS= read -r f || [ -n "$f" ]; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
             git commit -m "chore: quarantine flaky tests"
             git push --force-with-lease origin "$branch"
-            existing="$(gh pr list --head "$branch" --json number --jq '.[0].number // empty')"
+            existing="$(gh pr list --head "$branch" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')"
             if [ -z "$existing" ]; then
               gh pr create --head "$branch" --title "Quarantine flaky tests" \
                 --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry."
