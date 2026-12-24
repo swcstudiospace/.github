@@ -663,6 +663,51 @@ class SetupCoreGuardTests(unittest.TestCase):
             self.assertIn("working-directory: ${{ github.workspace }}", block, name)
 
 
+def composite_env(**inputs):
+    """The env the composite hands the script, with GitHub's input defaulting applied."""
+    text = (ACTION / "action.yml").read_text()
+    declared = text.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
+    defaults = dict(re.findall(r'(?ms)^  (\w+):\n.*?^    default: "([^"]*)"', declared))
+    wired = re.findall(r"(?m)^        ([A-Z_]+): \$\{\{ inputs\.(\w+) \}\}$", text)
+    # run_select points SELECTION_FILE into its own temp dir; keep it.
+    return {name: inputs.get(source, defaults[source]) for name, source in wired if source != "selection_file"}
+
+
+class CompositeProbeExitCodeTests(unittest.TestCase):
+    TRAP = str(FIX / "spawn-quota-wording-trap.txt")
+
+    def assert_outage(self, provider, **inputs):
+        p, d = run_select(composite_env(backoff_seconds="0", **inputs))
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(d["reason"], "failed-provider-outage")
+        self.assertEqual(d["evidence"][-1]["provider"], provider)
+
+    def test_captured_invocation_without_exit_code_never_advances_on_spawn_text(self):
+        self.assert_outage("claude", muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
+                           claude_probe_output_file=self.TRAP)
+
+    def test_exit_code_input_reaches_the_classifier(self):
+        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="127")
+
+    def test_missing_capture_file_is_not_a_success(self):
+        self.assert_outage("muse", muse_usage_output_file=str(FIX / "does-not-exist.txt"))
+
+    def test_non_integer_exit_code_is_a_failed_call(self):
+        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="1.0")
+
+    def test_unreadable_capture_file_is_not_a_success(self):
+        self.assert_outage("muse", muse_usage_output_file=str(FIX))  # a directory
+
+    def test_classify_cli_accepts_every_provider(self):
+        for provider in ("muse", "claude", "deepseek", "qwen", "openrouter"):
+            with self.subTest(provider=provider):
+                p = subprocess.run([sys.executable, str(ACTION / "classify.py"), "--provider", provider,
+                                    "--exit-code", "1", "--http-status", "429"],
+                                   capture_output=True, text=True, check=False)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(json.loads(p.stdout)["classification"], "usage-exhausted")
+
+
 class CompositeWiringTests(unittest.TestCase):
     """F-5: pin the composite boundary, where GH applies input defaults."""
 

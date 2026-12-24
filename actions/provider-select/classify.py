@@ -30,6 +30,8 @@ import json
 import re
 import sys
 
+PROVIDERS = ("muse", "claude", "deepseek", "qwen", "openrouter")
+
 CLASSES = ["usage-exhausted", "auth-invalid", "subscription-inactive",
            "provider-outage", "malformed-output"]
 
@@ -163,7 +165,7 @@ def result(provider, cls, matched, text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--provider", required=True, choices=["muse", "qwen", "openrouter"])
+    ap.add_argument("--provider", required=True, choices=PROVIDERS)
     ap.add_argument("--exit-code", type=int, default=0)
     ap.add_argument("--http-status", type=int, default=None)
     ap.add_argument("--output-file", default=None)

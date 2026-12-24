@@ -125,7 +125,15 @@ Inputs: `force_provider`, `actor`, `actor_permission` (deprecated,
 ignored — remove it), `provider_order`, `backoff_seconds`,
 `selection_file`, `muse_model`, `qwen_model`, `openrouter_model`,
 `muse_usage_output_file`, `qwen_probe_output_file`,
-`openrouter_probe_output_file`, `openrouter_http_status`.
+`openrouter_probe_output_file`, `openrouter_http_status`, and one
+`<provider>_probe_exit_code` per provider.
+
+Pass the captured call's exit code with every probe output file. Without it, a
+Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call (unless a
+2xx HTTP status is supplied): spawn errors classify `provider-outage` and
+unmatched text `malformed-output`. A `muse usage` capture without an exit code
+counts as a successful preflight. A missing or unreadable output file, or an
+exit code that is not an integer, is a failed call.
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order
