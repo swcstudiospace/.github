@@ -41,7 +41,7 @@ permissions:
 jobs:
   uplift:
     name: Uplift feature request
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     permissions:
       issues: write

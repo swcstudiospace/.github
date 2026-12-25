@@ -43,7 +43,7 @@ permissions:
 jobs:
   draft:
     name: Draft detection from intel
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     # One draft per intel drop at a time; a second run for the same drop queues.
     concurrency:
@@ -188,7 +188,7 @@ jobs:
   open-pr:
     name: Admit the draft and open the PR
     needs: draft
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     concurrency:
       group: detection-author-pr-${{ inputs.intel-path }}

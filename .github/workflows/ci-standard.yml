@@ -68,7 +68,7 @@ permissions:
 jobs:
   verify:
     name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04","ubuntu-26.04"]'), matrix.os) && vars.CI_RUNNER || matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     strategy:
       fail-fast: false
