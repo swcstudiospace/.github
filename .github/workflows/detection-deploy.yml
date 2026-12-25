@@ -284,8 +284,9 @@ jobs:
           def soak_report() -> tuple[dict | None, str]:
               """The evaluator host's soak report, or None and why this run cannot rely on one."""
               # Oldest first: the publisher keeps the oldest marked issue current.
-              issues = sorted(json.load(open("soak-issues.json")), key=lambda issue: issue["number"])
-              body = next((issue["body"] for issue in issues if MARKER in issue["body"]), None)
+              issues = sorted(json.load(open("soak-issues.json")), key=lambda issue: issue.get("number") or 0)
+              bodies = [issue.get("body") or "" for issue in issues]
+              body = next((text for text in bodies if MARKER in text), None)
               if body is None:
                   return None, "no open issue labelled soak-report carries the report marker"
               block = re.search(r"```json\s*\n(.*?)```", body, re.S)
