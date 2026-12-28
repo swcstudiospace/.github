@@ -85,6 +85,100 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 """
 
+FORK_ONLY_TOKEN_RUN = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: echo $GH_TOKEN
+"""
+
+FORK_ONLY_WORKFLOW_ENV_TOKEN = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo hello
+"""
+
+FORK_ONLY_STEP_ENV_TOKEN = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo found
+        env:
+          GH_TOKEN: literal-value
+"""
+
+FORK_ONLY_ENV_DUMP = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: printenv
+        env:
+          SESSION: ${{ github.token }}
+"""
+
+FORK_ONLY_TOKEN_SUBSTRING_KEY = """name: ok
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      MY_GITHUB_TOKEN_BACKUP_URL: https://example.invalid/backup
+    steps:
+      - run: echo hello
+"""
+
+FORK_ONLY_GH_AUTH = """name: bad
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  a:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: gh auth token
+"""
+
 OVER_CAP_SECOND = """name: bad
 on:
   workflow_dispatch:
@@ -134,6 +228,21 @@ class HardeningGuardTests(unittest.TestCase):
         p = run_guard({"bad.yml": FORK_ONLY_CHECKOUT})
         self.assertEqual(p.returncode, 1)
         self.assertIn("fork guard", p.stdout)
+
+    def test_fork_only_token_bearing_jobs_fail(self):
+        for name, body in (("run", FORK_ONLY_TOKEN_RUN),
+                           ("workflow env", FORK_ONLY_WORKFLOW_ENV_TOKEN),
+                           ("step env", FORK_ONLY_STEP_ENV_TOKEN),
+                           ("env dump", FORK_ONLY_ENV_DUMP),
+                           ("gh auth", FORK_ONLY_GH_AUTH)):
+            with self.subTest(name=name):
+                p = run_guard({"bad.yml": body})
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("fork PRs but uses", p.stdout)
+
+    def test_fork_only_token_substring_key_name_stays_inert(self):
+        p = run_guard({"ok.yml": FORK_ONLY_TOKEN_SUBSTRING_KEY})
+        self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_second_over_cap_timeout_fails(self):
         p = run_guard({"bad.yml": OVER_CAP_SECOND})

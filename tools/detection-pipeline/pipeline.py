@@ -177,7 +177,7 @@ def load_events_file(path: Path):
         return []
     try:
         if path.suffix == ".jsonl":
-            return [json.loads(line) for line in text.splitlines() if line.strip()]
+            return [json.loads(line.removesuffix("\r")) for line in text.split("\n") if line.strip()]
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         # A malformed fixture/baseline/event file is a data verdict with the
@@ -322,10 +322,10 @@ def _sequence_is_catastrophic(seq: Any) -> bool:
             for alternative in arg[1]:
                 if _sequence_is_catastrophic(alternative):
                     return True
-        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP) and _sequence_is_catastrophic(
-            _wrapped_subpattern(arg)
-        ):
-            return True
+        elif op in (_re_parser.SUBPATTERN, _re_parser.ATOMIC_GROUP):
+            wrapped = _wrapped_subpattern(arg)
+            if _sequence_is_catastrophic(wrapped):
+                return True
     return False
 
 
@@ -371,6 +371,26 @@ def _cell(value):
     if isinstance(value, (list, dict)):
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
     return str(value)
+
+
+def _int64_out_of_range(value: object) -> int | None:
+    """The first int outside SQLite's signed 64-bit range anywhere in `value`, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if not -(2 ** 63) <= value <= 2 ** 63 - 1 else None
+    iterable: Any
+    if isinstance(value, dict):
+        iterable = value.values()
+    elif isinstance(value, list):
+        iterable = value
+    else:
+        return None
+    for child in iterable:
+        found = _int64_out_of_range(child)
+        if found is not None:
+            return found
+    return None
 
 
 def _columns(events, extra):
@@ -962,6 +982,8 @@ def _parse_event(line: bytes | None) -> Any:
     parsed = json.loads(text)
     _columns([parsed], set())
     if isinstance(parsed, dict):
+        if (offender := _int64_out_of_range(parsed)) is not None:
+            raise ValueError(f"integer {offender} is outside the int64 range")
         for value in parsed.values():
             if isinstance(value, str):
                 value.encode("utf-8")

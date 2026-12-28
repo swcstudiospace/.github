@@ -74,7 +74,7 @@ permissions:
 jobs:
   triage:
     name: Triage SAST findings
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: write

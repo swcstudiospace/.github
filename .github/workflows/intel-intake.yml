@@ -48,7 +48,7 @@ permissions:
 jobs:
   fetch:
     name: Fetch and dedupe intel
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -130,7 +130,7 @@ jobs:
     name: Map intel to ATT&CK
     needs: fetch
     if: needs.fetch.outputs.count != '0'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -203,7 +203,7 @@ jobs:
   file:
     name: File the drops as a PR
     needs: [fetch, map]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     concurrency:
       group: intel-intake

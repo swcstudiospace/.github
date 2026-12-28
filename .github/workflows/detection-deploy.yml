@@ -44,7 +44,7 @@ jobs:
   # run: the two real jobs below are skipped by `if`, which reads as success.
   mode:
     name: Check the mode
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions: {}
     steps:
@@ -69,7 +69,7 @@ jobs:
     name: Record the deployed pack (deterministic)
     needs: mode
     if: inputs.mode == 'deploy'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     # A deploy record runs on every push to main and installs the pinned
     # toolchain, so its token only reads code and writes one issue.
@@ -168,7 +168,7 @@ jobs:
     name: Promote soaked shadow bindings (deterministic)
     needs: mode
     if: inputs.mode == 'promote-check'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: detection-deploy-promote
@@ -284,8 +284,9 @@ jobs:
           def soak_report() -> tuple[dict | None, str]:
               """The evaluator host's soak report, or None and why this run cannot rely on one."""
               # Oldest first: the publisher keeps the oldest marked issue current.
-              issues = sorted(json.load(open("soak-issues.json")), key=lambda issue: issue["number"])
-              body = next((issue["body"] for issue in issues if MARKER in issue["body"]), None)
+              issues = sorted(json.load(open("soak-issues.json")), key=lambda issue: issue.get("number") or 0)
+              bodies = [issue.get("body") or "" for issue in issues]
+              body = next((text for text in bodies if MARKER in text), None)
               if body is None:
                   return None, "no open issue labelled soak-report carries the report marker"
               block = re.search(r"```json\s*\n(.*?)```", body, re.S)

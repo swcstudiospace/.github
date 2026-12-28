@@ -43,7 +43,7 @@ permissions:
 jobs:
   scan:
     name: Pin audit (scan + report)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -170,7 +170,7 @@ jobs:
     name: Pin audit (fix PR)
     needs: scan
     if: inputs.fix-pr
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       # Write scopes live ONLY on this opt-in job: a report-only caller

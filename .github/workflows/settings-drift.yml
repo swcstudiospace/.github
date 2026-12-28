@@ -40,7 +40,7 @@ permissions:
 jobs:
   drift:
     name: Settings drift
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
