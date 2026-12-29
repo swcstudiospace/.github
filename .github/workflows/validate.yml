@@ -62,6 +62,9 @@ jobs:
       - name: setup-core tests
         run: python3 -m unittest discover -s actions/setup-core/tests
 
+      - name: Review escalation tests
+        run: python3 -m unittest discover -s tools/review-escalation/tests
+
       # Installs the org-pinned Sigma toolchain so the real-matcher tests run
       # (without it they skip), and so a Dependabot bump of those pins is
       # exercised by this gate.

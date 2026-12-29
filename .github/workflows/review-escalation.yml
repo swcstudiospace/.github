@@ -1,0 +1,75 @@
+# Review Escalation Continuum (Runner Upgrades W5, GITHUB-1): sweeps the
+# estate's reviewed repos for the two ways a PR review stalls unnoticed -
+# a SILENT round (the review run completed but no verdict was posted;
+# specimen agent-substrate PR #551, 2026-12-27) and NON-CONVERGENCE (two
+# or more rounds recorded without the score reaching the gate). On either
+# condition the sweep posts an escalation receipt on the PR naming the
+# next seat on the OD-1 Option A ladder, with the round history attached,
+# and applies the review-escalated label. Receipts are idempotent (once
+# per head / once per round count), so a scheduled sweep can run as
+# often as it likes.
+#
+# Cross-repo receipts need the REVIEW_ESCALATION_TOKEN secret (a token
+# able to comment and label on the swept repos). Without it the sweep
+# still classifies every repo it can read; per-PR write failures are
+# recorded in the run's JSON output rather than dropped silently.
+name: Review Escalation Continuum
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "JSON array of owner/repo to sweep (empty = sweep-repos.txt)"
+        type: string
+        required: false
+        default: "[]"
+      dry-run:
+        description: "Classify and preview receipts without posting"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-escalation-continuum
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Escalation sweep
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run the escalation sweep
+        env:
+          GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN || secrets.GITHUB_TOKEN }}
+          INPUT_REPOS: ${{ inputs.repos }}
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$INPUT_REPOS" ] && [ "$INPUT_REPOS" != "[]" ]; then
+            while IFS= read -r repo; do
+              args+=(--repo "$repo")
+            done < <(python3 -c 'import json,os; [print(r) for r in json.loads(os.environ["INPUT_REPOS"])]')
+          else
+            args+=(--repos-file tools/review-escalation/sweep-repos.txt)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 tools/review-escalation/escalation.py "${args[@]}"

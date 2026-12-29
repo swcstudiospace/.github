@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""PR review escalation continuum - Runner Upgrades W5 (Plane GITHUB-1).
+
+WHY THIS EXISTS
+---------------
+The estate's PR review pipeline (each repo's muse-review.yml calling the
+Ultrathink driver in swcstudiospace/ultrathink) can leave a PR stuck in two
+ways that nothing else notices:
+
+  * SILENT ROUND - the review run for the PR's head completes (usually as a
+    failed "Ultrathink Muse Review" check run) but no verdict comment is
+    ever posted. Specimen: agent-substrate PR #551 (2026-12-27) - two failed
+    review check runs, the only bot comment was the KB-pack note, and the PR
+    merged with nothing ever escalating.
+  * NON-CONVERGENCE - review rounds accumulate (the verdict comment's
+    review-continuum block records them) without the score ever reaching
+    the 5/5 gate, and the PR just sits. The driver's own escalation only
+    ever handed the PR to a surface; it never escalated the tier.
+
+This engine is the escalation continuum the W5 design specifies: a
+scheduled sweep over the estate's reviewed repos that detects both
+conditions from the GitHub API and escalates automatically to a more
+capable reviewer/seat, with the round history attached, RECEIPTED ON THE
+PR as a comment carrying the `muse-review-escalation-receipt` marker.
+The tier ladder is the estate's OD-1 Option A ruling:
+
+  level 1 -> Claude Sonnet-class reviewer seat (Session Lane)
+  level 2 -> stronger OpenRouter :free tier seat (Session Lane)
+  level 3 -> Super Intelligence seat (Session Lane) - PR-stall escalation
+
+DETECTION RULES (deterministic; fixtures in tests/ are real API captures)
+-------------------------------------------------------------------------
+The verdict is ONE living comment per PR, posted by muse-code-review[bot]
+and carrying the `muse-code-review-verdict` marker; it is updated in
+place after every review. Its header carries the incumbent score and its
+review-continuum block lists the rounds (`round-N held|landed (X/5, K
+open)`); the muse-findings-ledger blob carries lastRound as a fallback
+round count.
+
+  silent        - at least one review check run for the current head has
+                  completed with a conclusion showing the run executed
+                  (failure / success / timed_out), the latest such run
+                  finished longer than the grace window ago, and no
+                  verdict comment was created or updated at or after that
+                  run started (no verdict at all, or a stale verdict from
+                  an older head). A head whose only completed review
+                  checks are `action_required` never ran - that is
+                  awaiting_approval, not silence.
+  non_converged - a fresh verdict exists, it records >= 2 rounds, and the
+                  PR has not converged: incumbent score < 5 and the
+                  verdict outcome is not "passed".
+  converged     - incumbent score >= 5 or outcome passed (or PR merged -
+                  merged PRs are out of scope; the sweep lists open PRs).
+  in_flight     - a review check for the head is queued or in progress.
+
+IDEMPOTENCE
+-----------
+A receipt is posted at most once per condition state:
+  * silent: once per head SHA.
+  * non_converged: once per round count - the PR escalates one level
+    further only when MORE rounds have landed since the last receipt and
+    it still has not converged.
+Draft PRs are skipped. Posting failures (e.g. a read-only token on a
+foreign repo) are recorded per PR and never abort the sweep.
+
+TOKEN
+-----
+Reads and writes go through the `gh` CLI. In the scheduled workflow the
+token is the REVIEW_ESCALATION_TOKEN secret when present (needed to post
+receipts on other repos); without it the sweep still classifies every
+repo it can read and receipts land where the token can write.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+VERDICT_MARKER = "muse-code-review-verdict"
+RECEIPT_MARKER = "muse-review-escalation-receipt"
+REVIEW_CHECK_NAME = "Ultrathink Muse Review"
+REVIEW_BOT = "muse-code-review[bot]"
+ESCALATED_LABEL = "review-escalated"
+ESCALATED_LABEL_COLOR = "b60205"
+DEFAULT_GRACE_SECONDS = 1800
+EXECUTED_CONCLUSIONS = ("failure", "success", "timed_out")
+
+LADDER = (
+    "Claude Sonnet-class reviewer seat (Session Lane)",
+    "stronger OpenRouter :free tier seat (Session Lane)",
+    "Super Intelligence seat (Session Lane) - PR-stall escalation",
+)
+
+SCORE_RE = re.compile(r"\*\*Score:\*\* (\d+(?:\.\d+)?)/5")
+ROUND_RE = re.compile(r"^round-(\d+) (held|landed) \(([\d.]+)/5, (\d+) open\)", re.MULTILINE)
+OUTCOME_RE = re.compile(r"\*\*Outcome:\*\* ([^\n]+)")
+LEDGER_RE = re.compile(r"<!-- muse-findings-ledger:v2 ([A-Za-z0-9+/=]+) -->")
+RECEIPT_RE = re.compile(
+    r"<!-- muse-review-escalation-receipt condition=(\w+) head=([0-9a-f]+) level=(\d+) rounds=(\d+) -->"
+)
+
+
+def parse_ts(value: str) -> datetime:
+    """Parse a GitHub ISO-8601 timestamp into an aware datetime."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@dataclass
+class Round:
+    number: int
+    state: str
+    score: float
+    open_findings: int
+
+
+@dataclass
+class Verdict:
+    score: float | None
+    rounds: list[Round]
+    rounds_total: int
+    outcome_passed: bool
+    updated_at: datetime
+
+
+@dataclass
+class Receipt:
+    condition: str
+    head: str
+    level: int
+    rounds: int
+
+
+@dataclass
+class Classification:
+    kind: str
+    reason: str
+    verdict: Verdict | None
+    receipts: list[Receipt]
+    review_checks: list[dict[str, object]]
+
+
+def parse_verdict(body: str, updated_at: datetime) -> Verdict:
+    """Parse the living verdict comment body into a Verdict."""
+    score_match = SCORE_RE.search(body)
+    score = float(score_match.group(1)) if score_match else None
+    rounds = [
+        Round(
+            number=int(m.group(1)),
+            state=m.group(2),
+            score=float(m.group(3)),
+            open_findings=int(m.group(4)),
+        )
+        for m in ROUND_RE.finditer(body)
+    ]
+    rounds_total = len(rounds)
+    ledger_match = LEDGER_RE.search(body)
+    if ledger_match:
+        try:
+            ledger = json.loads(base64.b64decode(ledger_match.group(1)))
+            last_round = ledger.get("lastRound")
+            if isinstance(last_round, int):
+                rounds_total = max(rounds_total, last_round)
+        except (ValueError, TypeError):
+            pass
+    outcome_match = OUTCOME_RE.search(body)
+    outcome_passed = outcome_match is not None and outcome_match.group(1).strip().startswith("passed")
+    return Verdict(
+        score=score,
+        rounds=rounds,
+        rounds_total=rounds_total,
+        outcome_passed=outcome_passed,
+        updated_at=updated_at,
+    )
+
+
+def find_verdict(comments: list[dict[str, object]]) -> Verdict | None:
+    """Return the living verdict comment's parsed form, or None."""
+    verdict: Verdict | None = None
+    for comment in comments:
+        body = str(comment.get("body") or "")
+        user = comment.get("user") or {}
+        login = str(user.get("login") or "") if isinstance(user, dict) else ""
+        if login == REVIEW_BOT and VERDICT_MARKER in body:
+            parsed = parse_verdict(body, parse_ts(str(comment.get("updated_at") or "")))
+            if verdict is None or parsed.updated_at >= verdict.updated_at:
+                verdict = parsed
+    return verdict
+
+
+def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
+    """Return every escalation receipt already posted on the PR."""
+    receipts: list[Receipt] = []
+    for comment in comments:
+        body = str(comment.get("body") or "")
+        for match in RECEIPT_RE.finditer(body):
+            receipts.append(
+                Receipt(
+                    condition=match.group(1),
+                    head=match.group(2),
+                    level=int(match.group(3)),
+                    rounds=int(match.group(4)),
+                )
+            )
+    return receipts
+
+
+def classify(
+    head_sha: str,
+    draft: bool,
+    comments: list[dict[str, object]],
+    check_runs: list[dict[str, object]],
+    now: datetime,
+    grace_seconds: int = DEFAULT_GRACE_SECONDS,
+) -> Classification:
+    """Classify one open PR's review state from its comments + head check runs."""
+    verdict = find_verdict(comments)
+    receipts = find_receipts(comments)
+    review_checks = [c for c in check_runs if c.get("name") == REVIEW_CHECK_NAME]
+
+    def done(kind: str, reason: str) -> Classification:
+        return Classification(
+            kind=kind,
+            reason=reason,
+            verdict=verdict,
+            receipts=receipts,
+            review_checks=review_checks,
+        )
+
+    if draft:
+        return done("draft", "draft PRs are out of scope")
+    if not review_checks:
+        return done("not_started", "no review check runs for the current head")
+    if any(c.get("status") in ("queued", "in_progress") for c in review_checks):
+        return done("in_flight", "a review check for the current head is still running")
+    executed = [
+        c for c in review_checks if c.get("status") == "completed" and c.get("conclusion") in EXECUTED_CONCLUSIONS
+    ]
+    if not executed:
+        return done("awaiting_approval", "review checks never executed (action_required / cancelled / skipped only)")
+    latest = max(executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
+    latest_completed = parse_ts(str(latest.get("completed_at") or ""))
+    latest_started = parse_ts(str(latest.get("started_at") or ""))
+    verdict_fresh = verdict is not None and verdict.updated_at >= latest_started
+    if not verdict_fresh:
+        age = (now - latest_completed).total_seconds()
+        if age < grace_seconds:
+            return done(
+                "in_flight",
+                f"latest review run finished {int(age)}s ago, inside the {grace_seconds}s grace window",
+            )
+        which = "no verdict comment exists" if verdict is None else "the verdict predates the current head's review run"
+        return done(
+            "silent",
+            f"review run completed at {latest.get('completed_at')} with conclusion "
+            f"{latest.get('conclusion')} and {which}",
+        )
+    if verdict is not None and (verdict.outcome_passed or (verdict.score is not None and verdict.score >= 5)):
+        return done("converged", f"incumbent score {verdict.score}/5, outcome passed={verdict.outcome_passed}")
+    if verdict is not None and verdict.rounds_total >= 2:
+        return done(
+            "non_converged",
+            f"{verdict.rounds_total} rounds recorded, incumbent score {verdict.score}/5, gate not reached",
+        )
+    return done(
+        "awaiting_rounds",
+        f"one round at {verdict.score if verdict else '?'}/5 - below the gate, rounds still accruing",
+    )
+
+
+def escalation_due(classification: Classification, head_sha: str) -> tuple[bool, int, str]:
+    """Decide whether to escalate, and at which ladder level / seat."""
+    level = len(classification.receipts) + 1
+    seat = LADDER[min(level, len(LADDER)) - 1]
+    if classification.kind == "silent":
+        already = any(r.condition == "silent" and r.head == head_sha for r in classification.receipts)
+        return (not already), level, seat
+    if classification.kind == "non_converged" and classification.verdict is not None:
+        rounds_now = classification.verdict.rounds_total
+        already = any(r.condition == "non_converged" and r.rounds >= rounds_now for r in classification.receipts)
+        return (not already), level, seat
+    return False, level, seat
+
+
+def render_receipt(
+    repo: str,
+    number: int,
+    title: str,
+    head_sha: str,
+    classification: Classification,
+    level: int,
+    seat: str,
+    now: datetime,
+) -> str:
+    """Render the escalation receipt comment body for one PR."""
+    verdict = classification.verdict
+    rounds_now = verdict.rounds_total if verdict else 0
+    marker = (
+        f"<!-- {RECEIPT_MARKER} condition={classification.kind} head={head_sha} level={level} rounds={rounds_now} -->"
+    )
+    lines = [
+        marker,
+        "## Review escalation receipt",
+        "",
+        f"**PR:** {repo}#{number} - {title}",
+        f"**Head:** `{head_sha}`",
+        f"**Condition:** `{classification.kind}` - {classification.reason}",
+        f"**Escalated to:** {seat} (escalation level {level})",
+        f"**Detected:** {now.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')} "
+        "by the PR review escalation continuum (Runner Upgrades W5, GITHUB-1).",
+        "",
+    ]
+    if classification.kind == "silent":
+        lines += [
+            "### Review check runs for this head",
+            "",
+            "| Check run | Status | Conclusion | Completed |",
+            "|---|---|---|---|",
+        ]
+        for check in classification.review_checks:
+            lines.append(
+                f"| {check.get('name')} | {check.get('status')} | {check.get('conclusion')} "
+                f"| {check.get('completed_at')} |"
+            )
+        lines += [
+            "",
+            "The review run finished without posting a verdict - a silent round. "
+            "This PR escalates automatically; the named seat re-drives the review "
+            "with this receipt as the record.",
+        ]
+    elif verdict is not None:
+        lines += [
+            "### Round history (from the verdict's review-continuum record)",
+            "",
+            "| Round | State | Driver score | Open findings |",
+            "|---|---|---|---|",
+        ]
+        for round_ in verdict.rounds:
+            lines.append(f"| {round_.number} | {round_.state} | {round_.score:g}/5 | {round_.open_findings} |")
+        lines += [
+            "",
+            f"Incumbent score: {verdict.score}/5 after {verdict.rounds_total} rounds - "
+            "the 5/5 gate has not been reached and the rounds are not converging, so "
+            "this PR escalates automatically under the OD-1 Option A ladder. The named "
+            "seat picks the PR up with this history attached; the final score is "
+            "recorded on the PR as achieved.",
+        ]
+    lines += ["", f"<!-- {RECEIPT_MARKER}-end -->"]
+    return "\n".join(lines)
+
+
+class GhError(RuntimeError):
+    """A gh CLI call failed."""
+
+
+def gh_api(args: list[str], payload: dict[str, object] | None = None) -> object:
+    """Run one gh api call and return the parsed JSON body."""
+    cmd = ["gh", "api", *args]
+    stdin: str | None = None
+    if payload is not None:
+        cmd += ["--input", "-"]
+        stdin = json.dumps(payload)
+    proc = subprocess.run(cmd, capture_output=True, text=True, input=stdin, check=False)
+    if proc.returncode != 0:
+        raise GhError(f"gh api {' '.join(args)} failed: {proc.stderr.strip()[:400]}")
+    text = proc.stdout.strip()
+    return json.loads(text) if text else None
+
+
+def gh_api_pages(path: str) -> list[dict[str, object]]:
+    """Fetch every page of a list endpoint (100 per page)."""
+    items: list[dict[str, object]] = []
+    page = 1
+    while True:
+        sep = "&" if "?" in path else "?"
+        batch = gh_api([f"{path}{sep}per_page=100&page={page}"])
+        if not isinstance(batch, list) or not batch:
+            return items
+        items.extend(item for item in batch if isinstance(item, dict))
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
+def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
+    """Fetch all check runs for one commit."""
+    data = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"])
+    if isinstance(data, dict) and isinstance(data.get("check_runs"), list):
+        return [c for c in data["check_runs"] if isinstance(c, dict)]
+    return []
+
+
+def ensure_label(repo: str) -> None:
+    """Create the escalation label if the repo does not have it yet."""
+    # A failure here is expected when the label already exists (422) and is
+    # not fatal when the token cannot create labels: the add-label call in
+    # post_receipt surfaces any real failure on the PR record.
+    with contextlib.suppress(GhError):
+        gh_api(
+            [
+                f"repos/{repo}/labels",
+                "-f",
+                f"name={ESCALATED_LABEL}",
+                "-f",
+                f"color={ESCALATED_LABEL_COLOR}",
+                "-f",
+                "description=Escalated by the PR review escalation continuum (W5)",
+            ],
+        )
+
+
+def post_receipt(repo: str, number: int, body: str) -> None:
+    """Post the receipt comment and apply the escalation label."""
+    gh_api([f"repos/{repo}/issues/{number}/comments"], payload={"body": body})
+    ensure_label(repo)
+    gh_api([f"repos/{repo}/issues/{number}/labels"], payload={"labels": [ESCALATED_LABEL]})
+
+
+def sweep_repo(
+    repo: str, only_pr: int | None, dry_run: bool, grace_seconds: int, now: datetime
+) -> list[dict[str, object]]:
+    """Classify every open PR in one repo; escalate where due. Returns per-PR records."""
+    records: list[dict[str, object]] = []
+    prs = gh_api_pages(f"repos/{repo}/pulls?state=open")
+    for pr in prs:
+        raw_number = pr.get("number")
+        number = raw_number if isinstance(raw_number, int) else 0
+        if only_pr is not None and number != only_pr:
+            continue
+        head = pr.get("head") or {}
+        head_sha = str(head.get("sha") or "") if isinstance(head, dict) else ""
+        record: dict[str, object] = {"repo": repo, "pr": number, "head": head_sha}
+        try:
+            comments = gh_api_pages(f"repos/{repo}/issues/{number}/comments")
+            check_runs = fetch_check_runs(repo, head_sha)
+            result = classify(head_sha, bool(pr.get("draft")), comments, check_runs, now, grace_seconds)
+            record["classification"] = result.kind
+            record["reason"] = result.reason
+            due, level, seat = escalation_due(result, head_sha)
+            record["escalation_due"] = due
+            if due:
+                record["level"] = level
+                record["seat"] = seat
+                body = render_receipt(repo, number, str(pr.get("title") or ""), head_sha, result, level, seat, now)
+                if dry_run:
+                    record["action"] = "dry_run_receipt"
+                    record["receipt_preview"] = body
+                else:
+                    post_receipt(repo, number, body)
+                    record["action"] = "receipt_posted"
+        except GhError as exc:
+            record["error"] = str(exc)
+        records.append(record)
+    return records
+
+
+def load_repos(args: argparse.Namespace) -> list[str]:
+    repos: list[str] = list(args.repo or [])
+    if args.repos_file:
+        with open(args.repos_file, encoding="utf-8") as handle:
+            repos += [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+    return repos
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="PR review escalation continuum sweep (W5).")
+    parser.add_argument("--repo", action="append", help="owner/repo to sweep (repeatable)")
+    parser.add_argument("--repos-file", help="file with one owner/repo per line")
+    parser.add_argument("--pr", type=int, default=None, help="restrict to one PR number per repo")
+    parser.add_argument("--dry-run", action="store_true", help="classify and preview receipts; post nothing")
+    parser.add_argument("--grace-seconds", type=int, default=DEFAULT_GRACE_SECONDS)
+    args = parser.parse_args(argv)
+    repos = load_repos(args)
+    if not repos:
+        print("no repos given (--repo or --repos-file)", file=sys.stderr)
+        return 2
+    now = datetime.now(UTC)
+    failures = 0
+    for repo in repos:
+        try:
+            for record in sweep_repo(repo, args.pr, args.dry_run, args.grace_seconds, now):
+                if "error" in record:
+                    failures += 1
+                print(json.dumps(record))
+        except GhError as exc:
+            failures += 1
+            print(json.dumps({"repo": repo, "error": str(exc)}))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

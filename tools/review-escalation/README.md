@@ -1,0 +1,60 @@
+# PR review escalation continuum (Runner Upgrades W5)
+
+Design: `~/workspace/programmes/runners-upgrade-2026-12-28/UPLIFT.md` W5 +
+Plane GITHUB-1. Owner ruling OD-1 Option A (tier ladder) and the
+2026-12-25 PR-stall escalation ruling (a stalled PR escalates to a Super
+Intelligence) are the governing decisions.
+
+## What it does
+
+`escalation.py` sweeps the open PRs of the repos in `sweep-repos.txt`
+(via the `gh` CLI) and classifies each PR's review state from two API
+surfaces: the PR's comments and the check runs for its current head.
+
+* **Silent round** — a review run for the head completed (failed, in the
+  specimen) but no verdict comment exists for that run. Specimen:
+  agent-substrate PR #551.
+* **Non-convergence** — the living verdict comment's review-continuum
+  record shows ≥ 2 rounds and the incumbent score never reached 5/5.
+
+On either condition it posts an **escalation receipt** on the PR (marker
+`muse-review-escalation-receipt`) naming the next seat on the ladder,
+with the round history attached, and applies the `review-escalated`
+label. Receipts are idempotent: once per head for silence, once per
+round count for non-convergence; a further escalation fires only when
+more rounds land and the PR still has not converged.
+
+Ladder (OD-1 Option A): level 1 → Claude Sonnet-class reviewer seat;
+level 2 → stronger OpenRouter `:free` tier seat; level 3 → Super
+Intelligence seat. Seats claim escalated PRs from the Session Lane; the
+receipt on the PR is the escalation record.
+
+## Running it
+
+```sh
+# classify only, print JSON records (one per PR)
+python3 tools/review-escalation/escalation.py \
+  --repos-file tools/review-escalation/sweep-repos.txt --dry-run
+
+# one PR, live (posts receipts)
+python3 tools/review-escalation/escalation.py \
+  --repo swcstudiospace/agent-substrate --pr 600
+```
+
+The scheduled trigger is `.github/workflows/review-escalation.yml`
+(every 30 minutes + manual dispatch). Cross-repo receipts need the
+`REVIEW_ESCALATION_TOKEN` secret (a token that can comment on the swept
+repos); without it the sweep classifies everything it can read and
+receipts land only where the workflow token can write — failures are
+recorded per PR in the run's JSON output, never silently dropped.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tools/review-escalation/tests
+```
+
+Fixtures are real API captures (PRs #551, #600, #678), trimmed to the
+fields the engine reads; the non-convergence fixture is derived from
+#678's real verdict body with the score/outcome flipped below the gate
+and is labelled DERIVED in the test.
