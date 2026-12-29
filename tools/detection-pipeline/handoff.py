@@ -32,7 +32,7 @@ import sys
 import uuid
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, cast
 
 import yaml
 
@@ -40,6 +40,7 @@ MAX_JSON_BYTES = 256 * 1024
 MAX_RULE_BYTES = 64 * 1024
 MAX_CORPUS_RULE_BYTES = 1024 * 1024
 MAX_BINDINGS_BYTES = 8 * 1024 * 1024
+MAX_DIRECT_SCAN_BYTES = 64 * MAX_CORPUS_RULE_BYTES
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
@@ -168,6 +169,11 @@ def git_bytes(repo: Path, *args: str) -> bytes:
 
 
 # --- author -----------------------------------------------------------------
+
+
+# Tags whose SafeLoader constructor is a generator that later calls
+# construct_mapping/construct_sequence.
+_TWO_PHASE_TAGS = frozenset(f"tag:yaml.org,2002:{kind}" for kind in ("map", "seq", "set"))
 
 
 class _BoundedLoader(yaml.SafeLoader):
@@ -490,7 +496,8 @@ class _UniqueKeyLoader(_BoundedLoader):
                         # Sequence/mapping keys are unhashable and, via an
                         # anchor, may be recursive; never construct them here.
                         raise Refused(
-                            f"unhashable YAML key in drafted rule: {str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
+                            "unhashable YAML key in drafted rule: "
+                            f"{str(getattr(key_node, 'value', type(key_node).__name__))[:80]!r}")
                     try:
                         # F-90/F-113: construct scalar keys by calling the
                         # SafeLoader scalar constructor for the tag
@@ -529,8 +536,9 @@ class _UniqueKeyLoader(_BoundedLoader):
         # PyYAML caches partially-built containers and mutates them in
         # place, so restoring the dict alone would leave a mutated shared
         # object a retry could return for free.
-        _objs = {}
+        _objs: dict[Any, tuple[Any, Any]] = {}
         for _k, _v in getattr(self, "constructed_objects", {}).items():
+            _copy: Any
             if isinstance(_v, dict):
                 _copy = dict(_v)
             elif isinstance(_v, list):
@@ -646,6 +654,10 @@ class _UniqueKeyLoader(_BoundedLoader):
                 return _result
             except Exception:
                 self._restore_after_failure(node, _post_check)
+                if _top_level:
+                    # F-97: credit for descendants this attempt never built
+                    # is stale; a later retry of one is charged again.
+                    self._discard_pending_subtree(node)
                 raise
             finally:
                 if _constructed_ok:
@@ -653,8 +665,13 @@ class _UniqueKeyLoader(_BoundedLoader):
                     # successful construction entry (not only top-level
                     # cache delivery); a nested node built without a
                     # construct_mapping/sequence entry must not leak its
-                    # credit into a later disjoint re-construction.
-                    getattr(self, "_construction_pending", set()).discard(id(node))
+                    # credit into a later disjoint re-construction. Maps,
+                    # seqs and sets keep theirs: PyYAML builds them in two
+                    # phases, and the deferred construct_mapping/sequence
+                    # call (depth 0) consumes it. Spending it here charged
+                    # every nested node's subtree a second time.
+                    if node.tag not in _TWO_PHASE_TAGS:
+                        getattr(self, "_construction_pending", set()).discard(id(node))
                     if _was_cached:
                         self._discard_pending_subtree(node)
         return super().construct_object(node, deep=deep)
@@ -779,26 +796,28 @@ _ID_KEY = rb"(?:['\"]?id['\"]?|\"" + _ID_KEY_I + _ID_KEY_D + rb"\"|'i''d'|''id''
 _HEXCH = rb"(?:[0-9a-f]|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\\U[0-9a-f]{8}|\\[0-9a-f])"
 _HYPH = rb"(?:-|\\x2d|\\u002d|\\U0000002d|\\-)"
 _UUID_PAYLOAD = (_HEXCH + rb"{8}" + _HYPH + _HEXCH + rb"{4}" + _HYPH +
-                 _HEXCH + rb"{4}" + _HYPH + _HEXCH + rb"{12}")
+                 _HEXCH + rb"{4}" + _HYPH + _HEXCH + rb"{4}" + _HYPH + _HEXCH + rb"{12}")
 # F-110: YAML anchor/alias names are ns-anchor-chars (any non-white,
 # non-flow-indicator byte, including non-ASCII and leading punctuation),
 # not just [A-Za-z0-9_-].
 _ANCHOR_NAME = rb"[^\s,\[\]{}]+"
 _ANCHOR_RE = re.compile(rb"&(" + _ANCHOR_NAME + rb")")
 _ALIAS_TOKEN_RE = re.compile(rb"\*(" + _ANCHOR_NAME + rb")")
+# Filler runs are possessive (`*+`): whitespace and `#` comments can be split
+# many ways, so a backtracking run is quadratic or worse on a crafted file.
 _CORPUS_ID_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
-    rb"(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
-    rb"*['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
+    rb"(?![0-9A-Za-z_-])\s*:" + _FILLER +
+    rb"*+['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
 _CORPUS_ID_PREFIX_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY + rb"(?![0-9A-Za-z_-])\s*:")
 _CORPUS_ALIAS_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
-    rb"(?![0-9A-Za-z_-])\s*:\s*"
-    rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
+    rb"(?![0-9A-Za-z_-])\s*:"
+    rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*+\*(%s)" % _ANCHOR_NAME)
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _UUID_ESC_RE = re.compile(rb"(" + _UUID_PAYLOAD + rb")", re.I)
-_FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
+_FILLER_ONLY_RE = re.compile(_FILLER + rb"*+")
 # A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
 # followed by its first bytes still retains the unmatched `id:` prefix.
 _PARTIAL_UUID = (
@@ -814,13 +833,15 @@ _HYPH_PREFIX = (rb"(?:-|\\(?:x(?:2d?)?|u(?:0(?:0(?:2d?)?)?)?"
 _P1 = _HEXCH + rb"{0,7}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
 _P2 = _HEXCH + rb"{0,3}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
 _P4 = _HEXCH + rb"{0,11}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
-_L4 = rb"(?:" + _HYPH_PREFIX + rb"|" + _HYPH + rb"(?:" + _P4 + rb")?)"
-_L3 = rb"(?:" + _P2 + rb"|" + _HEXCH + rb"{4}" + _L4 + rb")"
-_L2 = (rb"(?:" + _HYPH_PREFIX + rb"|" + _HYPH +
-       rb"(?:(?:" + _P2 + rb"|" + _HEXCH + rb"{4}" + _L3 + rb"))?)")
+# Each level is "a hyphen (possibly cut inside its escape), then the next
+# group": 8-4-4-4-12, built from the last group back to the first.
+_L5 = rb"(?:" + _HYPH + rb"(?:" + _P4 + rb")?|" + _HYPH_PREFIX + rb")"
+_L4 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L5 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
+_L3 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L4 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
+_L2 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L3 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
 _PARTIAL_UUID_PAYLOAD = rb"(?:" + _P1 + rb"|" + _HEXCH + rb"{8}" + _L2 + rb")"
 _PARTIAL_ANY_UUID = rb"(?:" + _PARTIAL_UUID + rb"|" + _PARTIAL_UUID_PAYLOAD + rb")"
-_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
+_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*+['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
 _PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_ANY_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
 # Single-entry cache of nonblank-line starts per buffer object (F-88/F-89):
@@ -855,10 +876,8 @@ def _effective_block_indent(header: bytes, bindent_len: int) -> int:
         _parent = bindent_len - 1
         _seq = re.match(rb"[ \t]*-[ \t]+", _rest)
         if _seq:
-            if re.search(rb":(?:[ \t]|$)", _rest[_seq.end():]):
-                _parent = bindent_len + _seq.end()
-            else:
-                _parent = bindent_len
+            _keyed = re.search(rb":(?:[ \t]|$)", _rest[_seq.end():])
+            _parent = bindent_len + _seq.end() if _keyed else bindent_len
         elif re.search(rb":(?:[ \t]|$)", _rest):
             _parent = bindent_len
         return _parent + _digit - 1
@@ -1046,10 +1065,7 @@ def _is_id_key_token(token: bytes) -> bool:
     if len(token) < 2 or token[:1] not in (b"'", b'"') or token[-1:] != token[:1]:
         return False
     inner = token[1:-1]
-    if token[:1] == b"'":
-        inner = inner.replace(b"''", b"'")
-    else:
-        inner = _decode_dq(inner)
+    inner = inner.replace(b"''", b"'") if token[:1] == b"'" else _decode_dq(inner)
     return inner.lower() == b"id"
 
 
@@ -1248,7 +1264,8 @@ def _literal_ranges(text: bytes) -> list[tuple[int, int]]:
                     start += 2
                 elif text[start:start + 1] == b"\n":
                     start += 1
-                block_end = _block_span_end(text, start, _effective_block_indent(tok.group(), len(tok.group("bindent"))))
+                indent = _effective_block_indent(tok.group(), len(tok.group("bindent")))
+                block_end = _block_span_end(text, start, indent)
                 ranges.append((start, block_end))
             continue
         token = tok.group()
@@ -1310,7 +1327,8 @@ def _flow_depths_at(text: bytes, positions: list[int]) -> dict[int, int]:
                     start += 2
                 elif text[start:start + 1] == b"\n":
                     start += 1
-                block_end = _block_span_end(text, start, _effective_block_indent(tok.group(), len(tok.group("bindent"))))
+                indent = _effective_block_indent(tok.group(), len(tok.group("bindent")))
+                block_end = _block_span_end(text, start, indent)
             continue
         token = tok.group()
         if token == b"[" or token == b"{":
@@ -1576,8 +1594,8 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
             ids.add(_v)
     try:
         ids.update(_binary_uuids(text, _lit, _lit_starts))  # F-110: !!binary id values
-    except Refused as _exc:  # F-126: salvage directly visible ids
-        _exc.partial_ids = set(ids) | set(getattr(_exc, "partial_ids", set()) or set())  # type: ignore[attr-defined]
+    except Refused as _refused:  # F-126: salvage directly visible ids
+        _refused.partial_ids = set(ids) | set(getattr(_refused, "partial_ids", set()) or set())  # type: ignore[attr-defined]
         raise
     # F-105: a folded plain scalar (or backslash-continued double-quoted
     # scalar) splits the UUID across lines/indented continuations, so the
@@ -1677,7 +1695,7 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     # F-72: index anchor spans once (O(n)) instead of searching the whole
     # text per recursive alias step (O(n^2)); memoise positive resolutions
     # and bound the anchor count so CPU stays bounded with the byte cap.
-    anchor_spans: dict[bytes, list[bytes]] = {}
+    anchor_spans: dict[bytes, list[tuple[int, bytes]]] = {}
     anchor_matches = [m for m in _ANCHOR_RE.finditer(text)
                       if not _in_literal_ranges(m.start(), _lit, _lit_starts)]
     # F-121: cap total occurrences (not just distinct names -- a file
@@ -1763,11 +1781,11 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
                     raise _exc
                 try:
                     uuids = _span_uuids(span)
-                except Refused as _exc:  # F-126: salvage ids/resolved-so-far
-                    _p = set(ids) | set(found) | set(getattr(_exc, "partial_ids", set()) or set())
+                except Refused as _refused:  # F-126: salvage ids/resolved-so-far
+                    _p = set(ids) | set(found) | set(getattr(_refused, "partial_ids", set()) or set())
                     for _v in cache.values():
                         _p.update(_v)
-                    _exc.partial_ids = _p  # type: ignore[attr-defined]
+                    _refused.partial_ids = _p  # type: ignore[attr-defined]
                     raise
                 if uuids:
                     found.update(uuids)
@@ -1787,7 +1805,32 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     return ids
 
 
-def _suffix_is_filler_or_partial(suffix: bytes) -> bool:
+def _direct_ids(handle: IO[bytes]) -> set[str]:
+    """Every `id: <uuid>` written directly in the file, read from the start.
+
+    Over-approximates on purpose (literal blocks count too): it only runs
+    for a file whose full scan gave up, where a spare refusal is the safe
+    direction. Stops at MAX_DIRECT_SCAN_BYTES so a huge file stays bounded.
+    """
+    found: set[str] = set()
+    handle.seek(0)
+    tail = b""
+    total = 0
+    while total < MAX_DIRECT_SCAN_BYTES:
+        chunk = handle.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        buffer = tail + chunk
+        for match in _CORPUS_ID_RE.finditer(buffer):
+            value = _uuid_text(match.group(1))
+            if value is not None:
+                found.add(value)
+        tail = buffer[-4 * _SCAN_OVERLAP:]
+    return found
+
+
+def _suffix_is_filler_or_partial(suffix: bytes | memoryview) -> bool:
     """True if `suffix` is only filler, or filler ending in a partial UUID.
 
     A comment is filler (`#...` to end of line) and the UUID may sit on
@@ -1882,7 +1925,6 @@ def _next_overlap(buffer: bytes) -> bytes:
     start = tail
     compressed_filler: bytes | None = None
     compressed_start: int | None = None
-    floor = max(0, len(buffer) - MAX_CORPUS_RULE_BYTES)
     # The retained prefix is the last qualifying `id:` (later matches
     # overwrote earlier ones), so scan candidates backwards and stop at
     # the first that qualifies instead of fitting every suffix (F-78).
@@ -2036,9 +2078,9 @@ def _next_overlap(buffer: bytes) -> bytes:
         # the nearest structural encloser that also reaches the buffer
         # end; retaining only the nested anchor loses the enclosing
         # value's following sibling lines (which may hold the UUID).
-        if am.start() < _latest and _lo <= _latest < _hi and _structural(am):
-            if len(buffer) - am.start() <= MAX_CORPUS_RULE_BYTES + 1:
-                _encloser = am.start()
+        if (am.start() < _latest and _lo <= _latest < _hi and _structural(am)
+                and len(buffer) - am.start() <= MAX_CORPUS_RULE_BYTES + 1):
+            _encloser = am.start()
             # No break (F-105): keep scanning for dropped floored spans.
         # F-118: a non-structural earlier qualifying anchor must not be
         # silently dropped; retain from the earliest such anchor.
@@ -2084,6 +2126,251 @@ def _next_overlap(buffer: bytes) -> bytes:
     return buffer[start:]
 
 
+def _open_corpus_file(path: Path) -> IO[bytes]:
+    """Open a corpus entry for reading without blocking or following a link.
+
+    F-88: O_NONBLOCK so a file swapped for a FIFO between the caller's stat
+    and this open cannot block here; the fstat mode check then refuses it
+    before any read. F-117: O_NOFOLLOW closes the lstat-to-open swap into a
+    symlink (ELOOP surfaces as a cannot-read refusal).
+    """
+    def _opener(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+    return open(path, "rb", opener=_opener)
+
+
+def _handle_identity(handle: IO[bytes]) -> tuple[int, int, int, int, int] | None:
+    """(dev, ino, size, mtime, ctime) of an open handle, or None if fstat fails."""
+    try:
+        info = os.fstat(handle.fileno())
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_open: int,
+                         stat_at_open: tuple[int, int, int, int, int], ids: set[str]) -> None:
+    """Collect ids from a corpus file too large to parse, chunk by chunk.
+
+    `text` is the first bounded read from `handle`. Adds what it finds to
+    `ids`; refuses if the file changes while it is read.
+    """
+    print(f"warning: skipping oversized corpus rule {path} "
+          f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
+    # Scan the whole file in bounded chunks (with overlap so an id
+    # straddling a chunk boundary is still seen): padding before
+    # the id must not push it past the first bounded read.
+    # F-92: a scan/overlap/collect refusal on this
+    # oversized legacy file skips only this file (with a
+    # warning) instead of refusing every draft.
+    _scan_failed = [False]
+
+    def _scan_failed_warn(exc: Refused) -> None:
+        _scan_failed[0] = True
+        print(f"warning: skipping oversized corpus rule {path} ({exc})")
+
+    def _try_scan(buf: bytes) -> None:
+        if _scan_failed[0]:
+            return
+        try:
+            ids.update(_scan_corpus_ids(buf))
+        except _AnchorCapRefused as exc:
+            # F-104: fail closed. A duplicate alias past the
+            # cap in this chunk must not be admitted just
+            # because later chunks scan cleanly.
+            ids.update(getattr(exc, "partial_ids", set()) or set())
+            _scan_failed_warn(exc)
+        except Refused as exc:
+            ids.update(getattr(exc, "partial_ids", set()) or set())
+            _scan_failed_warn(exc)
+
+    def _try_overlap(buf: bytes) -> bytes:
+        if _scan_failed[0]:
+            return b""
+        try:
+            return _next_overlap(buf)
+        except Refused as exc:
+            # F-89: fail closed (_scan_failed -> post-loop
+            # Refused, F-92). Falling back to buf[-256:]
+            # drops an unmatched `id:`/partial UUID and the
+            # enclosing anchor span straddling the boundary,
+            # silently losing a duplicate id.
+            _scan_failed_warn(exc)
+            return b""
+
+    def _try_collect(buf: bytes) -> None:
+        if _scan_failed[0]:
+            return
+        try:
+            _collect(buf)
+        except Refused as exc:
+            ids.update(getattr(exc, "partial_ids", set()) or set())  # F-126
+            _scan_failed_warn(exc)
+
+    _try_scan(text)
+    overlap = _try_overlap(text)
+    # F-105: an `id: *anchor` whose definition lands in a
+    # different chunk (forward or backward) must still
+    # resolve: collect refs and anchor UUIDs across chunks.
+    pending_aliases: set[bytes] = set()
+    anchor_uuids: dict[bytes, set[str]] = {}
+    anchor_aliases: dict[bytes, list[bytes]] = {}
+    _collect_work = [0]
+    _collect_budget = max(size_at_open, MAX_CORPUS_RULE_BYTES) * 20
+    # F-93: no incomplete-scan flag is needed -- _collect
+    # raises on budget excess and _try_collect/_scan_failed
+    # skip this oversized file (F-92); an incomplete graph
+    # is never resolved because the skip check below
+    # continues before _resolve_chunked is called.
+
+    def _collect(buf: bytes) -> None:
+        _clit = _literal_ranges(buf)
+        _clit_starts = [r[0] for r in _clit]
+        for m in _CORPUS_ALIAS_RE.finditer(buf):
+            if not _in_literal_ranges(m.start(), _clit, _clit_starts):
+                pending_aliases.add(m.group(1))
+        _matches = [m for m in _ANCHOR_RE.finditer(buf)
+                    if not _in_literal_ranges(m.start(), _clit, _clit_starts)]
+        _cdepths = _flow_depths_at(buf, [x.start() for x in _matches])
+        for am in _matches:
+            # F-91: accumulate (never replace/pop) across
+            # redefinitions and overlapping buffers, so an
+            # anchor redefined with a different UUID still
+            # contributes every UUID/edge seen.
+            _lo, _hi = _anchor_value_span_range(
+                buf, am.start(), am.end(), _cdepths.get(am.start()))
+            _collect_work[0] += _hi - _lo
+            if _collect_work[0] > _collect_budget:
+                # F-113: fail closed. Returning early (and
+                # resolving the incomplete graph) silently
+                # drops cross-chunk aliased ids.
+                raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
+                              "cannot verify rule-id uniqueness")
+            span = buf[_lo:_hi]
+            uuids = _span_uuids(span)
+            if uuids:
+                anchor_uuids.setdefault(am.group(1), set()).update(uuids)
+            # F-103: alias edges count even with UUIDs present.
+            # F-120: nested anchor definitions are edges too.
+            # F-95: judge edges by buffer literal ranges at
+            # the span offset, not a context-free substring.
+            targets = ([m.group(1) for m in _ALIAS_TOKEN_RE.finditer(span)
+                         if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)]
+                       + [m.group(1) for m in _ANCHOR_RE.finditer(span)
+                          if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)])
+            if targets:
+                anchor_aliases.setdefault(am.group(1), []).extend(targets)
+            elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
+                anchor_aliases[am.group(1)] = targets
+
+    _try_collect(text)
+    read_total = len(text)
+    # F-72/F-119: charge each buffer 4x for the repeated
+    # literal/flow/anchor scans in scan+collect+overlap.
+    scanned_total = len(text) * 4
+    while read_total < size_at_open:
+        if _scan_failed[0]:
+            break
+        chunk = handle.read(64 * 1024)
+        if not chunk:
+            break
+        # F-118: a short read is not a chunk boundary;
+        # fill to 64KiB (or size_at_open) before scanning,
+        # else scanned_total charges len(buffer) per tiny
+        # read and trips the CPU budget, skipping the file.
+        while len(chunk) < 64 * 1024 and read_total + len(chunk) < size_at_open:
+            _want = min(64 * 1024 - len(chunk), size_at_open - read_total - len(chunk))
+            _more = handle.read(_want)
+            if not _more:
+                break
+            chunk += _more
+        read_total += len(chunk)
+        buffer = overlap + chunk
+        scanned_total += len(buffer) * 4  # F-119: see above
+        if scanned_total > max(size_at_open, MAX_CORPUS_RULE_BYTES) * 20:
+            _scan_failed_warn(Refused(
+                f"corpus rule {path.name}: scan exceeds the CPU budget"))
+            break
+        _try_scan(buffer)
+        _try_collect(buffer)
+        overlap = _try_overlap(buffer)
+    if _scan_failed[0]:
+        # F-115: an oversized legacy file whose chunked scan
+        # cannot finish within caps is skipped with the
+        # warning already printed (salvaged partial ids
+        # kept), never refusing every draft. Non-oversized
+        # scans still fail closed below/outside this branch.
+        # F-135: a plainly written `id:` later in the file
+        # must still block its reuse, so finish with a
+        # linear pass that resolves no anchors.
+        ids.update(_direct_ids(handle))
+        return
+    # F-134/F-89: a file that shrank mid-scan truncates the
+    # scan silently, and a file that grew past size_at_open
+    # (e.g. after the seek but before/during the first read)
+    # leaves a tail the size_at_open-bounded loop never
+    # scans -- fail closed on either change instead of
+    # admitting on a partial corpus view.
+    if read_total != size_at_open:  # F-113: never skipped
+        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                      "cannot verify rule-id uniqueness")
+    # F-94: the loop stops at size_at_open, so an append
+    # during the scan leaves read_total == size_at_open
+    # while the file is now longer. Recheck size/EOF
+    # under the same handle and refuse any change.
+    try:
+        current_size = handle.seek(0, 2)
+    except OSError:
+        current_size = None
+    if not isinstance(current_size, int):
+        with contextlib.suppress(Exception):
+            current_size = os.fstat(handle.fileno()).st_size
+    if not isinstance(current_size, int) or current_size != size_at_open:
+        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                      "cannot verify rule-id uniqueness")
+    if _handle_identity(handle) != stat_at_open:  # F-103: fstat failure never passes
+        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                      "cannot verify rule-id uniqueness")
+
+    def _resolve_chunked() -> set[str]:
+        # One BFS over every pending name (their results
+        # are only unioned into ids), so the anchor graph
+        # is traversed once in total, not once per name.
+        # Shared work budget counting pops and edges:
+        # exceeding it refuses fail-closed like the other
+        # corpus scans instead of hanging on a crafted graph.
+        found: set[str] = set()
+        visited: set[bytes] = set()
+        stack = list(pending_aliases)
+        work = 0
+        while stack:
+            work += 1
+            if work > _collect_budget:
+                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
+                              "cannot verify rule-id uniqueness")
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            found.update(anchor_uuids.get(cur, set()))
+            edges = anchor_aliases.get(cur, [])
+            work += len(edges)
+            if work > _collect_budget:
+                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
+                              "cannot verify rule-id uniqueness")
+            stack.extend(edges)
+        return found
+
+    try:
+        ids.update(_resolve_chunked())
+    except Refused as exc:
+        # F-115: oversized scan that cannot finish resolving
+        # within caps skips this file with a warning (see
+        # corpus_rule_ids docstring), it must not brick admission.
+        print(f"warning: skipping oversized corpus rule {path} ({exc})")
+
+
 def corpus_rule_ids(repo: Path) -> set[str]:
     """Ids already in the corpus, read leniently.
 
@@ -2103,7 +2390,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     non-oversized scan that cannot finish refuses (fail closed), and a
     parse failure with a completed scan is skipped with a warning.
     """
-    ids = set()
+    ids: set[str] = set()
     # F-119: refuse a symlinked rules/ tree before glob follows it
     # outside the checkout; also verify the resolved tree stays inside.
     _rules_dir = repo / "rules"
@@ -2195,17 +2482,8 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             raise Refused(f"corpus rule {path.name}: not a regular file; "
                           "cannot verify rule-id uniqueness")
 
-        def _open_nonblocking(_p, _flags):
-            # F-88: O_NONBLOCK so a file swapped for a FIFO between the
-            # stat above and the open cannot block here; the fstat
-            # mode check below then refuses it before any read.
-            # F-117: O_NOFOLLOW closes the lstat-to-open swap into a
-            # symlink (ELOOP surfaces as cannot-read Refused below).
-            return os.open(_p, _flags | getattr(os, "O_NONBLOCK", 0) |
-                           getattr(os, "O_NOFOLLOW", 0))
-
         try:
-            with path.open("rb", opener=_open_nonblocking) as handle:
+            with _open_corpus_file(path) as handle:
                 # F-113: one handle, no reopen/seek (a file that grows or
                 # shrinks between reads cannot skip or rescan content);
                 # the scan stops at the size seen at open, so a concurrently
@@ -2271,14 +2549,6 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                         _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
                         fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
 
-                def _stat_now():
-                    try:
-                        _i = os.fstat(handle.fileno())
-                        return (_i.st_dev, _i.st_ino, _i.st_size,
-                                _i.st_mtime_ns, _i.st_ctime_ns)
-                    except (OSError, AttributeError, ValueError):
-                        return None
-
                 # Loop-read until EOF or the cap: a single read() may legally
                 # return short (slow/pipe-like boundaries), and treating a
                 # short read as the whole file would spuriously refuse on
@@ -2293,235 +2563,11 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     if not _chunk:
                         break
                     text += _chunk
-                if _stat_now() != stat_at_open:  # F-103: None (fstat failure) never passes
+                if _handle_identity(handle) != stat_at_open:  # F-103: None (fstat failure) never passes
                     raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                   "cannot verify rule-id uniqueness")
                 if len(text) > MAX_CORPUS_RULE_BYTES:
-                    print(f"warning: skipping oversized corpus rule {path} "
-                          f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
-                    # F-106: without a size bound the loop scans to EOF and
-                    # the size-change checks below are skipped, silently
-                    # truncating a growing file. Derive the bound from
-                    # fstat, else fail closed.
-                    if size_at_open is None:
-                        if stat_at_open is not None:
-                            size_at_open = stat_at_open[2]
-                        else:
-                            raise Refused(f"corpus rule {path.name}: cannot stat during scan; "
-                                          "cannot verify rule-id uniqueness")
-                    # Scan the whole file in bounded chunks (with overlap so an id
-                    # straddling a chunk boundary is still seen): padding before
-                    # the id must not push it past the first bounded read.
-                    # F-92: a scan/overlap/collect refusal on this
-                    # oversized legacy file skips only this file (with a
-                    # warning) instead of refusing every draft.
-                    _scan_failed = [False]
-
-                    def _scan_failed_warn(exc: Refused) -> None:
-                        _scan_failed[0] = True
-                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
-
-                    def _try_scan(buf: bytes) -> None:
-                        if _scan_failed[0]:
-                            return
-                        try:
-                            ids.update(_scan_corpus_ids(buf))
-                        except _AnchorCapRefused as exc:
-                            # F-104: fail closed. A duplicate alias past the
-                            # cap in this chunk must not be admitted just
-                            # because later chunks scan cleanly.
-                            ids.update(getattr(exc, "partial_ids", set()) or set())
-                            _scan_failed_warn(exc)
-                        except Refused as exc:
-                            ids.update(getattr(exc, "partial_ids", set()) or set())
-                            _scan_failed_warn(exc)
-
-                    def _try_overlap(buf: bytes) -> bytes:
-                        if _scan_failed[0]:
-                            return b""
-                        try:
-                            return _next_overlap(buf)
-                        except Refused as exc:
-                            # F-89: fail closed (_scan_failed -> post-loop
-                            # Refused, F-92). Falling back to buf[-256:]
-                            # drops an unmatched `id:`/partial UUID and the
-                            # enclosing anchor span straddling the boundary,
-                            # silently losing a duplicate id.
-                            _scan_failed_warn(exc)
-                            return b""
-
-                    def _try_collect(buf: bytes) -> None:
-                        if _scan_failed[0]:
-                            return
-                        try:
-                            _collect(buf)
-                        except Refused as exc:
-                            ids.update(getattr(exc, "partial_ids", set()) or set())  # F-126
-                            _scan_failed_warn(exc)
-
-                    _try_scan(text)
-                    overlap = _try_overlap(text)
-                    # F-105: an `id: *anchor` whose definition lands in a
-                    # different chunk (forward or backward) must still
-                    # resolve: collect refs and anchor UUIDs across chunks.
-                    pending_aliases: set[bytes] = set()
-                    anchor_uuids: dict[bytes, set[str]] = {}
-                    anchor_aliases: dict[bytes, list[bytes]] = {}
-                    _collect_work = [0]
-                    _collect_budget = max(size_at_open if size_at_open is not None else len(text), MAX_CORPUS_RULE_BYTES) * 20
-                    # F-93: no incomplete-scan flag is needed -- _collect
-                    # raises on budget excess and _try_collect/_scan_failed
-                    # skip this oversized file (F-92); an incomplete graph
-                    # is never resolved because the skip check below
-                    # continues before _resolve_chunked is called.
-
-                    def _collect(buf: bytes) -> None:
-                        _clit = _literal_ranges(buf)
-                        _clit_starts = [r[0] for r in _clit]
-                        for m in _CORPUS_ALIAS_RE.finditer(buf):
-                            if not _in_literal_ranges(m.start(), _clit, _clit_starts):
-                                pending_aliases.add(m.group(1))
-                        _matches = [m for m in _ANCHOR_RE.finditer(buf)
-                                    if not _in_literal_ranges(m.start(), _clit, _clit_starts)]
-                        _cdepths = _flow_depths_at(buf, [x.start() for x in _matches])
-                        for am in _matches:
-                            # F-91: accumulate (never replace/pop) across
-                            # redefinitions and overlapping buffers, so an
-                            # anchor redefined with a different UUID still
-                            # contributes every UUID/edge seen.
-                            _lo, _hi = _anchor_value_span_range(
-                                buf, am.start(), am.end(), _cdepths.get(am.start()))
-                            _collect_work[0] += _hi - _lo
-                            if _collect_work[0] > _collect_budget:
-                                # F-113: fail closed. Returning early (and
-                                # resolving the incomplete graph) silently
-                                # drops cross-chunk aliased ids.
-                                raise Refused(f"corpus rule {path.name}: anchor scan exceeds the CPU budget; "
-                                              "cannot verify rule-id uniqueness")
-                            span = buf[_lo:_hi]
-                            uuids = _span_uuids(span)
-                            if uuids:
-                                anchor_uuids.setdefault(am.group(1), set()).update(uuids)
-                            # F-103: alias edges count even with UUIDs present.
-                            # F-120: nested anchor definitions are edges too.
-                            # F-95: judge edges by buffer literal ranges at
-                            # the span offset, not a context-free substring.
-                            targets = ([m.group(1) for m in _ALIAS_TOKEN_RE.finditer(span)
-                                         if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)]
-                                       + [m.group(1) for m in _ANCHOR_RE.finditer(span)
-                                          if not _in_literal_ranges(_lo + m.start(), _clit, _clit_starts)])
-                            if targets:
-                                anchor_aliases.setdefault(am.group(1), []).extend(targets)
-                            elif not uuids and am.group(1) not in anchor_uuids and am.group(1) not in anchor_aliases:
-                                anchor_aliases[am.group(1)] = targets
-
-                    _try_collect(text)
-                    read_total = len(text)
-                    # F-72/F-119: charge each buffer 4x for the repeated
-                    # literal/flow/anchor scans in scan+collect+overlap.
-                    scanned_total = len(text) * 4
-                    while size_at_open is None or read_total < size_at_open:
-                        if _scan_failed[0]:
-                            break
-                        chunk = handle.read(64 * 1024)
-                        if not chunk:
-                            break
-                        # F-118: a short read is not a chunk boundary;
-                        # fill to 64KiB (or size_at_open) before scanning,
-                        # else scanned_total charges len(buffer) per tiny
-                        # read and trips the CPU budget, skipping the file.
-                        while len(chunk) < 64 * 1024 and (
-                                size_at_open is None
-                                or read_total + len(chunk) < size_at_open):
-                            _want = 64 * 1024 - len(chunk)
-                            if size_at_open is not None:
-                                _want = min(_want, size_at_open - read_total - len(chunk))
-                            _more = handle.read(_want)
-                            if not _more:
-                                break
-                            chunk += _more
-                        read_total += len(chunk)
-                        buffer = overlap + chunk
-                        scanned_total += len(buffer) * 4  # F-119: see above
-                        if scanned_total > max(size_at_open if size_at_open is not None else read_total, MAX_CORPUS_RULE_BYTES) * 20:
-                            _scan_failed_warn(Refused(
-                                f"corpus rule {path.name}: scan exceeds the CPU budget"))
-                            break
-                        _try_scan(buffer)
-                        _try_collect(buffer)
-                        overlap = _try_overlap(buffer)
-                    if _scan_failed[0]:
-                        # F-115: an oversized legacy file whose chunked scan
-                        # cannot finish within caps is skipped with the
-                        # warning already printed (salvaged partial ids
-                        # kept), never refusing every draft. Non-oversized
-                        # scans still fail closed below/outside this branch.
-                        continue
-                    # F-134/F-89: a file that shrank mid-scan truncates the
-                    # scan silently, and a file that grew past size_at_open
-                    # (e.g. after the seek but before/during the first read)
-                    # leaves a tail the size_at_open-bounded loop never
-                    # scans -- fail closed on either change instead of
-                    # admitting on a partial corpus view.
-                    if size_at_open is not None and read_total != size_at_open:  # F-113: never skipped
-                        raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                                      "cannot verify rule-id uniqueness")
-                    # F-94: the loop stops at size_at_open, so an append
-                    # during the scan leaves read_total == size_at_open
-                    # while the file is now longer. Recheck size/EOF
-                    # under the same handle and refuse any change.
-                    if size_at_open is not None:  # F-113: never skipped
-                        try:
-                            current_size = handle.seek(0, 2)
-                        except OSError:
-                            current_size = None
-                        if not isinstance(current_size, int):
-                            with contextlib.suppress(Exception):
-                                current_size = os.fstat(handle.fileno()).st_size
-                        if not isinstance(current_size, int) or current_size != size_at_open:
-                            raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                                          "cannot verify rule-id uniqueness")
-                        if _stat_now() != stat_at_open:  # F-103: fstat failure never passes
-                            raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                                          "cannot verify rule-id uniqueness")
-
-                    def _resolve_chunked() -> set[str]:
-                        # One BFS over every pending name (their results
-                        # are only unioned into ids), so the anchor graph
-                        # is traversed once in total, not once per name.
-                        # Shared work budget counting pops and edges:
-                        # exceeding it refuses fail-closed like the other
-                        # corpus scans instead of hanging on a crafted graph.
-                        found: set[str] = set()
-                        visited: set[bytes] = set()
-                        stack = list(pending_aliases)
-                        work = 0
-                        while stack:
-                            work += 1
-                            if work > _collect_budget:
-                                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
-                                              "cannot verify rule-id uniqueness")
-                            cur = stack.pop()
-                            if cur in visited:
-                                continue
-                            visited.add(cur)
-                            found.update(anchor_uuids.get(cur, set()))
-                            edges = anchor_aliases.get(cur, [])
-                            work += len(edges)
-                            if work > _collect_budget:
-                                raise Refused(f"corpus rule {path.name}: anchor resolution exceeds the CPU budget; "
-                                              "cannot verify rule-id uniqueness")
-                            stack.extend(edges)
-                        return found
-
-                    try:
-                        ids.update(_resolve_chunked())
-                    except Refused as exc:
-                        # F-115: oversized scan that cannot finish resolving
-                        # within caps skips this file with a warning (see
-                        # corpus_rule_ids docstring), it must not brick admission.
-                        print(f"warning: skipping oversized corpus rule {path} ({exc})")
-                        continue
+                    _scan_oversized_rule(path, handle, text, size_at_open, stat_at_open, ids)
                     continue
         except OSError as exc:
             raise Refused(f"corpus rule {path.name}: cannot read ({exc}); "
@@ -2797,7 +2843,7 @@ def _parent_dir_fd_impl(parent: Path, created_dirs: list[Path], root: Path | Non
             if part == "..":
                 raise Refused(f"{part}: parent directory traversal is not allowed")
             cursor = cursor / part
-            def _refuse_open(exc: OSError) -> Refused:
+            def _refuse_open(exc: OSError, part: str = part) -> Refused:
                 if exc.errno == errno.ELOOP:
                     return Refused(f"{part}: parent directory is a symlink ({exc})")
                 if exc.errno == errno.ENOTDIR:
@@ -2821,8 +2867,8 @@ def _parent_dir_fd_impl(parent: Path, created_dirs: list[Path], root: Path | Non
                         raise Refused(f"{part}: could not stat parent directory ({exc})") from exc
                     if mode is not None:
                         if stat.S_ISLNK(mode):
-                            raise Refused(f"{part}: parent directory is a symlink")
-                        raise Refused(f"{part}: parent directory is not a directory")
+                            raise Refused(f"{part}: parent directory is a symlink") from None
+                        raise Refused(f"{part}: parent directory is not a directory") from None
                     raise _ParentMissing(f"{part}: parent directory does not exist") from None
                 # Distinguish a genuinely missing component from a broken
                 # symlink (present under lstat, absent under open): mkdir
@@ -2836,8 +2882,8 @@ def _parent_dir_fd_impl(parent: Path, created_dirs: list[Path], root: Path | Non
                     raise Refused(f"{part}: could not stat parent directory ({exc})") from exc
                 if mode is not None:
                     if stat.S_ISLNK(mode):
-                        raise Refused(f"{part}: parent directory is a symlink")
-                    raise Refused(f"{part}: parent directory is not a directory")
+                        raise Refused(f"{part}: parent directory is a symlink") from None
+                    raise Refused(f"{part}: parent directory is not a directory") from None
                 try:
                     os.mkdir(part, 0o700, dir_fd=current)  # F-101: explicit mode, not umask-default 0o777
                 except FileExistsError:
@@ -3183,11 +3229,11 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
             raise Refused(f"{path.name}: changed concurrently")
         # F-104: content re-verify immediately before replace (metadata
         # alone misses same-size edits with a reset mtime).
-        _ref_taken, _ref = False, None
+        _ref_taken, _ref = False, b""
         if expected is not None and expected[0]:
             _ref_taken, _ref = True, expected[1] or b""
         elif _snapshot_taken:
-            _ref_taken, _ref = True, _snapshot
+            _ref_taken, _ref = True, _snapshot or b""
         if _ref_taken:
             if _pre is None:
                 raise Refused(f"{path.name}: changed concurrently")
@@ -3200,10 +3246,10 @@ def _atomic_write_bytes(path: Path, data: bytes, root: Path, created_dirs: list[
         try:
             os.replace(tmp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except BaseException:
-            if _slot is not None:
+            if replaced is not None and _slot is not None:
                 del replaced[_slot]
             raise
-        if _slot is not None:
+        if replaced is not None and _slot is not None:
             replaced[_slot] = True
     finally:
         with contextlib.suppress(OSError):
@@ -3643,7 +3689,6 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
     written: list[str] = []
     written_paths: list[Path] = []
     created_dirs: list[Path] = []
-    intel_preexisted = os.path.lexists(repo / "intel")
     try:
         for dest, rel, payload in staged:
             try:
@@ -3670,13 +3715,15 @@ def admit_intake(items_path: Path, drops_path: Path, repo: Path, today: str) -> 
 
 def build_tune_report(clusters_path: Path, proposals_path: Path | None, threshold: float) -> str:
     """The tune issue body. Counts come from the cluster job; proposals are model text."""
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):  # F-109: refuse, never mask as no-crossing
+    # F-109: refuse a non-number; never mask it as no-crossing.
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise Refused(f"threshold must be a number, got: {threshold!r}")
     if isinstance(threshold, float) and not math.isfinite(threshold):  # F-101: nan/inf never compare as legacy >= did
         raise Refused(f"threshold must be finite, got: {threshold!r}")
     try:
         data = json.loads(clusters_path.read_text())
-    except (OSError, ValueError, RecursionError, MemoryError) as exc:  # F-113: deeply nested JSON, unreadable, bad JSON/encoding, huge-int digit limit
+    # F-113: unreadable, bad JSON or encoding, deep nesting, huge-int digit limit.
+    except (OSError, ValueError, RecursionError, MemoryError) as exc:
         raise Refused(f"clusters file is not valid JSON ({exc})") from exc
     if not isinstance(data, dict) or not isinstance(data.get("clusters"), list):
         raise Refused("clusters file is not a clusters object")

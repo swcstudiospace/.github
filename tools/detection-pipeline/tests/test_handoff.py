@@ -4,8 +4,10 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import ClassVar
@@ -57,6 +59,9 @@ class _PartialWriteHandle:
     def __exit__(self, *exc):
         self._real.close()
         return False
+
+    def fileno(self):
+        return self._real.fileno()
 
     def write(self, data):
         chunk = data[:1]
@@ -450,9 +455,8 @@ class AuthorTests(Case):
             raise OSError("no fdopen")
 
         dest = self.repo / "new-file.txt"
-        with mock.patch.object(os, "fdopen", bad_fdopen):
-            with self.assertRaises(OSError):
-                H._write_new_file(dest, b"x", self.repo, [], [])
+        with mock.patch.object(os, "fdopen", bad_fdopen), self.assertRaises(OSError):
+            H._write_new_file(dest, b"x", self.repo, [], [])
         self.assertFalse(dest.exists())
         H._write_new_file(dest, b"x", self.repo, [], [])
         self.assertEqual(dest.read_bytes(), b"x")
@@ -539,9 +543,8 @@ class AuthorTests(Case):
                 raise OSError(errno.ELOOP, "too many levels of symbolic links")
             return real_stat(path_arg, *args, **kwargs)
 
-        with mock.patch.object(os, "stat", bad_stat):
-            with self.assertRaises(H.Refused) as ctx:
-                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        with mock.patch.object(os, "stat", bad_stat), self.assertRaises(H.Refused) as ctx:
+            H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
         self.assertIn("symlink", str(ctx.exception))
 
     def test_oversized_bindings_refused_by_snapshot_before_generation(self):
@@ -592,9 +595,8 @@ class AuthorTests(Case):
         self.assertFalse(target.exists())
         def _concurrent_create(_fd):
             target.write_bytes(b"concurrent")
-        with mock.patch.object(os, "fsync", side_effect=_concurrent_create):
-            with self.assertRaises(H.Refused):
-                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        with mock.patch.object(os, "fsync", side_effect=_concurrent_create), self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [])
         self.assertEqual(target.read_bytes(), b"concurrent")
         # Aliased id after a comment, anchored value on following lines
         # after a comment, and digit-before-chomping block headers.
@@ -661,9 +663,8 @@ class AuthorTests(Case):
         (self.repo / "rules/linux/noid.yml").unlink()
         (self.repo / "rules/linux/listdoc.yml").unlink()
         # F-99: raw OSError from the parent-fd layer becomes Refused.
-        with mock.patch.object(H, "_parent_dir_fd", side_effect=OSError("boom")):
-            with self.assertRaises(H.Refused):
-                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        with mock.patch.object(H, "_parent_dir_fd", side_effect=OSError("boom")), self.assertRaises(H.Refused):
+            H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
         # F-103: alias edges followed even when span also carries a UUID.
         self.assertEqual(H._scan_corpus_ids(
             f"x: &b {RULE_ID}\ny: &a [*b, '{OLD_ID}']\nid: *a\n".encode()), {RULE_ID, OLD_ID})
@@ -705,9 +706,8 @@ class AuthorTests(Case):
                     target.write_bytes(b"X" * len(original))
                     os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
             return real_stat(p, *a, **k)
-        with mock.patch.object(os, "stat", editing_stat):
-            with self.assertRaises(H.Refused):
-                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        with mock.patch.object(os, "stat", editing_stat), self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [])
         self.assertEqual(target.read_bytes(), b"X" * len(original))
         target.write_bytes(original)
         # F-105: non-numeric threshold refuses instead of reading as no-crossing.
@@ -767,14 +767,12 @@ class AuthorTests(Case):
                 st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
                 st_mtime_ns=info.st_mtime_ns + 1, st_ctime_ns=info.st_ctime_ns)
 
-        with mock.patch.object(os, "fstat", flaky_fstat):
-            with self.assertRaises(H.Refused) as caught:
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(os, "fstat", flaky_fstat), self.assertRaises(H.Refused) as caught:
+            H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
         # F-117: oversized pre-existing destination fails closed.
-        with mock.patch.object(H, "MAX_BINDINGS_BYTES", 10):
-            with self.assertRaises(H.Refused):
-                H._atomic_write_bytes(bindings, b"{}", self.repo, [])
+        with mock.patch.object(H, "MAX_BINDINGS_BYTES", 10), self.assertRaises(H.Refused):
+            H._atomic_write_bytes(bindings, b"{}", self.repo, [])
         self.assertEqual(bindings.read_bytes(), original)
         # F-115: size and bytes come from the one pinned OID.
         seen = []
@@ -1044,10 +1042,10 @@ class AuthorTests(Case):
         self.assertTrue(PartialLoader.disposed)
         # F-97: after a parent fails midway, a disjoint retry of a
         # never-built descendant is re-charged, not covered by stale credit.
-        loader = H._UniqueKeyLoader('bad: !!binary "!!!"\ngood: &g [1, 2, 3]\n')
+        loader = H._UniqueKeyLoader('bad: !!binary "a"\ngood: &g [1, 2, 3]\n')
         root = loader.get_single_node()
         good = next(v for k, v in root.value if getattr(k, "value", None) == "good")
-        with self.assertRaises(Exception):
+        with self.assertRaises((H.Refused, H.yaml.YAMLError)):
             loader.construct_object(root, deep=True)
         before = loader._expanded_budget_used
         loader.construct_object(good, deep=True)
@@ -1094,16 +1092,14 @@ class AuthorTests(Case):
             H._load_yaml("\ud800bad", H.yaml.SafeLoader, "draft rule")
         # F-118: missing git binary (OSError) becomes Refused.
         import unittest.mock as mock
-        with mock.patch.object(H, "git_bytes", side_effect=OSError("no git")):
-            with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID,
-                                      (self.repo / "deploy/bindings.json").read_bytes())
+        with mock.patch.object(H, "git_bytes", side_effect=OSError("no git")), self.assertRaises(H.Refused):
+            H.with_shadow_binding(self.repo, RULE_ID,
+                                  (self.repo / "deploy/bindings.json").read_bytes())
         # F-117: impossible calendar dates and non-str dates are Refused.
         for bad_date in ("2026-99-99", "2026-02-30", 20261220):
-            with self.subTest(bad_date=bad_date):
-                with self.assertRaises(H.Refused):
-                    H.admit_intake(self.tmp / "items/new-items.json",
-                                   self.tmp / "drops/drops.json", self.repo, bad_date)
+            with self.subTest(bad_date=bad_date), self.assertRaises(H.Refused):
+                H.admit_intake(self.tmp / "items/new-items.json",
+                               self.tmp / "drops/drops.json", self.repo, bad_date)
         # F-109: boolean counts are non-numeric: render 0, never cross.
         path = self.write("clusters/clusters.json",
                           '{"clusters": [{"rule_id": "x", "alerts": true, '
@@ -1136,9 +1132,8 @@ class AuthorTests(Case):
             def read(self, size=-1):
                 return _big if size is None or size < 0 else _big[:size]
 
-        with mock.patch.object(Path, "open", lambda self, *a, **k: _NoSeekHandle()):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekHandle()), self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         # F-107: relative parent records absolute created dirs.
         _cwd = os.getcwd()
         created_rel: list[Path] = []
@@ -1165,9 +1160,8 @@ class AuthorTests(Case):
         # F-121: expansion-cap refusal in a corpus rule fails closed.
         self.write("work/rules/linux/aliasbomb.yml",
                    "a0: &a0 [x, x]\na1: &a1 [*a0, *a0]\nid: *a1\n")
-        with mock.patch.object(H._CorpusLoader, "_max_expanded_nodes", 5):
-            with self.assertRaises(H.Refused) as caught:
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H._CorpusLoader, "_max_expanded_nodes", 5), self.assertRaises(H.Refused) as caught:
+            H.corpus_rule_ids(self.repo)
         self.assertIn("cannot verify rule-id uniqueness", str(caught.exception))
         (self.repo / "rules/linux/aliasbomb.yml").unlink()
         # F-122: new files are 0o600 even under a permissive umask.
@@ -1204,9 +1198,8 @@ class AuthorTests(Case):
                 stack += list(cur.value)
         with mock.patch.object(H._UniqueKeyLoader, "_max_expanded_nodes", count):
             self.assertIsInstance(H._load_yaml(doc, H._UniqueKeyLoader, "draft rule"), dict)
-        with mock.patch.object(H._UniqueKeyLoader, "_max_expanded_nodes", count - 1):
-            with self.assertRaises(H.Refused):
-                H._load_yaml(doc, H._UniqueKeyLoader, "draft rule")
+        with mock.patch.object(H._UniqueKeyLoader, "_max_expanded_nodes", count - 1), self.assertRaises(H.Refused):
+            H._load_yaml(doc, H._UniqueKeyLoader, "draft rule")
         # F-127: atomic write refuses to clobber a changed destination.
         target = self.repo / "deploy/bindings.json"
         original = target.read_bytes()
@@ -1280,7 +1273,7 @@ class AuthorTests(Case):
     def test_bad_scalar_key_and_shadow_binding_decode_become_refused(self):
         # F-79/F-82: local Refused, not raw YAMLError/UnicodeDecodeError.
         import unittest.mock as mock
-        loader = H._UniqueKeyLoader('? !!binary "!!!"\n: v\n')
+        loader = H._UniqueKeyLoader('? !!binary "a"\n: v\n')
         try:
             node = loader.get_single_node()
             with self.assertRaises(H.Refused):
@@ -1289,10 +1282,9 @@ class AuthorTests(Case):
             loader.dispose()
         def fake_git(repo, *args):
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
-        with mock.patch.object(H, "git_bytes", fake_git):
-            with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID,
-                                      (self.repo / "deploy/bindings.json").read_bytes())
+        with mock.patch.object(H, "git_bytes", fake_git), self.assertRaises(H.Refused):
+            H.with_shadow_binding(self.repo, RULE_ID,
+                                  (self.repo / "deploy/bindings.json").read_bytes())
 
     def test_bindings_restore_is_retried_once(self):
         # F-80: require_exact_changes fails (ignored tests/), the first
@@ -1327,9 +1319,8 @@ class AuthorTests(Case):
             if str(path) == anchor:
                 raise OSError("no stat")
             return real_stat(path, *args, **kwargs)
-        with mock.patch.object(os, "stat", bad_stat):
-            with self.assertRaises(H.Refused):
-                H._parent_dir_fd(self.repo, [], self.repo)
+        with mock.patch.object(os, "stat", bad_stat), self.assertRaises(H.Refused):
+            H._parent_dir_fd(self.repo, [], self.repo)
         class OomLoader(H.yaml.SafeLoader):
             def get_single_data(self):
                 raise MemoryError("oom")
@@ -1485,24 +1476,29 @@ class AuthorTests(Case):
         data = f"id: {RULE_ID}\n".encode()
 
         class _FakeHandle:
+            def __init__(self, path):
+                self.real = open(path, "rb")  # noqa: SIM115 - a real fd for the fstat pins; __exit__ closes it
+                self.data = data
+
             def __enter__(self):
                 return self
 
             def __exit__(self, *exc):
+                self.real.close()
                 return False
+
+            def fileno(self):
+                return self.real.fileno()
 
             def seek(self, offset=0, whence=0):
                 return len(data) + 10 if whence == 2 else 0
 
             def read(self, size=-1):
-                return data if size is None or size < 0 else data[:size]
+                chunk, self.data = self.data, b""
+                return chunk
 
-        def fake_open(self, *args, **kwargs):
-            return _FakeHandle()
-
-        with mock.patch.object(Path, "open", fake_open):
-            with self.assertRaises(H.Refused) as caught:
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", _FakeHandle), self.assertRaises(H.Refused) as caught:
+            H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
 
     def test_round2_f94_f95_f96_f97_f98_f99(self):
@@ -1516,9 +1512,8 @@ class AuthorTests(Case):
             def seek(self, *a, **k): raise OSError("no seek")
             def fileno(self): raise OSError("no fileno")
             def read(self, size=-1): return _data if size is None or size < 0 else _data[:size]
-        with mock.patch.object(Path, "open", lambda self, *a, **k: _NoSeekSmall()):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekSmall()), self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         # F-95: flattened-pair charge is cumulative across walks on one loader.
         _doc = "b: &b {k0: 1, k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1}\n" + \
                "a: &a {" + ", ".join(["<<: *b"] * 15) + "}\n"
@@ -1536,11 +1531,11 @@ class AuthorTests(Case):
             _bl.dispose()
         # F-96: a subtree built during a failed super() is evicted from
         # constructed_objects, so its retry is re-charged, not free.
-        _ul = H._UniqueKeyLoader('good: &g [1, 2, 3]\nbad: !!binary "!!!"\n')
+        _ul = H._UniqueKeyLoader('good: &g [1, 2, 3]\nbad: !!binary "a"\n')
         try:
             _uroot = _ul.get_single_node()
             _good = _uroot.value[0][1]
-            with self.assertRaises(Exception):
+            with self.assertRaises((H.Refused, H.yaml.YAMLError)):
                 _ul.construct_object(_uroot, deep=True)
             self.assertNotIn(_good, _ul.constructed_objects)
             _used = _ul._expanded_budget_used
@@ -1600,9 +1595,11 @@ class AuthorTests(Case):
                 self.pos += len(chunk)
                 return chunk
 
-        with mock.patch.object(Path, "open", lambda self, *a, **k: _GrowingHandle()):
-            with self.assertRaises(H.Refused) as caught:
-                H.corpus_rule_ids(self.repo)
+        with (
+            mock.patch.object(H, "_open_corpus_file", lambda path: _GrowingHandle()),
+            self.assertRaises(H.Refused) as caught,
+        ):
+            H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
         # F-95: blob size is checked before `show` loads the contents.
         shown = []
@@ -1613,25 +1610,22 @@ class AuthorTests(Case):
                 return str(H.MAX_BINDINGS_BYTES + 1).encode()
             shown.append(args)
             return b"{}"
-        with mock.patch.object(H, "git_bytes", fake_git_size):
-            with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID,
-                                      (self.repo / "deploy/bindings.json").read_bytes())
+        with mock.patch.object(H, "git_bytes", fake_git_size), self.assertRaises(H.Refused):
+            H.with_shadow_binding(self.repo, RULE_ID,
+                                  (self.repo / "deploy/bindings.json").read_bytes())
         self.assertEqual(shown, [])
         # F-97: deeply nested bindings JSON refuses, not RecursionError.
         def fake_git_deep(repo, *args):
             if args and args[0] == "rev-parse":
                 return b"a" * 40 + b"\n"
             return b"10" if args and args[0] == "cat-file" and args[1] == "-s" else b"[" * 10000 + b"]" * 10000
-        with mock.patch.object(H, "git_bytes", fake_git_deep):
-            with self.assertRaises(H.Refused):
-                H.with_shadow_binding(self.repo, RULE_ID, b"[" * 10000 + b"]" * 10000)
+        with mock.patch.object(H, "git_bytes", fake_git_deep), self.assertRaises(H.Refused):
+            H.with_shadow_binding(self.repo, RULE_ID, b"[" * 10000 + b"]" * 10000)
         # F-96: a failing partial write leaves the destination intact.
         target = self.repo / "deploy/bindings.json"
         original = target.read_bytes()
-        with _partial_open("bindings.json"):
-            with self.assertRaises(OSError):
-                H._atomic_write_bytes(target, b"{}", self.repo, [])
+        with _partial_open("bindings.json"), self.assertRaises(OSError):
+            H._atomic_write_bytes(target, b"{}", self.repo, [])
         self.assertEqual(target.read_bytes(), original)
 
     def test_broken_symlink_bindings_parent_is_refused_not_missing(self):
@@ -1643,9 +1637,8 @@ class AuthorTests(Case):
         (self.repo / "deploy").symlink_to(self.tmp / "missing-deploy", target_is_directory=True)
         with self.assertRaises(H.Refused):
             H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
-        with mock.patch.object(H.os, "mkdir", side_effect=PermissionError("denied")):
-            with self.assertRaises(H.Refused):
-                H._ensure_parent(self.repo / "newdir" / "sub", [], self.repo)
+        with mock.patch.object(H.os, "mkdir", side_effect=PermissionError("denied")), self.assertRaises(H.Refused):
+            H._ensure_parent(self.repo / "newdir" / "sub", [], self.repo)
 
     def test_round1_regressions_f88_f90_f91_f92(self):
         import unittest.mock as mock
@@ -1729,23 +1722,35 @@ class AuthorTests(Case):
                 raise ValueError("bad scalar")
 
         for loader in (DecodeLoader, ValueLoader):
-            with self.subTest(loader=loader.__name__):
-                with self.assertRaises(H.Refused):
-                    H._load_yaml(b"a: 1", loader, "draft rule")
+            with self.subTest(loader=loader.__name__), self.assertRaises(H.Refused):
+                H._load_yaml(b"a: 1", loader, "draft rule")
         with self.assertRaises(H.Refused):  # real binary input decodes to Refused too
-            H._load_yaml(b"\xff\xfe\x00bad", H._UniqueKeyLoader, "draft rule")
+            H._load_yaml(b"\x80\x81bad", H._UniqueKeyLoader, "draft rule")
+
+    def test_long_whitespace_after_id_scans_in_linear_time(self):
+        # A backtracking filler run made this take minutes (quadratic).
+        padded = b"id:" + b" " * 200_000 + b"x\n"
+        started = time.monotonic()
+        self.assertEqual(H._scan_corpus_ids(padded), set())
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_plain_id_line_is_found_by_the_scan(self):
+        self.assertEqual(H._scan_corpus_ids(f"id: {RULE_ID}\n".encode()), {RULE_ID})
 
     def test_alias_expansion_bomb_is_refused(self):
-        # F-121: a deep shared DAG loads in distinct-node time (PyYAML
-        # caches per node); encounters alone no longer refuse it. The
-        # distinct-node budget and recursive-alias refusal still apply.
-        lines = ["a0: &a0 [x, x]"]
-        for i in range(1, 25):
-            lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
-        lines.append("top: *a24")
-        bomb = H._load_yaml("\n".join(lines) + "\n", H._UniqueKeyLoader, "draft rule",
-                            limit=H.MAX_RULE_BYTES)
-        self.assertIs(bomb["top"], bomb["a24"])
+        # F-121: a shared DAG loads in distinct-node time (PyYAML caches per
+        # node). F-105: past the encounter ceiling it is refused anyway.
+        def dag(levels):
+            lines = ["a0: &a0 [x, x]"]
+            for i in range(1, levels + 1):
+                lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+            lines.append(f"top: *a{levels}")
+            return "\n".join(lines) + "\n"
+
+        shallow = H._load_yaml(dag(10), H._UniqueKeyLoader, "draft rule", limit=H.MAX_RULE_BYTES)
+        self.assertIs(shallow["top"], shallow["a10"])
+        with self.assertRaises(H.Refused):
+            H._load_yaml(dag(24), H._UniqueKeyLoader, "draft rule", limit=H.MAX_RULE_BYTES)
         with self.assertRaises(H.Refused):  # recursive alias hits the same bound
             H._load_yaml("a: &x [*x]\n", H._UniqueKeyLoader, "draft rule")
         # F-103: many aliases to one tiny distinct node are not exponential.
@@ -1767,9 +1772,8 @@ class AuthorTests(Case):
         # F-116: a Refused (ELOOP/symlink) from _parent_dir_fd keeps its
         # wording and names the bindings file.
         with mock.patch.object(H, "_parent_dir_fd", side_effect=H.Refused(
-                "deploy: parent directory is a symlink ([Errno 40] ELOOP)")):
-            with self.assertRaises(H.Refused) as ctx:
-                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+                "deploy: parent directory is a symlink ([Errno 40] ELOOP)")), self.assertRaises(H.Refused) as ctx:
+            H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
         self.assertIn("ELOOP", str(ctx.exception))
         self.assertIn("bindings.json", str(ctx.exception))
         # F-117: a 1MiB space filler compresses to a bounded tail.
@@ -1840,9 +1844,8 @@ class AuthorTests(Case):
             if b"unclosed" in buf:
                 raise H.Refused("corpus anchor scan exceeds the anchor cap")
             return real_scan(buf)
-        with mock.patch.object(H, "_scan_corpus_ids", flaky):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_scan_corpus_ids", flaky), self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         (self.repo / "rules/linux/badscan.yml").unlink()
         # F-106/F-126: scan refusal on an oversized legacy file warns and
         # skips only that file (F-40/F-92/F-120); other ids still come back.
@@ -1894,13 +1897,17 @@ class AuthorTests(Case):
         # F-108: missing parent is distinct from a missing file.
         with self.assertRaises(H._ParentMissing):
             H._read_existing_bindings(missing, self.repo)
-        with mock.patch.object(H, "_parent_dir_fd", side_effect=H._ParentMissing("any wording")):
-            with self.assertRaises(H._ParentMissing):
-                H._read_existing_bindings(missing, self.repo)
-        with mock.patch.object(H, "_parent_dir_fd",
-                               side_effect=H.Refused("x: parent directory does not exist")):
-            with self.assertRaises(H.Refused):  # substring no longer flips semantics
-                H._read_existing_bindings(missing, self.repo)
+        with (
+            mock.patch.object(H, "_parent_dir_fd", side_effect=H._ParentMissing("any wording")),
+            self.assertRaises(H._ParentMissing),
+        ):
+            H._read_existing_bindings(missing, self.repo)
+        # substring no longer flips semantics
+        with (
+            mock.patch.object(H, "_parent_dir_fd", side_effect=H.Refused("x: parent directory does not exist")),
+            self.assertRaises(H.Refused),
+        ):
+            H._read_existing_bindings(missing, self.repo)
 
     def test_parent_dir_fd_refuses_a_swapped_root_anchor(self):
         # F-61: root stat'd at entry vs fd opened: inode mismatch refuses.
@@ -1916,9 +1923,8 @@ class AuthorTests(Case):
                 return types.SimpleNamespace(st_dev=1, st_ino=999999937)
             return real_stat(path, *args, **kwargs)
 
-        with mock.patch.object(os, "stat", swapped_stat):
-            with self.assertRaises(H.Refused):
-                H._parent_dir_fd(self.repo, [], self.repo)
+        with mock.patch.object(os, "stat", swapped_stat), self.assertRaises(H.Refused):
+            H._parent_dir_fd(self.repo, [], self.repo)
 
     def test_open_new_file_closes_fd_when_fdopen_fails(self):
         # F-44: no fd leak on the fdopen error path.
@@ -1933,9 +1939,8 @@ class AuthorTests(Case):
             raise OSError("no fdopen")
 
         try:
-            with mock.patch.object(os, "fdopen", bad_fdopen):
-                with self.assertRaises(OSError):
-                    H._open_new_file(parent_fd, "new-file.txt")
+            with mock.patch.object(os, "fdopen", bad_fdopen), self.assertRaises(OSError):
+                H._open_new_file(parent_fd, "new-file.txt")
             with self.assertRaises(OSError):
                 os.fstat(seen["fd"])
         finally:
@@ -1947,7 +1952,7 @@ class AuthorTests(Case):
         (self.repo / "rules").symlink_to(outside, target_is_directory=True)
         code, out = self.admit()
         self.assertEqual(code, 1, out)
-        self.assertIn("parent directory is a symlink", out)
+        self.assertIn("corpus rule rules: is a symlink", out)
         self.assertFalse((outside / "linux/evil_shell.yml").exists())
 
     def test_ensure_parent_refuses_a_broken_symlink_parent(self):
@@ -2097,10 +2102,11 @@ class AuthorTests(Case):
         import unittest.mock as mock
 
         # F-114: non-OSError path failures become Refused, never a traceback.
-        with mock.patch.object(H, "_parent_dir_fd",
-                               side_effect=UnicodeEncodeError("utf-8", b"\xff", 0, 1, "bad")):
-            with self.assertRaises(H.Refused):
-                H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
+        with (
+            mock.patch.object(H, "_parent_dir_fd", side_effect=UnicodeEncodeError("utf-8", "\udcff", 0, 1, "bad")),
+            self.assertRaises(H.Refused),
+        ):
+            H._read_existing_bindings(self.repo / "deploy/bindings.json", self.repo)
         with self.assertRaises(H.Refused):  # embedded NUL component
             H._parent_dir_fd(self.repo / "a\x00b", [], self.repo, create=False)
         # F-115: want=b"" but the file gains a byte just after the first EOF
@@ -2118,9 +2124,8 @@ class AuthorTests(Case):
                     fh.write(b"x")
             return data
 
-        with mock.patch.object(os, "read", appending_read):
-            with self.assertRaises(H.Refused):
-                H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, b""))
+        with mock.patch.object(os, "read", appending_read), self.assertRaises(H.Refused):
+            H._atomic_write_bytes(target, b"{}", self.repo, [], expected=(True, b""))
         self.assertEqual(target.read_bytes(), b"x")
         # F-116: a 14-level shared DAG (distinct nodes tiny) admits; a
         # recursive alias still refuses.
@@ -2172,13 +2177,15 @@ class AuthorTests(Case):
         raw = (self.repo / "rules/linux/old_rule.yml").read_bytes()
 
         class _ShortHandle:
-            def __init__(self):
+            def __init__(self, path):
+                self.real = open(path, "rb")  # noqa: SIM115 - __exit__ closes it
                 self.pos = 0
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *exc):
+                self.real.close()
                 return False
 
             def seek(self, offset=0, whence=0):
@@ -2188,7 +2195,7 @@ class AuthorTests(Case):
                 return self.pos
 
             def fileno(self):
-                raise OSError("no fileno")
+                return self.real.fileno()  # the identity pins need a real fd
 
             def read(self, size=-1):
                 n = 3 if size is None or size < 0 else min(size, 3)
@@ -2196,7 +2203,7 @@ class AuthorTests(Case):
                 self.pos += len(chunk)
                 return chunk
 
-        with mock.patch.object(Path, "open", lambda self, *a, **k: _ShortHandle()):
+        with mock.patch.object(H, "_open_corpus_file", _ShortHandle):
             self.assertIn(OLD_ID, H.corpus_rule_ids(self.repo))
 
 
@@ -2411,9 +2418,9 @@ class TuneTests(Case):
         # F-70: non-finite sentinels from existing producers format
         # through as before; nan never qualifies, inf does.
         for bad, eligible in ((float("nan"), False), (float("inf"), True), (float("-inf"), False)):
+            spelled = json.dumps(bad)  # F-115: Infinity/-Infinity/NaN spellings
             self.write("clusters/clusters.json",
-                       '{"clusters": [{"rule_id": "x", "alerts": %s, "false_positive": %s}]}'
-                       % (json.dumps(bad), json.dumps(bad)))  # F-115: Infinity/-Infinity/NaN spellings
+                       f'{{"clusters": [{{"rule_id": "x", "alerts": {spelled}, "false_positive": {spelled}}}]}}')
             body = H.build_tune_report(self.tmp / "clusters/clusters.json", None, 3.0)
             self.assertIn(str(bad), body)
             self.assertEqual("crossed the false-positive threshold" in body and "No rule" not in body, eligible)
@@ -2464,7 +2471,7 @@ class TuneTests(Case):
             {"rule_id": rid, "mechanism": "m", "change": "c", "risk": "r"}]})
         body = H.build_tune_report(self.tmp / "clusters/clusters.json",
                                    self.tmp / "proposals/proposals.json", 3.0)
-        self.assertIn("### `x ## injected`", body)
+        self.assertIn("### `x #\u200b#\u200b injected`", body)
         self.assertNotIn("\n## injected", body)
 
     def test_counts_are_reported_without_a_model_run(self):
@@ -2547,6 +2554,7 @@ class TuneTests(Case):
         with self.assertRaises(H.Refused):
             H._load_yaml("\n".join(lines) + "\n", H._CorpusLoader, "corpus rule")
         # F-113: missing parent is gone for unlink; snapshot writes never recreate it.
+        self.repo.mkdir(exist_ok=True)
         self.assertTrue(H._safe_unlink(self.repo / "gone" / "x.json", self.repo))
         with self.assertRaises(H.Refused):
             H._atomic_write_bytes(self.repo / "gone" / "x.json", b"{}",
@@ -2588,6 +2596,7 @@ class TuneTests(Case):
         (_outside / "secret.yml").write_text(f"id: {RULE_ID}\n")
         (_outside / "secret.yml").chmod(0o000)
         _link = self.repo / "rules/linux/linkdir122"
+        _link.parent.mkdir(parents=True, exist_ok=True)
         _link.symlink_to(_outside, target_is_directory=True)
         try:
             with self.assertRaises(H.Refused) as caught:
@@ -2601,6 +2610,7 @@ class TuneTests(Case):
         # reads before it: snapshot + probe, forward check + probe,
         # then the final re-verify read (5th).
         _target = self.repo / "deploy/bindings.json"
+        _target.parent.mkdir(parents=True, exist_ok=True)
         _target.write_bytes(b"")
         _real_read = os.read
         _empty = {"n": 0}
@@ -2613,9 +2623,8 @@ class TuneTests(Case):
                     _target.write_bytes(b"x")
             return _chunk
 
-        with mock.patch.object(os, "read", _appending_read):
-            with self.assertRaises(H.Refused):
-                H._atomic_write_bytes(_target, b"{}", self.repo, [], expected=(True, b""))
+        with mock.patch.object(os, "read", _appending_read), self.assertRaises(H.Refused):
+            H._atomic_write_bytes(_target, b"{}", self.repo, [], expected=(True, b""))
 
     def test_truncation_is_stated(self):
         self.assertIn("lower bound", self.report(truncated=True))
