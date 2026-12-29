@@ -109,6 +109,7 @@ DEFAULT_GRACE_SECONDS = 1800
 IN_FLIGHT_MAX_SECONDS = 7200
 APP_FRESH_TOLERANCE_SECONDS = 120
 CLOCK_SKEW_SECONDS = 300
+GH_TIMEOUT_SECONDS = 120
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EXECUTED_CONCLUSIONS = ("failure", "success", "timed_out")
 
@@ -143,9 +144,12 @@ def parse_ts(value: str) -> datetime:
     record can never crash the sweep (W5 review F-2).
     """
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return datetime(1970, 1, 1, tzinfo=UTC)
+    # An offset-less timestamp parses naive; every comparison in the
+    # classifier is against aware UTC datetimes (W5 review F-60).
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 @dataclass
@@ -351,33 +355,43 @@ def classify(
         return done("awaiting_approval", "review checks never executed (action_required / cancelled / skipped only)")
     latest = max(executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
     latest_completed = parse_ts(str(latest.get("completed_at") or ""))
-    # Freshness is anchored on the muse-code-review App check when one
-    # exists: the driver posts it at the verdict instant, so the verdict
-    # must land within seconds of it. The looser grace tolerance applies
-    # only to job-check-only heads (runs that died before the App could
-    # post), where the verdict present is necessarily an older head's
-    # and the completion cross-check biases toward silent (F-47/F-55).
+    # Freshness has two conditions. (1) The verdict must belong to a
+    # driver run: when a muse-code-review App check exists it was
+    # posted at the verdict instant, so the verdict must land within
+    # seconds of the latest App check (F-47/F-55). (2) No later
+    # executed run may have gone unanswered: the verdict must not
+    # predate the latest executed check's completion by more than the
+    # grace window, whichever provenance that check has (F-58). A
+    # missing completion time proves nothing, so freshness fails
+    # closed (F-59).
     app_executed = [c for c in executed if check_app_slug(c) == REVIEW_APP]
-    anchor = max(app_executed or executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
-    anchor_completed = parse_ts(str(anchor.get("completed_at") or ""))
-    anchor_started = parse_ts(str(anchor.get("started_at") or ""))
-    tolerance = APP_FRESH_TOLERANCE_SECONDS if app_executed else grace_seconds
-    if anchor_started <= EPOCH:
-        # started_at missing/malformed: only a verdict updated at or
-        # after this run completed can belong to it - an older verdict
-        # must not make a silent head look answered (W5 review F-25).
-        verdict_fresh = verdict is not None and verdict.updated_at >= anchor_completed
-    else:
-        # Fresh means: updated during this run's window AND not left
-        # behind by it - a verdict whose last update predates the
-        # anchor's completion by more than the tolerance belongs to an
-        # older head, even when a racing push made the timestamps
-        # overlap (W5 review F-34).
-        verdict_fresh = (
+    not_left_behind = (
+        verdict is not None
+        and latest_completed > EPOCH
+        and (latest_completed - verdict.updated_at).total_seconds() <= grace_seconds
+    )
+    if app_executed:
+        anchor = max(app_executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
+        anchor_completed = parse_ts(str(anchor.get("completed_at") or ""))
+        anchor_started = parse_ts(str(anchor.get("started_at") or ""))
+        belongs_to_run = (
             verdict is not None
+            and anchor_completed > EPOCH
+            and anchor_started > EPOCH
             and verdict.updated_at >= anchor_started
-            and (anchor_completed - verdict.updated_at).total_seconds() <= tolerance
+            and (anchor_completed - verdict.updated_at).total_seconds() <= APP_FRESH_TOLERANCE_SECONDS
         )
+        verdict_fresh = belongs_to_run and not_left_behind
+    else:
+        latest_started = parse_ts(str(latest.get("started_at") or ""))
+        if latest_completed <= EPOCH:
+            verdict_fresh = False
+        elif latest_started <= EPOCH:
+            # started_at missing/malformed: only a verdict updated at
+            # or after this run completed can belong to it (F-25).
+            verdict_fresh = verdict is not None and verdict.updated_at >= latest_completed
+        else:
+            verdict_fresh = verdict is not None and verdict.updated_at >= latest_started and not_left_behind
     if not verdict_fresh:
         age = (now - latest_completed).total_seconds()
         if age < grace_seconds:
@@ -531,7 +545,10 @@ def gh_api(args: list[str], payload: dict[str, object] | None = None) -> object:
     if payload is not None:
         cmd += ["--input", "-"]
         stdin = json.dumps(payload)
-    proc = subprocess.run(cmd, capture_output=True, text=True, input=stdin, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, input=stdin, check=False, timeout=GH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise GhError(f"gh timed out after {GH_TIMEOUT_SECONDS}s: {' '.join(cmd[:3])}") from exc
     if proc.returncode != 0:
         raise GhError(f"gh api {' '.join(args)} failed: {proc.stderr.strip()[:400]}")
     text = proc.stdout.strip()

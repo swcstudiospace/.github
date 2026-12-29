@@ -74,7 +74,8 @@ jobs:
             exit 1
           fi
           token_login="$(gh api user --jq .login)"
-          case ",$ESCALATION_RECEIPT_AUTHORS," in
+          authors_norm=",$(printf '%s' "$ESCALATION_RECEIPT_AUTHORS" | tr -d '[:space:]'),"
+          case "$authors_norm" in
             *",$token_login,"*) ;;
             *)
               echo "token login '$token_login' is not a credited receipt author (ESCALATION_RECEIPT_AUTHORS=$ESCALATION_RECEIPT_AUTHORS): receipts it posts would never be credited. Rotate the secret or update the author list." >&2
