@@ -670,7 +670,12 @@ class _UniqueKeyLoader(_BoundedLoader):
                     # phases, and the deferred construct_mapping/sequence
                     # call (depth 0) consumes it. Spending it here charged
                     # every nested node's subtree a second time.
-                    if node.tag not in _TWO_PHASE_TAGS:
+                    # F-3: retain two-phase credit only when PyYAML
+                    # actually cached the node (first phase completed);
+                    # an evicted/never-cached node must be re-charged on
+                    # any later disjoint construction.
+                    _cached_now = node in getattr(self, "constructed_objects", {})
+                    if node.tag not in _TWO_PHASE_TAGS or not _cached_now:
                         getattr(self, "_construction_pending", set()).discard(id(node))
                     if _was_cached:
                         self._discard_pending_subtree(node)
@@ -785,7 +790,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # oversized/malformed legacy rule cannot hide its id from the scan. An
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_FILLER = rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|%[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
+_FILLER = rb"(?:\s+|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|%[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
 # F-110: valid YAML id forms beyond a literal ASCII key/value. A
 # double-quoted key may spell i/d with \x/\u/\U (or generic) escapes, and a
 # double-quoted UUID value may escape any hex digit or hyphen; the captured
@@ -807,17 +812,17 @@ _ALIAS_TOKEN_RE = re.compile(rb"\*(" + _ANCHOR_NAME + rb")")
 # many ways, so a backtracking run is quadratic or worse on a crafted file.
 _CORPUS_ID_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
-    rb"(?![0-9A-Za-z_-])\s*:" + _FILLER +
-    rb"*+['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
+    rb"(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
+    rb"*['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
 _CORPUS_ID_PREFIX_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY + rb"(?![0-9A-Za-z_-])\s*:")
 _CORPUS_ALIAS_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
     rb"(?![0-9A-Za-z_-])\s*:"
-    rb"(?:\s|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*+\*(%s)" % _ANCHOR_NAME)
+    rb"(?:\s+|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _UUID_ESC_RE = re.compile(rb"(" + _UUID_PAYLOAD + rb")", re.I)
-_FILLER_ONLY_RE = re.compile(_FILLER + rb"*+")
+_FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
 # A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
 # followed by its first bytes still retains the unmatched `id:` prefix.
 _PARTIAL_UUID = (
@@ -835,13 +840,13 @@ _P2 = _HEXCH + rb"{0,3}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
 _P4 = _HEXCH + rb"{0,11}(?:" + _HEXCH + rb"|" + _HEX_ESC_TAIL + rb")"
 # Each level is "a hyphen (possibly cut inside its escape), then the next
 # group": 8-4-4-4-12, built from the last group back to the first.
-_L5 = rb"(?:" + _HYPH + rb"(?:" + _P4 + rb")?|" + _HYPH_PREFIX + rb")"
-_L4 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L5 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
-_L3 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L4 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
-_L2 = rb"(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L3 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb")"
+_L5 = rb"(?:(?:" + _HYPH + rb"(?:" + _P4 + rb")?|" + _HYPH_PREFIX + rb"))?"
+_L4 = rb"(?:(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L5 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb"))?"
+_L3 = rb"(?:(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L4 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb"))?"
+_L2 = rb"(?:(?:" + _HYPH + rb"(?:" + _HEXCH + rb"{4}" + _L3 + rb"|" + _P2 + rb")?|" + _HYPH_PREFIX + rb"))?"
 _PARTIAL_UUID_PAYLOAD = rb"(?:" + _P1 + rb"|" + _HEXCH + rb"{8}" + _L2 + rb")"
 _PARTIAL_ANY_UUID = rb"(?:" + _PARTIAL_UUID + rb"|" + _PARTIAL_UUID_PAYLOAD + rb")"
-_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*+['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
+_FILLER_OR_PARTIAL_UUID_RE = re.compile(_FILLER + rb"*['\"]?" + _PARTIAL_ANY_UUID + rb"\s*", re.I)
 _PARTIAL_END_RE = re.compile(rb"['\"]?" + _PARTIAL_ANY_UUID + rb"\s*\Z", re.I)
 _SCAN_OVERLAP = 256
 # Single-entry cache of nonblank-line starts per buffer object (F-88/F-89):
@@ -1805,19 +1810,42 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     return ids
 
 
-def _direct_ids(handle: IO[bytes]) -> set[str]:
-    """Every `id: <uuid>` written directly in the file, read from the start.
+def _clear_nonblock(handle: IO[bytes]) -> None:
+    # F-6: _open_corpus_file sets O_NONBLOCK against a FIFO swap at open;
+    # once the handle is verified regular, clear it so reads block to
+    # real EOF instead of returning spuriously empty/short. Idempotent
+    # and safe on handles without a real fileno (test doubles).
+    with contextlib.suppress(Exception):
+        import fcntl
+        _fd = handle.fileno()
+        _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
+        fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
+
+
+def _direct_ids(handle: IO[bytes], size_at_open: int | None = None,
+                stat_at_open: tuple[int, int, int, int, int] | None = None) -> set[str]:
+    """Every `id: <uuid>` written directly in the verified prefix.
 
     Over-approximates on purpose (literal blocks count too): it only runs
     for a file whose full scan gave up, where a spare refusal is the safe
-    direction. Stops at MAX_DIRECT_SCAN_BYTES so a huge file stays bounded.
+    direction. F-1/F-2: never reads past `size_at_open` (and at most
+    MAX_DIRECT_SCAN_BYTES), and discards everything if the handle's
+    identity/size moved during the pass, so ids from content appended
+    after the verified snapshot can never be injected.
     """
+    if not isinstance(size_at_open, int):
+        return set()
+    _clear_nonblock(handle)
+    _bound = min(size_at_open, MAX_DIRECT_SCAN_BYTES)
     found: set[str] = set()
-    handle.seek(0)
+    try:
+        handle.seek(0)
+    except (OSError, ValueError, AttributeError):
+        return set()
     tail = b""
     total = 0
-    while total < MAX_DIRECT_SCAN_BYTES:
-        chunk = handle.read(64 * 1024)
+    while total < _bound:
+        chunk = handle.read(min(64 * 1024, _bound - total))
         if not chunk:
             break
         total += len(chunk)
@@ -1827,6 +1855,10 @@ def _direct_ids(handle: IO[bytes]) -> set[str]:
             if value is not None:
                 found.add(value)
         tail = buffer[-4 * _SCAN_OVERLAP:]
+    if total != _bound:
+        return set()
+    if stat_at_open is not None and _handle_identity(handle) != stat_at_open:
+        return set()
     return found
 
 
@@ -2156,6 +2188,12 @@ def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_ope
     `text` is the first bounded read from `handle`. Adds what it finds to
     `ids`; refuses if the file changes while it is read.
     """
+    # F-2: a failed fstat/seek at open (None) is a fail-closed Refused,
+    # never a TypeError from arithmetic on None below.
+    if not isinstance(size_at_open, int) or stat_at_open is None:
+        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                      "cannot verify rule-id uniqueness")
+    _clear_nonblock(handle)  # F-6: every read below (incl. _direct_ids) blocks to EOF
     print(f"warning: skipping oversized corpus rule {path} "
           f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
     # Scan the whole file in bounded chunks (with overlap so an id
@@ -2304,7 +2342,7 @@ def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_ope
         # F-135: a plainly written `id:` later in the file
         # must still block its reuse, so finish with a
         # linear pass that resolves no anchors.
-        ids.update(_direct_ids(handle))
+        ids.update(_direct_ids(handle, size_at_open, stat_at_open))
         return
     # F-134/F-89: a file that shrank mid-scan truncates the
     # scan silently, and a file that grew past size_at_open

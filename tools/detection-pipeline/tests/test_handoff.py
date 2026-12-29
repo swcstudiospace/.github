@@ -1042,14 +1042,16 @@ class AuthorTests(Case):
         self.assertTrue(PartialLoader.disposed)
         # F-97: after a parent fails midway, a disjoint retry of a
         # never-built descendant is re-charged, not covered by stale credit.
-        loader = H._UniqueKeyLoader('bad: !!binary "a"\ngood: &g [1, 2, 3]\n')
+        loader = H._UniqueKeyLoader('bad: !nope_anchor x\ngood: &g [1, 2, 3]\n')
         root = loader.get_single_node()
         good = next(v for k, v in root.value if getattr(k, "value", None) == "good")
-        with self.assertRaises((H.Refused, H.yaml.YAMLError)):
+        with self.assertRaises(H.Refused):
             loader.construct_object(root, deep=True)
+        self.assertNotIn(good, loader.constructed_objects)
         before = loader._expanded_budget_used
         loader.construct_object(good, deep=True)
-        self.assertGreater(loader._expanded_budget_used, before)
+        # F-97/F-3: exact re-charge of the never-built subtree (seq + 3 scalars).
+        self.assertEqual(loader._expanded_budget_used - before, 4)
 
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
@@ -1273,7 +1275,7 @@ class AuthorTests(Case):
     def test_bad_scalar_key_and_shadow_binding_decode_become_refused(self):
         # F-79/F-82: local Refused, not raw YAMLError/UnicodeDecodeError.
         import unittest.mock as mock
-        loader = H._UniqueKeyLoader('? !!binary "a"\n: v\n')
+        loader = H._UniqueKeyLoader('? !!int "!!!"\n: v\n')
         try:
             node = loader.get_single_node()
             with self.assertRaises(H.Refused):
@@ -1531,16 +1533,16 @@ class AuthorTests(Case):
             _bl.dispose()
         # F-96: a subtree built during a failed super() is evicted from
         # constructed_objects, so its retry is re-charged, not free.
-        _ul = H._UniqueKeyLoader('good: &g [1, 2, 3]\nbad: !!binary "a"\n')
+        _ul = H._UniqueKeyLoader('good: &g [1, 2, 3]\nbad: !nope_anchor x\n')
         try:
             _uroot = _ul.get_single_node()
             _good = _uroot.value[0][1]
-            with self.assertRaises((H.Refused, H.yaml.YAMLError)):
+            with self.assertRaises(H.Refused):
                 _ul.construct_object(_uroot, deep=True)
             self.assertNotIn(_good, _ul.constructed_objects)
             _used = _ul._expanded_budget_used
             _ul.construct_object(_good, deep=True)
-            self.assertGreater(_ul._expanded_budget_used, _used)
+            self.assertEqual(_ul._expanded_budget_used - _used, 4)
         finally:
             _ul.dispose()
         # F-98: many harmless id: lines on distinct lines still scan fine
@@ -1733,6 +1735,19 @@ class AuthorTests(Case):
         started = time.monotonic()
         self.assertEqual(H._scan_corpus_ids(padded), set())
         self.assertLess(time.monotonic() - started, 20)
+        # F-4: filler before the value must not lose the id (exact results,
+        # not just timing): long whitespace, an anchor, and a comment.
+        self.assertEqual(H._scan_corpus_ids(
+            b"id:" + b" " * 200_000 + RULE_ID.encode() + b"\n"), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: &a *anch\nx: &anch {RULE_ID}\n".encode()), {RULE_ID})
+        self.assertEqual(H._scan_corpus_ids(
+            f"id: # comment\n  *anch\nx: &anch {RULE_ID}\n".encode()), {RULE_ID})
+        # F-5: a partial UUID ending exactly at a group boundary is retained.
+        self.assertTrue(H._suffix_is_filler_or_partial(
+            b" " + RULE_ID[:13].encode()))
+        self.assertTrue(H._suffix_is_filler_or_partial(
+            b" " + RULE_ID[:18].encode()))
 
     def test_plain_id_line_is_found_by_the_scan(self):
         self.assertEqual(H._scan_corpus_ids(f"id: {RULE_ID}\n".encode()), {RULE_ID})
