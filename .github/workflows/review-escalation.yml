@@ -64,7 +64,7 @@ jobs:
       - name: Run the escalation sweep
         env:
           GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN }}
-          ESCALATION_RECEIPT_AUTHORS: "SomeRandmGuyy"
+          ESCALATION_RECEIPT_AUTHORS: ${{ vars.ESCALATION_RECEIPT_AUTHORS || 'SomeRandmGuyy' }}
           INPUT_REPOS: ${{ inputs.repos }}
           INPUT_DRY_RUN: ${{ inputs.dry-run }}
         run: |
@@ -83,9 +83,8 @@ jobs:
           esac
           args=()
           if [ -n "$INPUT_REPOS" ] && [ "$INPUT_REPOS" != "[]" ]; then
-            while IFS= read -r repo; do
-              args+=(--repo "$repo")
-            done < <(python3 -c 'import json,os; [print(r) for r in json.loads(os.environ["INPUT_REPOS"])]')
+            # Parsed and validated by the engine, never shell-split.
+            args+=(--repos-json "$INPUT_REPOS")
           else
             args+=(--repos-file tools/review-escalation/sweep-repos.txt)
           fi

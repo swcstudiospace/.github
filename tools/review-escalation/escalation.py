@@ -107,6 +107,8 @@ ESCALATED_LABEL = "review-escalated"
 ESCALATED_LABEL_COLOR = "b60205"
 DEFAULT_GRACE_SECONDS = 1800
 IN_FLIGHT_MAX_SECONDS = 7200
+APP_FRESH_TOLERANCE_SECONDS = 120
+CLOCK_SKEW_SECONDS = 300
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EXECUTED_CONCLUSIONS = ("failure", "success", "timed_out")
 
@@ -199,9 +201,11 @@ def parse_verdict(body: str, updated_at: datetime) -> Verdict:
         try:
             ledger = json.loads(base64.b64decode(ledger_match.group(1)))
             # The blob is data, not a promise: it can decode to any JSON
-            # type, so only a dict may be queried (W5 review F-24).
+            # type, so only a dict may be queried (W5 review F-24), and
+            # a bool is not a round count even though bool subclasses
+            # int (W5 review F-50).
             last_round = ledger.get("lastRound") if isinstance(ledger, dict) else None
-            if isinstance(last_round, int):
+            if isinstance(last_round, int) and not isinstance(last_round, bool):
                 rounds_total = max(rounds_total, last_round)
         except (ValueError, TypeError):
             pass
@@ -330,7 +334,11 @@ def classify(
     # same-named check held open forever must not suppress escalation
     # indefinitely (W5 review F-30).
     running_fresh = [
-        c for c in running if (now - parse_ts(str(c.get("started_at") or ""))).total_seconds() <= IN_FLIGHT_MAX_SECONDS
+        c
+        for c in running
+        if -CLOCK_SKEW_SECONDS
+        <= (now - parse_ts(str(c.get("started_at") or ""))).total_seconds()
+        <= IN_FLIGHT_MAX_SECONDS
     ]
     if running_fresh:
         return done("in_flight", "a review check for the current head is still running")
@@ -343,22 +351,32 @@ def classify(
         return done("awaiting_approval", "review checks never executed (action_required / cancelled / skipped only)")
     latest = max(executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
     latest_completed = parse_ts(str(latest.get("completed_at") or ""))
-    latest_started = parse_ts(str(latest.get("started_at") or ""))
-    if latest_started <= EPOCH:
+    # Freshness is anchored on the muse-code-review App check when one
+    # exists: the driver posts it at the verdict instant, so the verdict
+    # must land within seconds of it. The looser grace tolerance applies
+    # only to job-check-only heads (runs that died before the App could
+    # post), where the verdict present is necessarily an older head's
+    # and the completion cross-check biases toward silent (F-47/F-55).
+    app_executed = [c for c in executed if check_app_slug(c) == REVIEW_APP]
+    anchor = max(app_executed or executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
+    anchor_completed = parse_ts(str(anchor.get("completed_at") or ""))
+    anchor_started = parse_ts(str(anchor.get("started_at") or ""))
+    tolerance = APP_FRESH_TOLERANCE_SECONDS if app_executed else grace_seconds
+    if anchor_started <= EPOCH:
         # started_at missing/malformed: only a verdict updated at or
         # after this run completed can belong to it - an older verdict
         # must not make a silent head look answered (W5 review F-25).
-        verdict_fresh = verdict is not None and verdict.updated_at >= latest_completed
+        verdict_fresh = verdict is not None and verdict.updated_at >= anchor_completed
     else:
         # Fresh means: updated during this run's window AND not left
-        # behind by it - a verdict whose last update predates this
-        # run's completion by more than the grace window belongs to an
+        # behind by it - a verdict whose last update predates the
+        # anchor's completion by more than the tolerance belongs to an
         # older head, even when a racing push made the timestamps
         # overlap (W5 review F-34).
         verdict_fresh = (
             verdict is not None
-            and verdict.updated_at >= latest_started
-            and (latest_completed - verdict.updated_at).total_seconds() <= grace_seconds
+            and verdict.updated_at >= anchor_started
+            and (anchor_completed - verdict.updated_at).total_seconds() <= tolerance
         )
     if not verdict_fresh:
         age = (now - latest_completed).total_seconds()
@@ -394,15 +412,23 @@ def escalation_due(classification: Classification, head_sha: str) -> tuple[bool,
     escalation up the ladder (W5 review F-33) - and is capped at the
     top of the ladder, like the seat.
     """
-    same_condition = sum(1 for r in classification.receipts if r.condition == classification.kind)
+    # A receipt claiming more rounds than the verdict records is
+    # erroneous data, not history: it counts for nothing, so a bad
+    # rounds value can never suppress escalation forever (F-53).
+    rounds_now = classification.verdict.rounds_total if classification.verdict is not None else 0
+    credible = [
+        r
+        for r in classification.receipts
+        if r.condition != "non_converged" or rounds_now == 0 or r.rounds <= rounds_now
+    ]
+    same_condition = sum(1 for r in credible if r.condition == classification.kind)
     level = min(same_condition + 1, len(LADDER))
     seat = LADDER[level - 1]
     if classification.kind == "silent":
-        already = any(r.condition == "silent" and r.head == head_sha for r in classification.receipts)
+        already = any(r.condition == "silent" and r.head == head_sha for r in credible)
         return (not already), level, seat
     if classification.kind == "non_converged" and classification.verdict is not None:
-        rounds_now = classification.verdict.rounds_total
-        already = any(r.condition == "non_converged" and r.rounds >= rounds_now for r in classification.receipts)
+        already = any(r.condition == "non_converged" and r.rounds >= rounds_now for r in credible)
         return (not already), level, seat
     return False, level, seat
 
@@ -437,6 +463,9 @@ def render_receipt(
         .replace("#", "")
         .split()
     )[:200]
+    # The classification reason embeds API-supplied strings (check
+    # conclusions, timestamps): render it inert too (W5 review F-51).
+    safe_reason = " ".join(classification.reason.replace("`", "'").replace("<", "").replace(">", "").split())[:300]
     marker = (
         f"<!-- {RECEIPT_MARKER} condition={classification.kind} head={head_sha} level={level} rounds={rounds_now} -->"
     )
@@ -446,7 +475,7 @@ def render_receipt(
         "",
         f"**PR:** {repo}#{number} - {safe_title}",
         f"**Head:** `{head_sha}`",
-        f"**Condition:** `{classification.kind}` - {classification.reason}",
+        f"**Condition:** `{classification.kind}` - {safe_reason}",
         f"**Escalated to:** {seat} (escalation level {level})",
         f"**Detected:** {now.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')} "
         "by the PR review escalation continuum (Runner Upgrades W5, GITHUB-1).",
@@ -651,6 +680,17 @@ REPO_SHAPE_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 def load_repos(args: argparse.Namespace) -> list[str]:
     repos: list[str] = list(args.repo or [])
+    if getattr(args, "repos_json", None):
+        # The workflow passes its dispatch input through this argument
+        # instead of shell-parsing JSON: parsed and shape-validated
+        # here, then held to the same allowlist rules (W5 review F-48).
+        try:
+            parsed: object = json.loads(args.repos_json)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"--repos-json is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise SystemExit("--repos-json must be a JSON array of owner/repo strings")
+        repos += parsed
     if args.repos_file:
         repos += read_repo_file(args.repos_file)
     malformed = [repo for repo in repos if not REPO_SHAPE_RE.match(repo)]
@@ -670,6 +710,7 @@ def load_repos(args: argparse.Namespace) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PR review escalation continuum sweep (W5).")
     parser.add_argument("--repo", action="append", help="owner/repo to sweep (repeatable)")
+    parser.add_argument("--repos-json", help="JSON array of owner/repo strings (the workflow dispatch input)")
     parser.add_argument("--repos-file", help="file with one owner/repo per line")
     parser.add_argument(
         "--restrict-to-file",
