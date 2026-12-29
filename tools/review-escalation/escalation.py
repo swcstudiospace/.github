@@ -747,7 +747,13 @@ def load_repos(args: argparse.Namespace) -> list[str]:
         repos += parsed
     if args.repos_file:
         repos += read_repo_file(args.repos_file)
-    malformed = [repo for repo in repos if not REPO_SHAPE_RE.match(repo)]
+    # Segments of "." or ".." pass the shape regex but would be
+    # normalised inside gh api paths, retargeting the call (F-77).
+    malformed = [
+        repo
+        for repo in repos
+        if not REPO_SHAPE_RE.match(repo) or any(segment in (".", "..") for segment in repo.split("/"))
+    ]
     if malformed:
         raise SystemExit(f"malformed repo names (want owner/repo): {', '.join(malformed)}")
     if args.restrict_to_file:
