@@ -9,10 +9,12 @@
 # per head / once per round count), so a scheduled sweep can run as
 # often as it likes.
 #
-# Cross-repo receipts need the REVIEW_ESCALATION_TOKEN secret (a token
-# able to comment and label on the swept repos). Without it the sweep
-# still classifies every repo it can read; per-PR write failures are
-# recorded in the run's JSON output rather than dropped silently.
+# Receipts are posted with the REVIEW_ESCALATION_TOKEN secret (a PAT
+# able to comment and label on the swept repos): a receipt is only
+# credited on later sweeps when it carries the token owner's identity,
+# so a live run without the secret fails loudly instead of posting
+# uncreditable receipts under the shared github-actions[bot] identity.
+# Dry runs need no token.
 name: Review Escalation Continuum
 
 on:
@@ -56,11 +58,20 @@ jobs:
 
       - name: Run the escalation sweep
         env:
-          GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN }}
           INPUT_REPOS: ${{ inputs.repos }}
           INPUT_DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
+          if [ -z "$GH_TOKEN" ] && [ "$INPUT_DRY_RUN" != "true" ]; then
+            echo "REVIEW_ESCALATION_TOKEN is required for live runs: receipts must post under the token owner's identity to be credited (see tools/review-escalation/README.md). Re-run with dry-run, or set the secret." >&2
+            exit 1
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            # Dry run only: classify with the workflow token, post nothing.
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+            export GH_TOKEN
+          fi
           args=()
           if [ -n "$INPUT_REPOS" ] && [ "$INPUT_REPOS" != "[]" ]; then
             while IFS= read -r repo; do

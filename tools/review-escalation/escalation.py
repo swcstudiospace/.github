@@ -75,10 +75,12 @@ foreign repo) are recorded per PR and never abort the sweep.
 
 TOKEN
 -----
-Reads and writes go through the `gh` CLI. In the scheduled workflow the
-token is the REVIEW_ESCALATION_TOKEN secret when present (needed to post
-receipts on other repos); without it the sweep still classifies every
-repo it can read and receipts land where the token can write.
+Reads and writes go through the `gh` CLI. The scheduled workflow posts
+receipts with the REVIEW_ESCALATION_TOKEN PAT: receipts must carry the
+token owner's identity to be credited on later sweeps (see
+RECEIPT_AUTHORS), so live workflow runs fail loudly when the secret is
+absent; dry runs need no token. Manual runs use the operator's own gh
+auth and identity.
 """
 
 from __future__ import annotations
@@ -87,6 +89,7 @@ import argparse
 import base64
 import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -111,7 +114,7 @@ LADDER = (
 )
 
 SCORE_RE = re.compile(r"\*\*Score:\*\* (\d+(?:\.\d+)?)/5")
-ROUND_RE = re.compile(r"^round-(\d+) (held|landed) \(([\d.]+)/5, (\d+) open\)", re.MULTILINE)
+ROUND_RE = re.compile(r"^round-(\d+) (held|landed) \((\d+(?:\.\d+)?)/5, (\d+) open\)", re.MULTILINE)
 OUTCOME_RE = re.compile(r"\*\*Outcome:\*\* ([^\n]+)")
 LEDGER_RE = re.compile(r"<!-- muse-findings-ledger:v2 ([A-Za-z0-9+/=]+) -->")
 RECEIPT_RE = re.compile(
@@ -214,12 +217,18 @@ def find_verdict(comments: list[dict[str, object]]) -> Verdict | None:
     return verdict
 
 
-# Receipts are credited ONLY from the sweep's own posting identities:
-# the scheduled workflow's token (github-actions[bot]) and the operator
-# account that runs the engine by hand. A marker in anyone else's comment
-# is not a receipt - otherwise any PR commenter could plant a forged
-# receipt and suppress a genuine escalation (W5 review F-1/F-6).
-RECEIPT_AUTHORS = frozenset({"github-actions[bot]", "SomeRandmGuyy"})
+# Receipts are credited ONLY from the sweep operator's own identity.
+# The scheduled workflow posts with the REVIEW_ESCALATION_TOKEN PAT, so
+# its receipts carry the token owner's login - NOT github-actions[bot],
+# which is the shared identity of every workflow in a repo and would let
+# any merged workflow forge a receipt (W5 review F-1/F-6/F-18). The
+# workflow therefore refuses live runs without the PAT. Operators with a
+# different token identity set ESCALATION_RECEIPT_AUTHORS (comma list).
+RECEIPT_AUTHORS = frozenset(
+    author.strip()
+    for author in os.environ.get("ESCALATION_RECEIPT_AUTHORS", "SomeRandmGuyy").split(",")
+    if author.strip()
+)
 
 
 def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
@@ -367,7 +376,7 @@ def render_receipt(
     # comment: collapse it to a single inert line so it cannot inject
     # markdown structure - or a forged receipt marker - into the receipt
     # (W5 review F-7).
-    safe_title = " ".join(title.replace("`", "'").split())[:200]
+    safe_title = " ".join(title.replace("`", "'").replace("<", "").replace(">", "").split())[:200]
     marker = (
         f"<!-- {RECEIPT_MARKER} condition={classification.kind} head={head_sha} level={level} rounds={rounds_now} -->"
     )
@@ -547,10 +556,16 @@ def read_repo_file(path: str) -> list[str]:
         return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 
 
+REPO_SHAPE_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 def load_repos(args: argparse.Namespace) -> list[str]:
     repos: list[str] = list(args.repo or [])
     if args.repos_file:
         repos += read_repo_file(args.repos_file)
+    malformed = [repo for repo in repos if not REPO_SHAPE_RE.match(repo)]
+    if malformed:
+        raise SystemExit(f"malformed repo names (want owner/repo): {', '.join(malformed)}")
     if args.restrict_to_file:
         # The scheduled workflow always passes this, so a dispatch input
         # can never widen the sweep beyond the estate allowlist while

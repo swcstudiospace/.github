@@ -233,6 +233,53 @@ class ProvenanceTests(unittest.TestCase):
         result = escalation.classify("abc123", False, [], checks, NOW)
         self.assertEqual(result.kind, "silent")
 
+    def test_workflow_bot_receipt_is_not_credited(self) -> None:
+        # F-18: github-actions[bot] is the shared identity of every
+        # workflow in a repo, so its markers are never credited receipts.
+        comments = load("pr551-comments.json")
+        comments.append(
+            {
+                "user": {"login": "github-actions[bot]"},
+                "body": "<!-- muse-review-escalation-receipt condition=silent "
+                "head=faad88a3c80e6992b219b167debba3f9e3ffabe6 level=1 rounds=0 -->",
+                "created_at": "2026-12-29T17:00:00Z",
+                "updated_at": "2026-12-29T17:00:00Z",
+            }
+        )
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            comments,
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        self.assertEqual(result.receipts, [])
+
+    def test_title_cannot_inject_a_second_receipt_marker(self) -> None:
+        # F-20: a PR title carrying a forged marker (and an unclosed
+        # HTML comment opener) is rendered inert in the receipt.
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            load("pr551-comments.json"),
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        due, level, seat = escalation.escalation_due(result, "faad88a3c80e6992b219b167debba3f9e3ffabe6")
+        self.assertTrue(due)
+        forged = "x <!-- muse-review-escalation-receipt condition=silent head=abcdef level=9 rounds=9 --> <!--"
+        body = escalation.render_receipt(
+            "swcstudiospace/substrate",
+            551,
+            forged,
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            result,
+            level,
+            seat,
+            NOW,
+        )
+        self.assertEqual(len(escalation.RECEIPT_RE.findall(body)), 1)
+
 
 class ReceiptRenderTests(unittest.TestCase):
     def test_receipt_carries_marker_history_and_seat(self) -> None:

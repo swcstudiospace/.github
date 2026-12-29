@@ -50,11 +50,13 @@ python3 tools/review-escalation/escalation.py \
 ```
 
 The scheduled trigger is `.github/workflows/review-escalation.yml`
-(every 30 minutes + manual dispatch). Cross-repo receipts need the
-`REVIEW_ESCALATION_TOKEN` secret (a token that can comment on the swept
-repos); without it the sweep classifies everything it can read and
-receipts land only where the workflow token can write — failures are
-recorded per PR in the run's JSON output, never silently dropped.
+(every 30 minutes + manual dispatch). Receipts post with the
+`REVIEW_ESCALATION_TOKEN` secret (a PAT that can comment and label on
+the swept repos) and are credited on later sweeps only when they carry
+the token owner's login (`ESCALATION_RECEIPT_AUTHORS`, default
+`SomeRandmGuyy`) — so a live workflow run without the secret fails
+loudly rather than posting uncreditable receipts under the shared
+`github-actions[bot]` identity. Dry runs need no token.
 
 ## Tests
 
