@@ -654,10 +654,14 @@ class _UniqueKeyLoader(_BoundedLoader):
                 return _result
             except Exception:
                 self._restore_after_failure(node, _post_check)
-                if _top_level:
-                    # F-97: credit for descendants this attempt never built
-                    # is stale; a later retry of one is charged again.
-                    self._discard_pending_subtree(node)
+                # F-15: discard this subtree's pending credit at any depth,
+                # not only top-level: a nested failure caught by an
+                # intermediate caller must not leave credit that the
+                # deferred depth-0 construction spends without charging
+                # the failed descendants. Credit for nodes already cached
+                # before this call (successfully built earlier) is kept.
+                self._discard_pending_subtree(
+                    node, keep={id(_n) for _n in _post_check[5]})
                 raise
             finally:
                 if _constructed_ok:
@@ -790,7 +794,7 @@ def _load_yaml(source: str | bytes, loader_cls: type[yaml.SafeLoader], what: str
 # oversized/malformed legacy rule cannot hide its id from the scan. An
 # aliased `id: *anchor` resolves to the UUID at the anchor's definition.
 _UUID = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_FILLER = rb"(?:\s+|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|%[^\s,\[\]{}]+|&[^\s,\[\]{}]+|[>|][+-]?\d*[+-]?)"
+_FILLER = rb"(?:\s++|#[^\n]*+|!{1,2}[^\s,\[\]{}!]++|%[^\s,\[\]{}]++|&[^\s,\[\]{}]++|[>|][+-]?\d*+[+-]?)"
 # F-110: valid YAML id forms beyond a literal ASCII key/value. A
 # double-quoted key may spell i/d with \x/\u/\U (or generic) escapes, and a
 # double-quoted UUID value may escape any hex digit or hyphen; the captured
@@ -812,17 +816,17 @@ _ALIAS_TOKEN_RE = re.compile(rb"\*(" + _ANCHOR_NAME + rb")")
 # many ways, so a backtracking run is quadratic or worse on a crafted file.
 _CORPUS_ID_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
-    rb"(?![0-9A-Za-z_-])\s*:\s*" + _FILLER +
-    rb"*['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
+    rb"(?![0-9A-Za-z_-])\s*:" + _FILLER +
+    rb"*+['\"]?(" + _UUID_PAYLOAD + rb")['\"]?")
 _CORPUS_ID_PREFIX_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY + rb"(?![0-9A-Za-z_-])\s*:")
 _CORPUS_ALIAS_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_-])" + _ID_KEY +
     rb"(?![0-9A-Za-z_-])\s*:"
-    rb"(?:\s+|#[^\n]*|!{1,2}[^\s,\[\]{}!]+|&[^\s,\[\]{}]+)*\*(%s)" % _ANCHOR_NAME)
+    rb"(?:\s++|#[^\n]*+|!{1,2}[^\s,\[\]{}!]++|&[^\s,\[\]{}]++)*+\*(%s)" % _ANCHOR_NAME)
 _UUID_RE = re.compile(rb"(" + _UUID + rb")", re.I)
 _UUID_ESC_RE = re.compile(rb"(" + _UUID_PAYLOAD + rb")", re.I)
-_FILLER_ONLY_RE = re.compile(_FILLER + rb"*")
+_FILLER_ONLY_RE = re.compile(_FILLER + rb"*+")
 # A UUID cut by a chunk boundary: a prefix of _UUID (segment-wise), so filler
 # followed by its first bytes still retains the unmatched `id:` prefix.
 _PARTIAL_UUID = (
@@ -1810,16 +1814,21 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     return ids
 
 
-def _clear_nonblock(handle: IO[bytes]) -> None:
+def _clear_nonblock(handle: IO[bytes]) -> bool:
     # F-6: _open_corpus_file sets O_NONBLOCK against a FIFO swap at open;
     # once the handle is verified regular, clear it so reads block to
-    # real EOF instead of returning spuriously empty/short. Idempotent
-    # and safe on handles without a real fileno (test doubles).
-    with contextlib.suppress(Exception):
+    # real EOF instead of returning spuriously empty/short.
+    # F-16: fail closed -- return False when the flag cannot be cleared
+    # or verified (no real fileno, fcntl failure), so callers refuse /
+    # credit no ids instead of treating short reads as EOF.
+    try:
         import fcntl
         _fd = handle.fileno()
         _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
         fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
+        return not fcntl.fcntl(_fd, fcntl.F_GETFL) & os.O_NONBLOCK
+    except Exception:
+        return False
 
 
 def _direct_ids(handle: IO[bytes], size_at_open: int | None = None,
@@ -1835,11 +1844,26 @@ def _direct_ids(handle: IO[bytes], size_at_open: int | None = None,
     """
     if not isinstance(size_at_open, int):
         return set()
-    _clear_nonblock(handle)
-    _bound = min(size_at_open, MAX_DIRECT_SCAN_BYTES)
+    # F-17: identity must be pinned, as in corpus_rule_ids; an unverified
+    # handle (stat_at_open None) credits no ids.
+    if stat_at_open is None:
+        return set()
+    # F-12: refuse salvage that cannot cover the whole verified prefix;
+    # scanning only the first MAX_DIRECT_SCAN_BYTES of a larger file
+    # would silently miss ids past the cap while passing total==_bound.
+    if size_at_open > MAX_DIRECT_SCAN_BYTES:
+        return set()
+    if not _clear_nonblock(handle):  # F-16: short reads are not EOF
+        return set()
+    _bound = size_at_open
     found: set[str] = set()
     try:
-        handle.seek(0)
+        _seek_ret = handle.seek(0)
+        if isinstance(_seek_ret, int) and _seek_ret != 0:
+            return set()
+        _tell = getattr(handle, "tell", None)
+        if _tell is not None and _tell() != 0:
+            return set()
     except (OSError, ValueError, AttributeError):
         return set()
     tail = b""
@@ -1857,7 +1881,7 @@ def _direct_ids(handle: IO[bytes], size_at_open: int | None = None,
         tail = buffer[-4 * _SCAN_OVERLAP:]
     if total != _bound:
         return set()
-    if stat_at_open is not None and _handle_identity(handle) != stat_at_open:
+    if _handle_identity(handle) != stat_at_open:
         return set()
     return found
 
@@ -2181,19 +2205,30 @@ def _handle_identity(handle: IO[bytes]) -> tuple[int, int, int, int, int] | None
         return None
 
 
-def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_open: int,
-                         stat_at_open: tuple[int, int, int, int, int], ids: set[str]) -> None:
+def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_open: int | None,
+                         stat_at_open: tuple[int, int, int, int, int] | None, ids: set[str]) -> None:
     """Collect ids from a corpus file too large to parse, chunk by chunk.
 
     `text` is the first bounded read from `handle`. Adds what it finds to
     `ids`; refuses if the file changes while it is read.
     """
-    # F-2: a failed fstat/seek at open (None) is a fail-closed Refused,
-    # never a TypeError from arithmetic on None below.
+    # F-2/F-13: a failed seek at open (size None) falls back to the
+    # fstat identity's size, as corpus_rule_ids derives it; only when
+    # neither seek nor fstat pins a size/identity is this a fail-closed
+    # Refused, never a TypeError from arithmetic on None below.
+    if not isinstance(size_at_open, int) and stat_at_open is not None:
+        size_at_open = stat_at_open[2]
+    if not isinstance(size_at_open, int):
+        _ident = _handle_identity(handle)
+        if _ident is not None:
+            stat_at_open = _ident
+            size_at_open = _ident[2]
     if not isinstance(size_at_open, int) or stat_at_open is None:
         raise Refused(f"corpus rule {path.name}: changed size during scan; "
                       "cannot verify rule-id uniqueness")
-    _clear_nonblock(handle)  # F-6: every read below (incl. _direct_ids) blocks to EOF
+    if not _clear_nonblock(handle):  # F-16: every read below blocks to EOF
+        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                      "cannot verify rule-id uniqueness")
     print(f"warning: skipping oversized corpus rule {path} "
           f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
     # Scan the whole file in bounded chunks (with overlap so an id
@@ -2433,7 +2468,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
     # outside the checkout; also verify the resolved tree stays inside.
     _rules_dir = repo / "rules"
     if _rules_dir.is_symlink():
-        raise Refused("corpus rule rules: is a symlink; "
+        raise Refused("rules: parent directory is a symlink; "
                       "cannot verify rule-id uniqueness")
     if _rules_dir.exists():
         try:
@@ -2446,7 +2481,7 @@ def corpus_rule_ids(repo: Path) -> set[str]:
             raise Refused("corpus rule rules: resolves outside the checkout; "
                           "cannot verify rule-id uniqueness")
         if _rules_dir.is_symlink():
-            raise Refused("corpus rule rules: is a symlink; "
+            raise Refused("rules: parent directory is a symlink; "
                           "cannot verify rule-id uniqueness")
     # F-122: walk rules/ manually instead of repo.glob(...), which
     # follows symlinked subdirectories and enumerates (stats/opens)
@@ -2581,11 +2616,9 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                     # swap at open) can make reads return spuriously
                     # short/empty on slow filesystems; clear it so reads
                     # run to real EOF.
-                    with contextlib.suppress(Exception):
-                        import fcntl
-                        _fd = handle.fileno()
-                        _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
-                        fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
+                    if not _clear_nonblock(handle):  # F-16: fail closed
+                        raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                      "cannot verify rule-id uniqueness")
 
                 # Loop-read until EOF or the cap: a single read() may legally
                 # return short (slow/pipe-like boundaries), and treating a

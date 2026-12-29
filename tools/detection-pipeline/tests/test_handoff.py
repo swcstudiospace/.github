@@ -1052,6 +1052,34 @@ class AuthorTests(Case):
         loader.construct_object(good, deep=True)
         # F-97/F-3: exact re-charge of the never-built subtree (seq + 3 scalars).
         self.assertEqual(loader._expanded_budget_used - before, 4)
+        # F-19: bad !!binary scalar key/value decode failures are Refused
+        # (non-ASCII payload fails the binary constructor's ASCII encode).
+        with self.assertRaises(H.Refused):
+            H._load_yaml("!!binary éé: x\n", H._UniqueKeyLoader, "draft rule")
+        with self.assertRaises(H.Refused):
+            H._load_yaml("id: !!binary éé\n", H._UniqueKeyLoader, "draft rule")
+        # F-14: a long whitespace run after `id:` neither backtracks on a
+        # non-UUID tail nor loses a real UUID after the run.
+        self.assertEqual(H._scan_corpus_ids(b"id:" + b" " * 50000 + b"not-a-uuid\n"), set())
+        self.assertEqual(H._scan_corpus_ids(b"id:" + b" " * 50000 + RULE_ID.encode() + b"\n"), {RULE_ID})
+        # F-11/F-12/F-13/F-17: direct salvage credits only a verified,
+        # whole-prefix window; oversized scan derives size from fstat.
+        import unittest.mock as mock
+        _salv = self.tmp / "salv.yml"
+        _salv.write_bytes(f"id: {RULE_ID}\n".encode())
+        with open(_salv, "rb") as _h:
+            _stat = H._handle_identity(_h)
+            self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, _stat), {RULE_ID})
+            self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, None), set())
+            with mock.patch.object(H, "MAX_DIRECT_SCAN_BYTES", 4):
+                self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, _stat), set())
+        _bigp = self.tmp / "bigsalv.yml"
+        _bigp.write_bytes(b"# " + b"z" * H.MAX_CORPUS_RULE_BYTES + f"\nid: {RULE_ID}\n".encode())
+        with open(_bigp, "rb") as _h:
+            _text = _h.read(H.MAX_CORPUS_RULE_BYTES + 1)
+            _ids: set[str] = set()
+            H._scan_oversized_rule(_bigp, _h, _text, None, H._handle_identity(_h), _ids)
+            self.assertIn(RULE_ID, _ids)
 
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
@@ -1134,8 +1162,9 @@ class AuthorTests(Case):
             def read(self, size=-1):
                 return _big if size is None or size < 0 else _big[:size]
 
-        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekHandle()), self.assertRaises(H.Refused):
-            H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekHandle()):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
         # F-107: relative parent records absolute created dirs.
         _cwd = os.getcwd()
         created_rel: list[Path] = []
@@ -1499,8 +1528,9 @@ class AuthorTests(Case):
                 chunk, self.data = self.data, b""
                 return chunk
 
-        with mock.patch.object(H, "_open_corpus_file", _FakeHandle), self.assertRaises(H.Refused) as caught:
-            H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", _FakeHandle):
+            with self.assertRaises(H.Refused) as caught:
+                H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
 
     def test_round2_f94_f95_f96_f97_f98_f99(self):
@@ -1514,8 +1544,9 @@ class AuthorTests(Case):
             def seek(self, *a, **k): raise OSError("no seek")
             def fileno(self): raise OSError("no fileno")
             def read(self, size=-1): return _data if size is None or size < 0 else _data[:size]
-        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekSmall()), self.assertRaises(H.Refused):
-            H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekSmall()):
+            with self.assertRaises(H.Refused):
+                H.corpus_rule_ids(self.repo)
         # F-95: flattened-pair charge is cumulative across walks on one loader.
         _doc = "b: &b {k0: 1, k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1}\n" + \
                "a: &a {" + ", ".join(["<<: *b"] * 15) + "}\n"
@@ -1967,7 +1998,7 @@ class AuthorTests(Case):
         (self.repo / "rules").symlink_to(outside, target_is_directory=True)
         code, out = self.admit()
         self.assertEqual(code, 1, out)
-        self.assertIn("corpus rule rules: is a symlink", out)
+        self.assertIn("rules: parent directory is a symlink", out)
         self.assertFalse((outside / "linux/evil_shell.yml").exists())
 
     def test_ensure_parent_refuses_a_broken_symlink_parent(self):
