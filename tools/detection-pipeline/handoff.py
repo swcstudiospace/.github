@@ -36,11 +36,13 @@ from typing import IO, Any, cast
 
 import yaml
 
+if sys.version_info < (3, 11):  # noqa: UP036 - the possessive `*+` patterns below need it
+    sys.exit("handoff.py needs Python 3.11 or newer")
+
 MAX_JSON_BYTES = 256 * 1024
 MAX_RULE_BYTES = 64 * 1024
 MAX_CORPUS_RULE_BYTES = 1024 * 1024
 MAX_BINDINGS_BYTES = 8 * 1024 * 1024
-MAX_DIRECT_SCAN_BYTES = 64 * MAX_CORPUS_RULE_BYTES
 MAX_SUMMARY_CHARS = 1000
 MAX_LIST_ITEMS = 100
 MAX_ITEM_CHARS = 300
@@ -1814,76 +1816,29 @@ def _scan_corpus_ids(text: bytes) -> set[str]:
     return ids
 
 
-def _clear_nonblock(handle: IO[bytes]) -> bool:
-    # F-6: _open_corpus_file sets O_NONBLOCK against a FIFO swap at open;
-    # once the handle is verified regular, clear it so reads block to
-    # real EOF instead of returning spuriously empty/short.
-    # F-16: fail closed -- return False when the flag cannot be cleared
-    # or verified (no real fileno, fcntl failure), so callers refuse /
-    # credit no ids instead of treating short reads as EOF.
-    try:
-        import fcntl
-        _fd = handle.fileno()
-        _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
-        fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
-        return not fcntl.fcntl(_fd, fcntl.F_GETFL) & os.O_NONBLOCK
-    except Exception:
-        return False
+def _plain_ids(buffer: bytes) -> set[str]:
+    """Every `id: <uuid>` written directly in `buffer`, literal blocks included."""
+    found = {_uuid_text(match.group(1)) for match in _CORPUS_ID_RE.finditer(buffer)}
+    return {value for value in found if value is not None}
 
 
-def _direct_ids(handle: IO[bytes], size_at_open: int | None = None,
-                stat_at_open: tuple[int, int, int, int, int] | None = None) -> set[str]:
-    """Every `id: <uuid>` written directly in the verified prefix.
+def _plain_overlap(buffer: bytes) -> bytes:
+    """Tail to carry into the next chunk for `_plain_ids`.
 
-    Over-approximates on purpose (literal blocks count too): it only runs
-    for a file whose full scan gave up, where a spare refusal is the safe
-    direction. F-1/F-2: never reads past `size_at_open` (and at most
-    MAX_DIRECT_SCAN_BYTES), and discards everything if the handle's
-    identity/size moved during the pass, so ids from content appended
-    after the verified snapshot can never be injected.
+    Keeps the last `id:` before the tail when only filler (or a cut-off UUID)
+    follows it, compressing long filler so the retention stays small.
     """
-    if not isinstance(size_at_open, int):
-        return set()
-    # F-17: identity must be pinned, as in corpus_rule_ids; an unverified
-    # handle (stat_at_open None) credits no ids.
-    if stat_at_open is None:
-        return set()
-    # F-12: refuse salvage that cannot cover the whole verified prefix;
-    # scanning only the first MAX_DIRECT_SCAN_BYTES of a larger file
-    # would silently miss ids past the cap while passing total==_bound.
-    if size_at_open > MAX_DIRECT_SCAN_BYTES:
-        return set()
-    if not _clear_nonblock(handle):  # F-16: short reads are not EOF
-        return set()
-    _bound = size_at_open
-    found: set[str] = set()
-    try:
-        _seek_ret = handle.seek(0)
-        if isinstance(_seek_ret, int) and _seek_ret != 0:
-            return set()
-        _tell = getattr(handle, "tell", None)
-        if _tell is not None and _tell() != 0:
-            return set()
-    except (OSError, ValueError, AttributeError):
-        return set()
-    tail = b""
-    total = 0
-    while total < _bound:
-        chunk = handle.read(min(64 * 1024, _bound - total))
-        if not chunk:
-            break
-        total += len(chunk)
-        buffer = tail + chunk
-        for match in _CORPUS_ID_RE.finditer(buffer):
-            value = _uuid_text(match.group(1))
-            if value is not None:
-                found.add(value)
-        tail = buffer[-4 * _SCAN_OVERLAP:]
-    if total != _bound:
-        return set()
-    if _handle_identity(handle) != stat_at_open:
-        return set()
-    return found
+    tail = max(0, len(buffer) - _SCAN_OVERLAP)
+    keys = [m for m in _CORPUS_ID_PREFIX_RE.finditer(buffer) if m.start() < tail]
+    if keys:
+        # An earlier key cannot qualify if the last one does not: its suffix holds this one.
+        last = keys[-1]
+        suffix = bytes(buffer[last.end():])
+        if _suffix_is_filler_or_partial(suffix):
+            if len(buffer) - last.start() <= 4 * _SCAN_OVERLAP:
+                return buffer[last.start():]
+            return _compressed_filler_tail(suffix)
+    return buffer[tail:]
 
 
 def _suffix_is_filler_or_partial(suffix: bytes | memoryview) -> bool:
@@ -2205,30 +2160,13 @@ def _handle_identity(handle: IO[bytes]) -> tuple[int, int, int, int, int] | None
         return None
 
 
-def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_open: int | None,
-                         stat_at_open: tuple[int, int, int, int, int] | None, ids: set[str]) -> None:
+def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_open: int,
+                         stat_at_open: tuple[int, int, int, int, int], ids: set[str]) -> None:
     """Collect ids from a corpus file too large to parse, chunk by chunk.
 
     `text` is the first bounded read from `handle`. Adds what it finds to
     `ids`; refuses if the file changes while it is read.
     """
-    # F-2/F-13: a failed seek at open (size None) falls back to the
-    # fstat identity's size, as corpus_rule_ids derives it; only when
-    # neither seek nor fstat pins a size/identity is this a fail-closed
-    # Refused, never a TypeError from arithmetic on None below.
-    if not isinstance(size_at_open, int) and stat_at_open is not None:
-        size_at_open = stat_at_open[2]
-    if not isinstance(size_at_open, int):
-        _ident = _handle_identity(handle)
-        if _ident is not None:
-            stat_at_open = _ident
-            size_at_open = _ident[2]
-    if not isinstance(size_at_open, int) or stat_at_open is None:
-        raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                      "cannot verify rule-id uniqueness")
-    if not _clear_nonblock(handle):  # F-16: every read below blocks to EOF
-        raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                      "cannot verify rule-id uniqueness")
     print(f"warning: skipping oversized corpus rule {path} "
           f"(larger than {MAX_CORPUS_RULE_BYTES} bytes)")
     # Scan the whole file in bounded chunks (with overlap so an id
@@ -2280,6 +2218,13 @@ def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_ope
         except Refused as exc:
             ids.update(getattr(exc, "partial_ids", set()) or set())  # F-126
             _scan_failed_warn(exc)
+
+    # F-135: once the full scan has given up (F-92), the rest of the file is
+    # still read so a plainly written `id:` cannot be reused; anchors and
+    # aliases are no longer resolved.
+    def _plain_pass(buf: bytes) -> bytes:
+        ids.update(_plain_ids(buf))
+        return _plain_overlap(buf)
 
     _try_scan(text)
     overlap = _try_overlap(text)
@@ -2338,13 +2283,13 @@ def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_ope
                 anchor_aliases[am.group(1)] = targets
 
     _try_collect(text)
+    if _scan_failed[0]:
+        overlap = _plain_pass(text)
     read_total = len(text)
     # F-72/F-119: charge each buffer 4x for the repeated
     # literal/flow/anchor scans in scan+collect+overlap.
     scanned_total = len(text) * 4
     while read_total < size_at_open:
-        if _scan_failed[0]:
-            break
         chunk = handle.read(64 * 1024)
         if not chunk:
             break
@@ -2360,24 +2305,23 @@ def _scan_oversized_rule(path: Path, handle: IO[bytes], text: bytes, size_at_ope
             chunk += _more
         read_total += len(chunk)
         buffer = overlap + chunk
-        scanned_total += len(buffer) * 4  # F-119: see above
-        if scanned_total > max(size_at_open, MAX_CORPUS_RULE_BYTES) * 20:
-            _scan_failed_warn(Refused(
-                f"corpus rule {path.name}: scan exceeds the CPU budget"))
-            break
-        _try_scan(buffer)
-        _try_collect(buffer)
-        overlap = _try_overlap(buffer)
+        if not _scan_failed[0]:
+            scanned_total += len(buffer) * 4  # F-119: see above
+            if scanned_total > max(size_at_open, MAX_CORPUS_RULE_BYTES) * 20:
+                _scan_failed_warn(Refused(
+                    f"corpus rule {path.name}: scan exceeds the CPU budget"))
+        if not _scan_failed[0]:
+            _try_scan(buffer)
+            _try_collect(buffer)
+            overlap = _try_overlap(buffer)
+        if _scan_failed[0]:
+            overlap = _plain_pass(buffer)
     if _scan_failed[0]:
         # F-115: an oversized legacy file whose chunked scan
         # cannot finish within caps is skipped with the
         # warning already printed (salvaged partial ids
         # kept), never refusing every draft. Non-oversized
         # scans still fail closed below/outside this branch.
-        # F-135: a plainly written `id:` later in the file
-        # must still block its reuse, so finish with a
-        # linear pass that resolves no anchors.
-        ids.update(_direct_ids(handle, size_at_open, stat_at_open))
         return
     # F-134/F-89: a file that shrank mid-scan truncates the
     # scan silently, and a file that grew past size_at_open
@@ -2611,14 +2555,16 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 if stat_at_open is None:  # F-103: identity must be pinned, not partially assumed
                     raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                   "cannot verify rule-id uniqueness")
-                # Verified regular: O_NONBLOCK (only against a FIFO swap at
-                # open) can make reads return spuriously short/empty on slow
-                # filesystems; clear it so reads run to real EOF. F-16: fail
-                # closed if it cannot be cleared.
-                if (_mode_at_open is not None and stat.S_ISREG(_mode_at_open)
-                        and not _clear_nonblock(handle)):
-                    raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                                  "cannot verify rule-id uniqueness")
+                if _mode_at_open is not None and stat.S_ISREG(_mode_at_open):
+                    # Verified regular: O_NONBLOCK (only against a FIFO
+                    # swap at open) can make reads return spuriously
+                    # short/empty on slow filesystems; clear it so reads
+                    # run to real EOF.
+                    with contextlib.suppress(Exception):
+                        import fcntl
+                        _fd = handle.fileno()
+                        _fl = fcntl.fcntl(_fd, fcntl.F_GETFL)
+                        fcntl.fcntl(_fd, fcntl.F_SETFL, _fl & ~os.O_NONBLOCK)
 
                 # Loop-read until EOF or the cap: a single read() may legally
                 # return short (slow/pipe-like boundaries), and treating a

@@ -1062,24 +1062,19 @@ class AuthorTests(Case):
         # non-UUID tail nor loses a real UUID after the run.
         self.assertEqual(H._scan_corpus_ids(b"id:" + b" " * 50000 + b"not-a-uuid\n"), set())
         self.assertEqual(H._scan_corpus_ids(b"id:" + b" " * 50000 + RULE_ID.encode() + b"\n"), {RULE_ID})
-        # F-11/F-12/F-13/F-17: direct salvage credits only a verified,
-        # whole-prefix window; oversized scan derives size from fstat.
-        import unittest.mock as mock
-        _salv = self.tmp / "salv.yml"
-        _salv.write_bytes(f"id: {RULE_ID}\n".encode())
-        with open(_salv, "rb") as _h:
-            _stat = H._handle_identity(_h)
-            self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, _stat), {RULE_ID})
-            self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, None), set())
-            with mock.patch.object(H, "MAX_DIRECT_SCAN_BYTES", 4):
-                self.assertEqual(H._direct_ids(_h, _salv.stat().st_size, _stat), set())
-        _bigp = self.tmp / "bigsalv.yml"
-        _bigp.write_bytes(b"# " + b"z" * H.MAX_CORPUS_RULE_BYTES + f"\nid: {RULE_ID}\n".encode())
-        with open(_bigp, "rb") as _h:
-            _text = _h.read(H.MAX_CORPUS_RULE_BYTES + 1)
-            _ids: set[str] = set()
-            H._scan_oversized_rule(_bigp, _h, _text, None, H._handle_identity(_h), _ids)
-            self.assertIn(RULE_ID, _ids)
+        # An oversized scan that gave up still finds a plain id later in the
+        # file, however long the filler straddling the chunk boundaries is.
+        head = b"".join(f"x{i}: &a{i} v\n".encode() for i in range(25_000))
+        head += b"# " + b"x" * (H.MAX_CORPUS_RULE_BYTES - len(head)) + b"\n"
+        big = self.tmp / "salvage.yml"
+        for filler in (b" " * 10, b" " * 200_000, b"\n#" + b" c" * 100_000 + b"\n"):
+            big.write_bytes(head + b"id:" + filler + RULE_ID.encode() + b"\n")
+            with self.subTest(filler=len(filler)), H._open_corpus_file(big) as handle:
+                first = handle.read(H.MAX_CORPUS_RULE_BYTES + 1)
+                found: set[str] = set()
+                H._scan_oversized_rule(big, handle, first, big.stat().st_size,
+                                       H._handle_identity(handle), found)
+                self.assertIn(RULE_ID, found)
 
     def test_round12_f95_f96_f97(self):
         # F-95: alias prose inside an anchored block scalar is not an edge.
@@ -1756,6 +1751,8 @@ class AuthorTests(Case):
                 H._load_yaml(b"a: 1", loader, "draft rule")
         with self.assertRaises(H.Refused):  # real binary input decodes to Refused too
             H._load_yaml(b"\x80\x81bad", H._UniqueKeyLoader, "draft rule")
+        with self.assertRaises(H.Refused):  # truncated UTF-16 after its byte-order mark
+            H._load_yaml(b"\xff\xfe\x00", H._UniqueKeyLoader, "draft rule")
 
     def test_long_whitespace_after_id_scans_in_linear_time(self):
         # A backtracking filler run made this take minutes (quadratic).
@@ -1776,6 +1773,13 @@ class AuthorTests(Case):
             b" " + RULE_ID[:13].encode()))
         self.assertTrue(H._suffix_is_filler_or_partial(
             b" " + RULE_ID[:18].encode()))
+        # Every cut of a plain or escaped id is kept for the next chunk.
+        plain = [bytes([c]) for c in RULE_ID.encode()]
+        for escape in (b"\\x%02x", b"\\u%04x", b"\\U%08x"):
+            spelled = b"".join(escape % c[0] for c in plain)
+            for value in (RULE_ID.encode(), spelled):
+                for end in range(1, len(value) + 1):
+                    self.assertTrue(H._suffix_is_filler_or_partial(b" " + value[:end]), value[:end])
 
     def test_plain_id_line_is_found_by_the_scan(self):
         self.assertEqual(H._scan_corpus_ids(f"id: {RULE_ID}\n".encode()), {RULE_ID})
