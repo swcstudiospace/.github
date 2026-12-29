@@ -107,7 +107,6 @@ ESCALATED_LABEL = "review-escalated"
 ESCALATED_LABEL_COLOR = "b60205"
 DEFAULT_GRACE_SECONDS = 1800
 IN_FLIGHT_MAX_SECONDS = 7200
-APP_FRESH_TOLERANCE_SECONDS = 120
 CLOCK_SKEW_SECONDS = 300
 GH_TIMEOUT_SECONDS = 120
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -356,31 +355,31 @@ def classify(
     latest = max(executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
     latest_completed = parse_ts(str(latest.get("completed_at") or ""))
     # Freshness has two conditions. (1) The verdict must belong to a
-    # driver run: when a muse-code-review App check exists it was
-    # posted at the verdict instant, so the verdict must land within
-    # seconds of the latest App check (F-47/F-55). (2) No later
-    # executed run may have gone unanswered: the verdict must not
-    # predate the latest executed check's completion by more than the
-    # grace window, whichever provenance that check has (F-58). A
-    # missing completion time proves nothing, so freshness fails
-    # closed (F-59).
+    # run on this head: checks are fetched per head, so a verdict
+    # updated at or after the latest App check's start (the App check
+    # marks the driver run) belongs to that run (F-47/F-55). (2) The
+    # verdict must sit inside the completion window: no more than the
+    # grace before the latest executed completion, and no more than
+    # the clock-skew allowance after it - a verdict edited arbitrarily
+    # later is not this run's answer (F-58/F-65). Missing timestamps
+    # prove nothing, so freshness fails closed (F-59).
     app_executed = [c for c in executed if check_app_slug(c) == REVIEW_APP]
     not_left_behind = (
         verdict is not None
         and latest_completed > EPOCH
         and (latest_completed - verdict.updated_at).total_seconds() <= grace_seconds
+        and (verdict.updated_at - latest_completed).total_seconds() <= CLOCK_SKEW_SECONDS
     )
     if app_executed:
         anchor = max(app_executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
         anchor_completed = parse_ts(str(anchor.get("completed_at") or ""))
         anchor_started = parse_ts(str(anchor.get("started_at") or ""))
-        belongs_to_run = (
-            verdict is not None
-            and anchor_completed > EPOCH
-            and anchor_started > EPOCH
-            and verdict.updated_at >= anchor_started
-            and (anchor_completed - verdict.updated_at).total_seconds() <= APP_FRESH_TOLERANCE_SECONDS
-        )
+        if anchor_started > EPOCH:
+            belongs_to_run = verdict is not None and verdict.updated_at >= anchor_started
+        else:
+            belongs_to_run = (
+                verdict is not None and anchor_completed > EPOCH and verdict.updated_at >= anchor_completed
+            )
         verdict_fresh = belongs_to_run and not_left_behind
     else:
         latest_started = parse_ts(str(latest.get("started_at") or ""))
@@ -388,8 +387,13 @@ def classify(
             verdict_fresh = False
         elif latest_started <= EPOCH:
             # started_at missing/malformed: only a verdict updated at
-            # or after this run completed can belong to it (F-25).
-            verdict_fresh = verdict is not None and verdict.updated_at >= latest_completed
+            # or shortly after this run completed can belong to it
+            # (F-25).
+            verdict_fresh = (
+                verdict is not None
+                and verdict.updated_at >= latest_completed
+                and (verdict.updated_at - latest_completed).total_seconds() <= CLOCK_SKEW_SECONDS
+            )
         else:
             verdict_fresh = verdict is not None and verdict.updated_at >= latest_started and not_left_behind
     if not verdict_fresh:
@@ -438,13 +442,20 @@ def escalation_due(classification: Classification, head_sha: str) -> tuple[bool,
     same_condition = sum(1 for r in credible if r.condition == classification.kind)
     level = min(same_condition + 1, len(LADDER))
     seat = LADDER[level - 1]
-    if classification.kind == "silent":
-        already = any(r.condition == "silent" and r.head == head_sha for r in credible)
+    if classification.kind in ("silent", "stale_checks"):
+        # Stuck checks are a stall too: escalate once per head, like a
+        # silent round (W5 review F-66).
+        already = any(r.condition == classification.kind and r.head == head_sha for r in credible)
         return (not already), level, seat
     if classification.kind == "non_converged" and classification.verdict is not None:
         already = any(r.condition == "non_converged" and r.rounds >= rounds_now for r in credible)
         return (not already), level, seat
     return False, level, seat
+
+
+def md_cell(value: object) -> str:
+    """Render an API-supplied value as an inert markdown table cell (F-69)."""
+    return " ".join(str(value or "").replace("|", "/").replace("`", "'").split())
 
 
 def render_receipt(
@@ -495,7 +506,7 @@ def render_receipt(
         "by the PR review escalation continuum (Runner Upgrades W5, GITHUB-1).",
         "",
     ]
-    if classification.kind == "silent":
+    if classification.kind in ("silent", "stale_checks"):
         lines += [
             "### Review check runs for this head",
             "",
@@ -504,13 +515,18 @@ def render_receipt(
         ]
         for check in classification.review_checks:
             lines.append(
-                f"| {check.get('name')} | {check_app_slug(check)} | {check.get('status')} "
-                f"| {check.get('conclusion')} | {check.get('completed_at')} |"
+                f"| {md_cell(check.get('name'))} | {md_cell(check_app_slug(check))} | {md_cell(check.get('status'))} "
+                f"| {md_cell(check.get('conclusion'))} | {md_cell(check.get('completed_at'))} |"
             )
+        closing = (
+            "The review run finished without posting a verdict - a silent round. "
+            if classification.kind == "silent"
+            else "The review checks for this head never finished - they are stuck queued or "
+            "in progress beyond any plausible review duration. "
+        )
         lines += [
             "",
-            "The review run finished without posting a verdict - a silent round. "
-            "This PR escalates automatically; the named seat re-drives the review "
+            closing + "This PR escalates automatically; the named seat re-drives the review "
             "with this receipt as the record.",
         ]
     elif verdict is not None:
@@ -576,6 +592,12 @@ def gh_api_pages(path: str) -> list[dict[str, object]]:
         if len(batch) < 100:
             return items
         page += 1
+    # Exactly at the cap: one probe page decides whether the data was
+    # really truncated or exactly full (W5 review F-67).
+    sep = "&" if "?" in path else "?"
+    probe = gh_api([f"{path}{sep}per_page=100&page={MAX_PAGES + 1}"])
+    if isinstance(probe, list) and not probe:
+        return items
     raise GhError(f"pagination cap ({MAX_PAGES} pages) reached for {path}; refusing to classify on truncated data")
 
 
@@ -593,6 +615,12 @@ def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
         if not batch or (isinstance(total, int) and len(runs) >= total):
             return runs
         page += 1
+    # Exactly at the cap: probe one more page before refusing (F-67).
+    probe = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&page={MAX_PAGES + 1}"])
+    if isinstance(probe, dict):
+        probe_runs = probe.get("check_runs")
+        if isinstance(probe_runs, list) and not probe_runs:
+            return runs
     raise GhError(f"pagination cap ({MAX_PAGES} pages) reached for check runs of {head_sha}; refusing truncated data")
 
 
@@ -643,21 +671,24 @@ def post_receipt(repo: str, number: int, body: str) -> None:
     gh_api([f"repos/{repo}/issues/{number}/comments"], payload={"body": body})
 
 
-def sweep_repo(
-    repo: str, only_pr: int | None, dry_run: bool, grace_seconds: int, now: datetime
-) -> list[dict[str, object]]:
+def sweep_repo(repo: str, only_pr: int | None, dry_run: bool, grace_seconds: int) -> list[dict[str, object]]:
     """Classify every open PR in one repo; escalate where due. Returns per-PR records."""
     records: list[dict[str, object]] = []
     prs = gh_api_pages(f"repos/{repo}/pulls?state=open")
+    seen: set[int] = set()
     for pr in prs:
         raw_number = pr.get("number")
         number = raw_number if isinstance(raw_number, int) else 0
         if only_pr is not None and number != only_pr:
             continue
+        seen.add(number)
         head = pr.get("head") or {}
         head_sha = str(head.get("sha") or "") if isinstance(head, dict) else ""
         record: dict[str, object] = {"repo": repo, "pr": number, "head": head_sha}
         try:
+            # Freshness is judged against the moment of THIS PR's
+            # classification, not the sweep's start (W5 review F-68).
+            now = datetime.now(UTC)
             comments = gh_api_pages(f"repos/{repo}/issues/{number}/comments")
             check_runs = fetch_check_runs(repo, head_sha)
             result = classify(head_sha, bool(pr.get("draft")), comments, check_runs, now, grace_seconds)
@@ -678,6 +709,12 @@ def sweep_repo(
         except Exception as exc:  # per-PR isolation: one bad record never aborts the sweep (F-2)
             record["error"] = f"{type(exc).__name__}: {exc}"
         records.append(record)
+    if only_pr is not None and only_pr not in seen:
+        # An explicit --pr that matches no open PR is an operator
+        # error, not a clean sweep (W5 review F-70).
+        records.append(
+            {"repo": repo, "pr": only_pr, "error": "not an open PR (closed, merged or nonexistent)"}
+        )
     return records
 
 
@@ -741,13 +778,12 @@ def main(argv: list[str] | None = None) -> int:
     if not repos:
         print("no repos given (--repo or --repos-file)", file=sys.stderr)
         return 2
-    now = datetime.now(UTC)
     failures = 0
     swept = 0
     escalated = 0
     for repo in repos:
         try:
-            for record in sweep_repo(repo, args.pr, args.dry_run, args.grace_seconds, now):
+            for record in sweep_repo(repo, args.pr, args.dry_run, args.grace_seconds):
                 swept += 1
                 if record.get("action") in ("receipt_posted", "dry_run_receipt"):
                     escalated += 1
