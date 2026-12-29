@@ -46,6 +46,16 @@ round count.
                   an older head). A head whose only completed review
                   checks are `action_required` never ran - that is
                   awaiting_approval, not silence.
+
+Check runs are only counted with provenance: the gating check posted by
+the muse-code-review App is authoritative when present, the caller
+workflow's github-actions job checks are the fallback (runs that died
+before the driver could post have no App check), and same-named checks
+from any other app are ignored. Receipts are likewise only credited
+from the sweep's own posting identities (RECEIPT_AUTHORS), and the
+scheduled workflow restricts its sweep to the sweep-repos.txt allowlist
+via --restrict-to-file, so neither a forged receipt nor a dispatch
+input can widen or suppress escalation.
   non_converged - a fresh verdict exists, it records >= 2 rounds, and the
                   PR has not converged: incumbent score < 5 and the
                   verdict outcome is not "passed".
@@ -87,6 +97,8 @@ VERDICT_MARKER = "muse-code-review-verdict"
 RECEIPT_MARKER = "muse-review-escalation-receipt"
 REVIEW_CHECK_NAME = "Ultrathink Muse Review"
 REVIEW_BOT = "muse-code-review[bot]"
+REVIEW_APP = "muse-code-review"
+REVIEW_CHECK_APPS = frozenset({REVIEW_APP, "github-actions"})
 ESCALATED_LABEL = "review-escalated"
 ESCALATED_LABEL_COLOR = "b60205"
 DEFAULT_GRACE_SECONDS = 1800
@@ -108,8 +120,16 @@ RECEIPT_RE = re.compile(
 
 
 def parse_ts(value: str) -> datetime:
-    """Parse a GitHub ISO-8601 timestamp into an aware datetime."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """Parse a GitHub ISO-8601 timestamp into an aware datetime.
+
+    Malformed or missing timestamps (the API occasionally omits them on
+    cancelled runs) parse to the epoch instead of raising, so one bad
+    record can never crash the sweep (W5 review F-2).
+    """
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass
@@ -194,12 +214,29 @@ def find_verdict(comments: list[dict[str, object]]) -> Verdict | None:
     return verdict
 
 
+# Receipts are credited ONLY from the sweep's own posting identities:
+# the scheduled workflow's token (github-actions[bot]) and the operator
+# account that runs the engine by hand. A marker in anyone else's comment
+# is not a receipt - otherwise any PR commenter could plant a forged
+# receipt and suppress a genuine escalation (W5 review F-1/F-6).
+RECEIPT_AUTHORS = frozenset({"github-actions[bot]", "SomeRandmGuyy"})
+
+
 def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
-    """Return every escalation receipt already posted on the PR."""
+    """Return every credited escalation receipt already posted on the PR.
+
+    At most one receipt is read per comment (the first marker), so text
+    quoted inside a receipt - e.g. a sanitised PR title - can never mint
+    a second one (W5 review F-7).
+    """
     receipts: list[Receipt] = []
     for comment in comments:
-        body = str(comment.get("body") or "")
-        for match in RECEIPT_RE.finditer(body):
+        user = comment.get("user") or {}
+        login = str(user.get("login") or "") if isinstance(user, dict) else ""
+        if login not in RECEIPT_AUTHORS:
+            continue
+        match = RECEIPT_RE.search(str(comment.get("body") or ""))
+        if match:
             receipts.append(
                 Receipt(
                     condition=match.group(1),
@@ -209,6 +246,31 @@ def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
                 )
             )
     return receipts
+
+
+def check_app_slug(check: dict[str, object]) -> str:
+    """Return the slug of the GitHub App that created a check run ('' if none)."""
+    app = check.get("app")
+    if isinstance(app, dict):
+        return str(app.get("slug") or "")
+    return ""
+
+
+def select_review_checks(check_runs: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Select the genuine review check runs for a head, by provenance.
+
+    Two check runs share the name "Ultrathink Muse Review": the gating
+    artifact posted by the muse-code-review App, and the caller workflow's
+    own job check (github-actions). Checks from any other app are ignored,
+    so a PR author cannot shadow the review with a same-named check from
+    an app they control (W5 review F-9). When the App's check exists it
+    is authoritative; the Actions job checks are the fallback for runs
+    that died before the driver could post (specimen PR #600, whose head
+    has no App check at all).
+    """
+    named = [c for c in check_runs if c.get("name") == REVIEW_CHECK_NAME and check_app_slug(c) in REVIEW_CHECK_APPS]
+    app_checks = [c for c in named if check_app_slug(c) == REVIEW_APP]
+    return app_checks if app_checks else named
 
 
 def classify(
@@ -222,7 +284,7 @@ def classify(
     """Classify one open PR's review state from its comments + head check runs."""
     verdict = find_verdict(comments)
     receipts = find_receipts(comments)
-    review_checks = [c for c in check_runs if c.get("name") == REVIEW_CHECK_NAME]
+    review_checks = select_review_checks(check_runs)
 
     def done(kind: str, reason: str) -> Classification:
         return Classification(
@@ -301,6 +363,11 @@ def render_receipt(
     """Render the escalation receipt comment body for one PR."""
     verdict = classification.verdict
     rounds_now = verdict.rounds_total if verdict else 0
+    # The PR title is author-controlled text embedded in a bot-posted
+    # comment: collapse it to a single inert line so it cannot inject
+    # markdown structure - or a forged receipt marker - into the receipt
+    # (W5 review F-7).
+    safe_title = " ".join(title.replace("`", "'").split())[:200]
     marker = (
         f"<!-- {RECEIPT_MARKER} condition={classification.kind} head={head_sha} level={level} rounds={rounds_now} -->"
     )
@@ -308,7 +375,7 @@ def render_receipt(
         marker,
         "## Review escalation receipt",
         "",
-        f"**PR:** {repo}#{number} - {title}",
+        f"**PR:** {repo}#{number} - {safe_title}",
         f"**Head:** `{head_sha}`",
         f"**Condition:** `{classification.kind}` - {classification.reason}",
         f"**Escalated to:** {seat} (escalation level {level})",
@@ -320,13 +387,13 @@ def render_receipt(
         lines += [
             "### Review check runs for this head",
             "",
-            "| Check run | Status | Conclusion | Completed |",
-            "|---|---|---|---|",
+            "| Check run | App | Status | Conclusion | Completed |",
+            "|---|---|---|---|---|",
         ]
         for check in classification.review_checks:
             lines.append(
-                f"| {check.get('name')} | {check.get('status')} | {check.get('conclusion')} "
-                f"| {check.get('completed_at')} |"
+                f"| {check.get('name')} | {check_app_slug(check)} | {check.get('status')} "
+                f"| {check.get('conclusion')} | {check.get('completed_at')} |"
             )
         lines += [
             "",
@@ -389,11 +456,19 @@ def gh_api_pages(path: str) -> list[dict[str, object]]:
 
 
 def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
-    """Fetch all check runs for one commit."""
-    data = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"])
-    if isinstance(data, dict) and isinstance(data.get("check_runs"), list):
-        return [c for c in data["check_runs"] if isinstance(c, dict)]
-    return []
+    """Fetch all check runs for one commit, across every page (W5 review F-4)."""
+    runs: list[dict[str, object]] = []
+    page = 1
+    while True:
+        data = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&page={page}"])
+        if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+            return runs
+        batch = [c for c in data["check_runs"] if isinstance(c, dict)]
+        runs.extend(batch)
+        total = data.get("total_count")
+        if not batch or (isinstance(total, int) and len(runs) >= total):
+            return runs
+        page += 1
 
 
 def ensure_label(repo: str) -> None:
@@ -416,10 +491,16 @@ def ensure_label(repo: str) -> None:
 
 
 def post_receipt(repo: str, number: int, body: str) -> None:
-    """Post the receipt comment and apply the escalation label."""
-    gh_api([f"repos/{repo}/issues/{number}/comments"], payload={"body": body})
+    """Apply the escalation label, then post the receipt comment.
+
+    Label first (W5 review F-3): if the comment post then fails, the next
+    sweep still finds no receipt marker and retries cleanly; the reverse
+    order could strand a posted receipt behind a failed label call and
+    misreport the PR as unprocessed.
+    """
     ensure_label(repo)
     gh_api([f"repos/{repo}/issues/{number}/labels"], payload={"labels": [ESCALATED_LABEL]})
+    gh_api([f"repos/{repo}/issues/{number}/comments"], payload={"body": body})
 
 
 def sweep_repo(
@@ -454,17 +535,30 @@ def sweep_repo(
                 else:
                     post_receipt(repo, number, body)
                     record["action"] = "receipt_posted"
-        except GhError as exc:
-            record["error"] = str(exc)
+        except Exception as exc:  # per-PR isolation: one bad record never aborts the sweep (F-2)
+            record["error"] = f"{type(exc).__name__}: {exc}"
         records.append(record)
     return records
+
+
+def read_repo_file(path: str) -> list[str]:
+    """Read a repos file: one owner/repo per line, '#' comments allowed."""
+    with open(path, encoding="utf-8") as handle:
+        return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 
 
 def load_repos(args: argparse.Namespace) -> list[str]:
     repos: list[str] = list(args.repo or [])
     if args.repos_file:
-        with open(args.repos_file, encoding="utf-8") as handle:
-            repos += [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+        repos += read_repo_file(args.repos_file)
+    if args.restrict_to_file:
+        # The scheduled workflow always passes this, so a dispatch input
+        # can never widen the sweep beyond the estate allowlist while
+        # holding the cross-repo token (W5 review F-8).
+        allowed = set(read_repo_file(args.restrict_to_file))
+        refused = [repo for repo in repos if repo not in allowed]
+        if refused:
+            raise SystemExit(f"repos outside the sweep allowlist: {', '.join(refused)}")
     return repos
 
 
@@ -472,6 +566,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PR review escalation continuum sweep (W5).")
     parser.add_argument("--repo", action="append", help="owner/repo to sweep (repeatable)")
     parser.add_argument("--repos-file", help="file with one owner/repo per line")
+    parser.add_argument(
+        "--restrict-to-file",
+        help="allowlist file: refuse any repo not listed in it (the scheduled workflow always passes this)",
+    )
     parser.add_argument("--pr", type=int, default=None, help="restrict to one PR number per repo")
     parser.add_argument("--dry-run", action="store_true", help="classify and preview receipts; post nothing")
     parser.add_argument("--grace-seconds", type=int, default=DEFAULT_GRACE_SECONDS)

@@ -5,42 +5,60 @@
    "status": "completed",
    "conclusion": "failure",
    "started_at": "2026-12-27T04:18:44Z",
-   "completed_at": "2026-12-27T04:18:44Z"
+   "completed_at": "2026-12-27T04:18:44Z",
+   "app": {
+    "slug": "muse-code-review"
+   }
   },
   {
    "name": "Build and test with Bazel",
    "status": "completed",
    "conclusion": "success",
    "started_at": "2026-12-27T04:19:05Z",
-   "completed_at": "2026-12-27T04:24:15Z"
+   "completed_at": "2026-12-27T04:24:15Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Known-vulnerability audit",
    "status": "completed",
    "conclusion": "skipped",
    "started_at": "2026-12-27T04:16:23Z",
-   "completed_at": "2026-12-27T04:16:23Z"
+   "completed_at": "2026-12-27T04:16:23Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Boot and prove (report-only)",
    "status": "completed",
    "conclusion": "skipped",
    "started_at": "2026-12-27T04:16:23Z",
-   "completed_at": "2026-12-27T04:16:23Z"
+   "completed_at": "2026-12-27T04:16:23Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Ultrathink Muse Review",
    "status": "completed",
    "conclusion": "failure",
    "started_at": "2026-12-27T04:17:39Z",
-   "completed_at": "2026-12-27T04:18:46Z"
+   "completed_at": "2026-12-27T04:18:46Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Typecheck, lint, tests and repo locks",
    "status": "completed",
    "conclusion": "success",
    "started_at": "2026-12-27T04:18:25Z",
-   "completed_at": "2026-12-27T04:27:22Z"
+   "completed_at": "2026-12-27T04:27:22Z",
+   "app": {
+    "slug": "github-actions"
+   }
   }
  ]
 }

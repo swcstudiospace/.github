@@ -5,56 +5,80 @@
    "status": "completed",
    "conclusion": "action_required",
    "started_at": "2026-12-29T07:13:46Z",
-   "completed_at": "2026-12-29T07:13:46Z"
+   "completed_at": "2026-12-29T07:13:46Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Known-vulnerability audit",
    "status": "completed",
    "conclusion": "skipped",
    "started_at": "2026-12-29T07:13:09Z",
-   "completed_at": "2026-12-29T07:13:09Z"
+   "completed_at": "2026-12-29T07:13:09Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Boot and prove (report-only)",
    "status": "completed",
    "conclusion": "skipped",
    "started_at": "2026-12-29T07:13:09Z",
-   "completed_at": "2026-12-29T07:13:09Z"
+   "completed_at": "2026-12-29T07:13:09Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Build and test with Bazel",
    "status": "completed",
    "conclusion": "success",
    "started_at": "2026-12-29T07:13:16Z",
-   "completed_at": "2026-12-29T07:21:22Z"
+   "completed_at": "2026-12-29T07:21:22Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Python lint and types",
    "status": "completed",
    "conclusion": "success",
    "started_at": "2026-12-29T07:13:15Z",
-   "completed_at": "2026-12-29T07:13:27Z"
+   "completed_at": "2026-12-29T07:13:27Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Typecheck, lint, tests and repo locks",
    "status": "completed",
    "conclusion": "failure",
    "started_at": "2026-12-29T07:13:17Z",
-   "completed_at": "2026-12-29T07:14:09Z"
+   "completed_at": "2026-12-29T07:14:09Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Ultrathink Muse Review",
    "status": "completed",
    "conclusion": "failure",
    "started_at": "2026-12-29T07:13:12Z",
-   "completed_at": "2026-12-29T07:13:49Z"
+   "completed_at": "2026-12-29T07:13:49Z",
+   "app": {
+    "slug": "github-actions"
+   }
   },
   {
    "name": "Secret scan (new commits)",
    "status": "completed",
    "conclusion": "success",
    "started_at": "2026-12-29T07:13:15Z",
-   "completed_at": "2026-12-29T07:13:25Z"
+   "completed_at": "2026-12-29T07:13:25Z",
+   "app": {
+    "slug": "github-actions"
+   }
   }
  ]
 }

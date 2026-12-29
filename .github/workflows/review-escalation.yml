@@ -72,4 +72,7 @@ jobs:
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
+          # The dispatch input can narrow the sweep, never widen it past
+          # the estate allowlist in sweep-repos.txt.
+          args+=(--restrict-to-file tools/review-escalation/sweep-repos.txt)
           python3 tools/review-escalation/escalation.py "${args[@]}"

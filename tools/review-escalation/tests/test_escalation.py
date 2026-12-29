@@ -1,7 +1,9 @@
 """Tests for the PR review escalation continuum (tools/review-escalation).
 
-The fixtures under fixtures/ are REAL GitHub API captures (trimmed to the
-fields the engine reads), taken 2026-12-30:
+The fixtures under fixtures/ are REAL GitHub API captures, taken
+2026-12-30. Fields are trimmed to what the engine reads and non-verdict
+comment bodies are truncated; verdict bodies are kept whole because the
+parser reads them in full (continuum record + findings ledger):
 
   * pr551 - agent-substrate PR #551: the silent-round specimen. Two failed
     "Ultrathink Muse Review" check runs on the head, and the only bot
@@ -43,13 +45,20 @@ def load(name: str) -> list[dict[str, object]]:
     raise AssertionError(f"unexpected fixture shape: {name}")
 
 
-def review_check(status: str, conclusion: str | None, started: str, completed: str | None) -> dict[str, object]:
+def review_check(
+    status: str,
+    conclusion: str | None,
+    started: str,
+    completed: str | None,
+    app: str = "github-actions",
+) -> dict[str, object]:
     return {
         "name": escalation.REVIEW_CHECK_NAME,
         "status": status,
         "conclusion": conclusion,
         "started_at": started,
         "completed_at": completed,
+        "app": {"slug": app},
     }
 
 
@@ -170,6 +179,59 @@ class ClassificationTests(unittest.TestCase):
         checks = [review_check("completed", "failure", "2026-12-29T23:59:00Z", "2026-12-29T23:59:50Z")]
         result = escalation.classify("abc123", False, [], checks, NOW)
         self.assertEqual(result.kind, "in_flight")
+
+
+class ProvenanceTests(unittest.TestCase):
+    """The W5 review's security findings, as regression tests."""
+
+    def test_forged_receipt_from_a_stranger_does_not_suppress(self) -> None:
+        # F-1/F-6: a receipt marker in a random commenter's comment is
+        # not a receipt; escalation stays due.
+        comments = load("pr551-comments.json")
+        comments.append(
+            {
+                "user": {"login": "mallory"},
+                "body": "<!-- muse-review-escalation-receipt condition=silent "
+                "head=faad88a3c80e6992b219b167debba3f9e3ffabe6 level=1 rounds=0 -->",
+                "created_at": "2026-12-29T17:00:00Z",
+                "updated_at": "2026-12-29T17:00:00Z",
+            }
+        )
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            comments,
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        self.assertEqual(result.receipts, [])
+        due, _, _ = escalation.escalation_due(result, "faad88a3c80e6992b219b167debba3f9e3ffabe6")
+        self.assertTrue(due)
+
+    def test_shadow_check_from_another_app_is_ignored(self) -> None:
+        # F-9: a same-named check from an app the PR author controls
+        # must not shadow the review - the PR classifies as not_started.
+        checks = [review_check("in_progress", None, "2026-12-29T15:00:00Z", None, app="evil-app")]
+        result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "not_started")
+
+    def test_app_check_is_authoritative_over_job_check(self) -> None:
+        # F-9: when the muse-code-review App check exists it decides,
+        # even if a same-named Actions job check disagrees.
+        checks = [
+            review_check("in_progress", None, "2026-12-29T15:00:00Z", None, app="github-actions"),
+            review_check(
+                "completed", "failure", "2026-12-29T14:00:00Z", "2026-12-29T14:00:05Z", app="muse-code-review"
+            ),
+        ]
+        result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "silent")
+
+    def test_missing_timestamps_do_not_crash(self) -> None:
+        # F-2: malformed API records degrade instead of raising.
+        checks = [review_check("completed", "failure", "", None, app="muse-code-review")]
+        result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "silent")
 
 
 class ReceiptRenderTests(unittest.TestCase):

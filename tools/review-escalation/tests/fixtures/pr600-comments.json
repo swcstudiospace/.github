@@ -3,7 +3,7 @@
   "user": {
    "login": "muse-code-review[bot]"
   },
-  "body": "<!-- muse-escalation:v1 -->\n### Muse review escalation\n\n- **silent_round**: No scored Ultrathink Muse Review verdict on head c1e2ed2 after 20 minutes (the review failed). Work order: substrate `wo-cc1f7d04b41cbb4e7074d1216569acd9`.\n\n| Head | Fix-loop commit | Verdict check | Score |\n| --- | --- | --- | --- |\n| `c1e2ed2` | no | action_required | no score |\n\nEscalation is additive: the review gate is unchanged and nothing was merged.",
+  "body": "<!-- muse-escalation:v1 -->\n### Muse review escalation\n\n- **silent_round**: No scored Ultrathink Muse Review verdict on head c1e2ed2 after 20 minutes (the review failed). Work order: substrate `wo-cc1f7d04b41cbb4e7074d1216569acd9`.\n\n| Head  [body truncated in fixture]",
   "created_at": "2026-12-28T04:28:46Z",
   "updated_at": "2026-12-29T07:57:02Z"
  }
