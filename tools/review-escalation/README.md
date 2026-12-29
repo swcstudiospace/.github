@@ -54,7 +54,7 @@ recorded per PR in the run's JSON output, never silently dropped.
 python3 -m unittest discover -s tools/review-escalation/tests
 ```
 
-Fixtures are real API captures (PRs #551, #600, #678), trimmed to the
-fields the engine reads; the non-convergence fixture is derived from
-#678's real verdict body with the score/outcome flipped below the gate
-and is labelled DERIVED in the test.
+Fixtures are real API captures (PRs #551, #600, #678, #684), trimmed to
+the fields the engine reads. PR #684 is the W5 acceptance PR itself: a
+deliberately flawed docs page whose two genuine review rounds never
+converged — the engine's escalation receipt on it is the live proof.

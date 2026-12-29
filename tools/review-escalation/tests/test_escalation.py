@@ -11,12 +11,11 @@ fields the engine reads), taken 2026-12-30:
   * pr678 - agent-substrate PR #678: the converged specimen. Its living
     verdict comment records two continuum rounds and a 5/5 incumbent
     score with outcome "passed".
-
-The non-convergence case is derived from pr678's real verdict body with
-only the incumbent score and outcome flipped below the gate (the round
-history is the real one) - labelled DERIVED wherever it is used. The
-genuine live specimen is produced by the W5 acceptance run and its
-capture replaces the derived body when it lands.
+  * pr684 - agent-substrate PR #684: the genuine non-convergence
+    specimen, produced by the W5 acceptance run itself. The PR carries a
+    deliberately flawed docs page; the review pipeline ran two real
+    rounds (round-1 held 2/5, round-2 held 2/5) and never converged.
+    The engine's escalation receipt on that PR is the acceptance proof.
 """
 
 from __future__ import annotations
@@ -107,22 +106,18 @@ class ClassificationTests(unittest.TestCase):
         due, _, _ = escalation.escalation_due(result, "7e7742f1")
         self.assertFalse(due)
 
-    def test_derived_non_converged(self) -> None:
-        # DERIVED from pr678's real verdict body: incumbent score and
-        # outcome flipped below the gate; the round history is real.
-        comments = load("pr678-comments.json")
-        for comment in comments:
-            body = str(comment.get("body") or "")
-            if escalation.VERDICT_MARKER in body:
-                body = body.replace("**Score:** 5/5", "**Score:** 3/5")
-                body = body.replace(
-                    "**Outcome:** passed - GitHub auto-merge is armed; the PR merges when its checks conclude.",
-                    "**Outcome:** not merged - fixer stopped below the gate.",
-                )
-                comment["body"] = body
-        result = escalation.classify("7e7742f1", False, comments, load("pr678-check-runs.json"), NOW)
+    def test_pr684_non_converged(self) -> None:
+        # Genuine specimen: the W5 acceptance PR's own two failed rounds.
+        comments = load("pr684-comments.json")
+        checks = load("pr684-check-runs.json")
+        head = "3be9999cc746d9e04c795a97a37c4a78667ebf0f"
+        result = escalation.classify(head, False, comments, checks, NOW)
         self.assertEqual(result.kind, "non_converged")
-        due, level, _ = escalation.escalation_due(result, "7e7742f1")
+        if result.verdict is None:
+            self.fail("pr684 fixture must contain a verdict comment")
+        self.assertEqual(result.verdict.rounds_total, 2)
+        self.assertEqual(result.verdict.score, 2.0)
+        due, level, _ = escalation.escalation_due(result, head)
         self.assertTrue(due)
         self.assertEqual(level, 1)
 
@@ -130,14 +125,13 @@ class ClassificationTests(unittest.TestCase):
         comments.append(
             {
                 "user": {"login": "SomeRandmGuyy"},
-                "body": "<!-- muse-review-escalation-receipt condition=non_converged "
-                "head=7e7742f1 level=1 rounds=2 -->",
+                "body": f"<!-- muse-review-escalation-receipt condition=non_converged head={head} level=1 rounds=2 -->",
                 "created_at": "2026-12-29T17:00:00Z",
                 "updated_at": "2026-12-29T17:00:00Z",
             }
         )
-        result2 = escalation.classify("7e7742f1", False, comments, load("pr678-check-runs.json"), NOW)
-        due2, _, _ = escalation.escalation_due(result2, "7e7742f1")
+        result2 = escalation.classify(head, False, comments, checks, NOW)
+        due2, _, _ = escalation.escalation_due(result2, head)
         self.assertFalse(due2)
 
     def test_silent_receipt_is_once_per_head(self) -> None:
