@@ -2611,14 +2611,14 @@ def corpus_rule_ids(repo: Path) -> set[str]:
                 if stat_at_open is None:  # F-103: identity must be pinned, not partially assumed
                     raise Refused(f"corpus rule {path.name}: changed size during scan; "
                                   "cannot verify rule-id uniqueness")
-                if _mode_at_open is not None and stat.S_ISREG(_mode_at_open):
-                    # Verified regular: O_NONBLOCK (only against a FIFO
-                    # swap at open) can make reads return spuriously
-                    # short/empty on slow filesystems; clear it so reads
-                    # run to real EOF.
-                    if not _clear_nonblock(handle):  # F-16: fail closed
-                        raise Refused(f"corpus rule {path.name}: changed size during scan; "
-                                      "cannot verify rule-id uniqueness")
+                # Verified regular: O_NONBLOCK (only against a FIFO swap at
+                # open) can make reads return spuriously short/empty on slow
+                # filesystems; clear it so reads run to real EOF. F-16: fail
+                # closed if it cannot be cleared.
+                if (_mode_at_open is not None and stat.S_ISREG(_mode_at_open)
+                        and not _clear_nonblock(handle)):
+                    raise Refused(f"corpus rule {path.name}: changed size during scan; "
+                                  "cannot verify rule-id uniqueness")
 
                 # Loop-read until EOF or the cap: a single read() may legally
                 # return short (slow/pipe-like boundaries), and treating a

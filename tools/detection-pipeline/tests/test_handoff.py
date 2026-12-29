@@ -1162,9 +1162,8 @@ class AuthorTests(Case):
             def read(self, size=-1):
                 return _big if size is None or size < 0 else _big[:size]
 
-        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekHandle()):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekHandle()), self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         # F-107: relative parent records absolute created dirs.
         _cwd = os.getcwd()
         created_rel: list[Path] = []
@@ -1528,9 +1527,8 @@ class AuthorTests(Case):
                 chunk, self.data = self.data, b""
                 return chunk
 
-        with mock.patch.object(H, "_open_corpus_file", _FakeHandle):
-            with self.assertRaises(H.Refused) as caught:
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", _FakeHandle), self.assertRaises(H.Refused) as caught:
+            H.corpus_rule_ids(self.repo)
         self.assertIn("changed size during scan", str(caught.exception))
 
     def test_round2_f94_f95_f96_f97_f98_f99(self):
@@ -1544,9 +1542,8 @@ class AuthorTests(Case):
             def seek(self, *a, **k): raise OSError("no seek")
             def fileno(self): raise OSError("no fileno")
             def read(self, size=-1): return _data if size is None or size < 0 else _data[:size]
-        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekSmall()):
-            with self.assertRaises(H.Refused):
-                H.corpus_rule_ids(self.repo)
+        with mock.patch.object(H, "_open_corpus_file", lambda path: _NoSeekSmall()), self.assertRaises(H.Refused):
+            H.corpus_rule_ids(self.repo)
         # F-95: flattened-pair charge is cumulative across walks on one loader.
         _doc = "b: &b {k0: 1, k1: 1, k2: 1, k3: 1, k4: 1, k5: 1, k6: 1, k7: 1, k8: 1, k9: 1}\n" + \
                "a: &a {" + ", ".join(["<<: *b"] * 15) + "}\n"
