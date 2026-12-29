@@ -33,9 +33,13 @@ forged or quoted marker cannot suppress an escalation. The scheduled
 workflow also restricts its sweep to this file's allowlist
 (`--restrict-to-file`), so a dispatch input can narrow the sweep but
 never widen it. The `REVIEW_ESCALATION_TOKEN` PAT should be
-fine-grained, scoped to the swept repos with contents-read +
-issues/pull-requests write only: the sweep needs nothing more, and a
-narrow token keeps the scheduled job's blast radius at comment+label.
+fine-grained, scoped to the swept repos with **Issues: write,
+Pull requests: read, Checks: read** — those are the APIs the sweep
+calls (PR lists, comments, labels, check runs); it calls no Contents
+API. A narrow token keeps the scheduled job's blast radius at
+comment+label. The workflow verifies the token's login against
+`ESCALATION_RECEIPT_AUTHORS` before sweeping, so a rotated secret
+fails loudly instead of posting uncreditable receipts.
 
 Ladder (OD-1 Option A): level 1 → Claude Sonnet-class reviewer seat;
 level 2 → stronger OpenRouter `:free` tier seat; level 3 → Super
@@ -59,9 +63,10 @@ The scheduled trigger is `.github/workflows/review-escalation.yml`
 `REVIEW_ESCALATION_TOKEN` secret (a PAT that can comment and label on
 the swept repos) and are credited on later sweeps only when they carry
 the token owner's login (`ESCALATION_RECEIPT_AUTHORS`, default
-`SomeRandmGuyy`) — so a live workflow run without the secret fails
+`SomeRandmGuyy`) — so every workflow run without the secret fails
 loudly rather than posting uncreditable receipts under the shared
-`github-actions[bot]` identity. Dry runs need no token.
+`github-actions[bot]` identity, and the workflow token (scoped to
+this repo alone) is never used as a fallback.
 
 ## Tests
 

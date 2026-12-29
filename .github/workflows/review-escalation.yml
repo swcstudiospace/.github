@@ -9,12 +9,16 @@
 # per head / once per round count), so a scheduled sweep can run as
 # often as it likes.
 #
-# Receipts are posted with the REVIEW_ESCALATION_TOKEN secret (a PAT
-# able to comment and label on the swept repos): a receipt is only
-# credited on later sweeps when it carries the token owner's identity,
-# so a live run without the secret fails loudly instead of posting
-# uncreditable receipts under the shared github-actions[bot] identity.
-# Dry runs need no token.
+# Receipts are posted with the REVIEW_ESCALATION_TOKEN secret (a
+# fine-grained PAT: Issues write + Pull requests read + Checks read on
+# the swept repos only - the sweep calls no Contents API). A receipt is
+# only credited on later sweeps when it carries the token owner's
+# identity, so every run - live or dry - requires the secret and
+# verifies the token's login against ESCALATION_RECEIPT_AUTHORS before
+# sweeping: the workflow GITHUB_TOKEN is scoped to this repo and cannot
+# even read the others. The checkout is pinned to the default branch,
+# so a dispatch from any other ref still runs main's code and main's
+# allowlist with the PAT.
 name: Review Escalation Continuum
 
 on:
@@ -49,6 +53,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Setup Python
@@ -59,19 +64,23 @@ jobs:
       - name: Run the escalation sweep
         env:
           GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN }}
+          ESCALATION_RECEIPT_AUTHORS: "SomeRandmGuyy"
           INPUT_REPOS: ${{ inputs.repos }}
           INPUT_DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
-          if [ -z "$GH_TOKEN" ] && [ "$INPUT_DRY_RUN" != "true" ]; then
-            echo "REVIEW_ESCALATION_TOKEN is required for live runs: receipts must post under the token owner's identity to be credited (see tools/review-escalation/README.md). Re-run with dry-run, or set the secret." >&2
+          if [ -z "$GH_TOKEN" ]; then
+            echo "REVIEW_ESCALATION_TOKEN is required: receipts must post under the token owner's identity to be credited, and the workflow GITHUB_TOKEN cannot read the swept repos (see tools/review-escalation/README.md)." >&2
             exit 1
           fi
-          if [ -z "$GH_TOKEN" ]; then
-            # Dry run only: classify with the workflow token, post nothing.
-            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
-            export GH_TOKEN
-          fi
+          token_login="$(gh api user --jq .login)"
+          case ",$ESCALATION_RECEIPT_AUTHORS," in
+            *",$token_login,"*) ;;
+            *)
+              echo "token login '$token_login' is not a credited receipt author (ESCALATION_RECEIPT_AUTHORS=$ESCALATION_RECEIPT_AUTHORS): receipts it posts would never be credited. Rotate the secret or update the author list." >&2
+              exit 1
+              ;;
+          esac
           args=()
           if [ -n "$INPUT_REPOS" ] && [ "$INPUT_REPOS" != "[]" ]; then
             while IFS= read -r repo; do

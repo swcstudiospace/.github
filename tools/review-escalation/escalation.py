@@ -78,9 +78,10 @@ TOKEN
 Reads and writes go through the `gh` CLI. The scheduled workflow posts
 receipts with the REVIEW_ESCALATION_TOKEN PAT: receipts must carry the
 token owner's identity to be credited on later sweeps (see
-RECEIPT_AUTHORS), so live workflow runs fail loudly when the secret is
-absent; dry runs need no token. Manual runs use the operator's own gh
-auth and identity.
+RECEIPT_AUTHORS), so every workflow run fails loudly when the secret is
+absent or its login is not a credited author - the workflow token is
+scoped to this repo and cannot read the swept repos at all. Manual
+runs use the operator's own gh auth and identity.
 """
 
 from __future__ import annotations
@@ -420,10 +421,22 @@ def render_receipt(
     verdict = classification.verdict
     rounds_now = verdict.rounds_total if verdict else 0
     # The PR title is author-controlled text embedded in a bot-posted
-    # comment: collapse it to a single inert line so it cannot inject
-    # markdown structure - or a forged receipt marker - into the receipt
-    # (W5 review F-7).
-    safe_title = " ".join(title.replace("`", "'").replace("<", "").replace(">", "").split())[:200]
+    # comment: collapse it to a single inert line with backticks, angle
+    # brackets, link syntax, mentions and issue references stripped, so
+    # it cannot inject markdown structure - or a forged receipt marker -
+    # into the receipt (W5 review F-7/F-20/F-43).
+    safe_title = " ".join(
+        title.replace("`", "'")
+        .replace("<", "")
+        .replace(">", "")
+        .replace("[", "")
+        .replace("]", "")
+        .replace("(", "")
+        .replace(")", "")
+        .replace("@", "")
+        .replace("#", "")
+        .split()
+    )[:200]
     marker = (
         f"<!-- {RECEIPT_MARKER} condition={classification.kind} head={head_sha} level={level} rounds={rounds_now} -->"
     )
@@ -500,7 +513,12 @@ MAX_PAGES = 50
 
 
 def gh_api_pages(path: str) -> list[dict[str, object]]:
-    """Fetch pages of a list endpoint (100 per page, capped - F-36)."""
+    """Fetch pages of a list endpoint (100 per page, capped - F-36).
+
+    Hitting the cap with a full page raises instead of silently
+    truncating: a receipt or verdict beyond the cap must surface as an
+    error on the record, never as a false classification (F-44).
+    """
     items: list[dict[str, object]] = []
     page = 1
     while page <= MAX_PAGES:
@@ -512,7 +530,7 @@ def gh_api_pages(path: str) -> list[dict[str, object]]:
         if len(batch) < 100:
             return items
         page += 1
-    return items
+    raise GhError(f"pagination cap ({MAX_PAGES} pages) reached for {path}; refusing to classify on truncated data")
 
 
 def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
@@ -529,21 +547,25 @@ def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
         if not batch or (isinstance(total, int) and len(runs) >= total):
             return runs
         page += 1
-    return runs
+    raise GhError(f"pagination cap ({MAX_PAGES} pages) reached for check runs of {head_sha}; refusing truncated data")
 
 
 _LABELS_ENSURED: set[str] = set()
 
 
 def ensure_label(repo: str) -> None:
-    """Create the escalation label if the repo does not have it yet (once per run)."""
+    """Create the escalation label if the repo does not have it yet (once per run).
+
+    The repo is only marked ensured when the label is confirmed to
+    exist: a create that fails (422 = already exists) is verified with
+    a GET, and a transient failure leaves the repo unensured so the
+    next receipt in the same run retries (W5 review F-42). A failure is
+    not fatal here - the add-label call in post_receipt surfaces any
+    real failure on the PR record.
+    """
     if repo in _LABELS_ENSURED:
         return
-    _LABELS_ENSURED.add(repo)
-    # A failure here is expected when the label already exists (422) and is
-    # not fatal when the token cannot create labels: the add-label call in
-    # post_receipt surfaces any real failure on the PR record.
-    with contextlib.suppress(GhError):
+    try:
         gh_api(
             [
                 f"repos/{repo}/labels",
@@ -555,6 +577,11 @@ def ensure_label(repo: str) -> None:
                 "description=Escalated by the PR review escalation continuum (W5)",
             ],
         )
+        _LABELS_ENSURED.add(repo)
+    except GhError:
+        with contextlib.suppress(GhError):
+            gh_api([f"repos/{repo}/labels/{ESCALATED_LABEL}"])
+            _LABELS_ENSURED.add(repo)
 
 
 def post_receipt(repo: str, number: int, body: str) -> None:

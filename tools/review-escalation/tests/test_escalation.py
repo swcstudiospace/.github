@@ -364,6 +364,33 @@ class ProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(len(escalation.RECEIPT_RE.findall(body)), 1)
 
+    def test_title_markdown_mention_and_refs_are_neutralised(self) -> None:
+        # F-43: link syntax, @mentions and #references in a PR title
+        # must not survive into the bot-posted receipt.
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            load("pr551-comments.json"),
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        due, level, seat = escalation.escalation_due(result, "faad88a3c80e6992b219b167debba3f9e3ffabe6")
+        self.assertTrue(due)
+        body = escalation.render_receipt(
+            "swcstudiospace/substrate",
+            551,
+            "hey @SomeRandmGuyy see [click](https://example.invalid) and #600",
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            result,
+            level,
+            seat,
+            NOW,
+        )
+        title_line = next(line for line in body.splitlines() if line.startswith("**PR:**"))
+        self.assertNotIn("@", title_line)
+        self.assertNotIn("[", title_line)
+        self.assertNotIn("#600", title_line)
+
 
 class RobustnessTests(unittest.TestCase):
     """Round-3 findings F-24/F-25/F-29 as regression tests."""
