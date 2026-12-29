@@ -230,9 +230,10 @@ class ProvenanceTests(unittest.TestCase):
         result = escalation.classify("abc123", False, [], checks, NOW)
         self.assertEqual(result.kind, "not_started")
 
-    def test_app_check_is_authoritative_over_job_check(self) -> None:
-        # F-9: when the muse-code-review App check exists it decides,
-        # even if a same-named Actions job check disagrees.
+    def test_stale_job_check_does_not_mask_app_check(self) -> None:
+        # F-31: both trusted provenances are used; a job check stuck
+        # in_progress for 9h is stale (F-30) and cannot mask the App
+        # check's completed failure underneath it.
         checks = [
             review_check("in_progress", None, "2026-12-29T15:00:00Z", None, app="github-actions"),
             review_check(
@@ -240,6 +241,74 @@ class ProvenanceTests(unittest.TestCase):
             ),
         ]
         result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "silent")
+
+    def test_quoted_marker_in_owner_comment_is_not_a_receipt(self) -> None:
+        # F-32: a marker quoted mid-comment by the token owner (a
+        # discussion or disposition note) is not a receipt; only a
+        # marker that opens the comment counts.
+        comments = load("pr551-comments.json")
+        comments.append(
+            {
+                "user": {"login": "SomeRandmGuyy"},
+                "body": "Discussing this marker: <!-- muse-review-escalation-receipt "
+                "condition=silent head=faad88a3c80e6992b219b167debba3f9e3ffabe6 level=1 rounds=0 -->",
+                "created_at": "2026-12-29T17:00:00Z",
+                "updated_at": "2026-12-29T17:00:00Z",
+            }
+        )
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            comments,
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        self.assertEqual(result.receipts, [])
+        due, _, _ = escalation.escalation_due(result, "faad88a3c80e6992b219b167debba3f9e3ffabe6")
+        self.assertTrue(due)
+
+    def test_level_counts_same_condition_receipts_only(self) -> None:
+        # F-33: prior non-convergence receipts do not raise the level
+        # of a first silent-round escalation.
+        comments = load("pr551-comments.json")
+        for level in (1, 2):
+            comments.append(
+                {
+                    "user": {"login": "SomeRandmGuyy"},
+                    "body": "<!-- muse-review-escalation-receipt condition=non_converged "
+                    f"head=faad88a3c80e6992b219b167debba3f9e3ffabe6 level={level} rounds={level + 1} -->\nreceipt",
+                    "created_at": "2026-12-29T17:00:00Z",
+                    "updated_at": "2026-12-29T17:00:00Z",
+                }
+            )
+        result = escalation.classify(
+            "faad88a3c80e6992b219b167debba3f9e3ffabe6",
+            False,
+            comments,
+            load("pr551-check-runs.json"),
+            NOW,
+        )
+        self.assertEqual(len(result.receipts), 2)
+        due, level, _ = escalation.escalation_due(result, "faad88a3c80e6992b219b167debba3f9e3ffabe6")
+        self.assertTrue(due)
+        self.assertEqual(level, 1)
+
+    def test_racing_verdict_from_an_older_head_is_not_fresh(self) -> None:
+        # F-34: the verdict was updated inside this run's window but
+        # long before the run completed - it belongs to an older head.
+        comments = [
+            {
+                "user": {"login": "muse-code-review[bot]"},
+                "body": "<!-- muse-code-review-verdict -->\n**Score:** 3/5\n",
+                "created_at": "2026-12-29T10:30:00Z",
+                "updated_at": "2026-12-29T10:30:00Z",
+            }
+        ]
+        checks = [
+            review_check("completed", "failure", "2026-12-29T10:00:00Z", "2026-12-29T14:00:00Z", app="github-actions")
+        ]
+        result = escalation.classify("abc123", False, comments, checks, NOW)
         self.assertEqual(result.kind, "silent")
 
     def test_missing_timestamps_do_not_crash(self) -> None:

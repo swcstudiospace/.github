@@ -24,13 +24,18 @@ label. Receipts are idempotent: once per head for silence, once per
 round count for non-convergence; a further escalation fires only when
 more rounds land and the PR still has not converged.
 
-Provenance is enforced both ways: check runs count only from the
-muse-code-review App (authoritative) or the caller workflow's
-github-actions job checks (fallback), and receipts are credited only
-from the sweep's own posting identities — a forged marker in a random
-comment cannot suppress an escalation. The scheduled workflow also
-restricts its sweep to this file's allowlist (`--restrict-to-file`), so
-a dispatch input can narrow the sweep but never widen it.
+Provenance is enforced both ways: check runs count only from the two
+estate-controlled provenances (the muse-code-review App's gating check
+and the caller workflow's github-actions job check, which carries the
+run's real timing), and receipts are credited only from the sweep's
+own posting identities and only when the marker opens the comment — a
+forged or quoted marker cannot suppress an escalation. The scheduled
+workflow also restricts its sweep to this file's allowlist
+(`--restrict-to-file`), so a dispatch input can narrow the sweep but
+never widen it. The `REVIEW_ESCALATION_TOKEN` PAT should be
+fine-grained, scoped to the swept repos with contents-read +
+issues/pull-requests write only: the sweep needs nothing more, and a
+narrow token keeps the scheduled job's blast radius at comment+label.
 
 Ladder (OD-1 Option A): level 1 → Claude Sonnet-class reviewer seat;
 level 2 → stronger OpenRouter `:free` tier seat; level 3 → Super

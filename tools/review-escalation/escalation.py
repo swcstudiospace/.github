@@ -47,15 +47,15 @@ round count.
                   checks are `action_required` never ran - that is
                   awaiting_approval, not silence.
 
-Check runs are only counted with provenance: the gating check posted by
-the muse-code-review App is authoritative when present, the caller
-workflow's github-actions job checks are the fallback (runs that died
-before the driver could post have no App check), and same-named checks
-from any other app are ignored. Receipts are likewise only credited
-from the sweep's own posting identities (RECEIPT_AUTHORS), and the
-scheduled workflow restricts its sweep to the sweep-repos.txt allowlist
-via --restrict-to-file, so neither a forged receipt nor a dispatch
-input can widen or suppress escalation.
+Check runs are only counted with provenance: both estate-controlled
+provenances count - the gating check posted by the muse-code-review
+App and the caller workflow's github-actions job check, which carries
+the run's real timing - and same-named checks from any other app are
+ignored. Receipts are likewise only credited from the sweep's own
+posting identities (RECEIPT_AUTHORS) and only when the marker opens
+the comment, and the scheduled workflow restricts its sweep to the
+sweep-repos.txt allowlist via --restrict-to-file, so neither a forged
+receipt nor a dispatch input can widen or suppress escalation.
   non_converged - a fresh verdict exists, it records >= 2 rounds, and the
                   PR has not converged: incumbent score < 5 and the
                   verdict outcome is not "passed".
@@ -121,6 +121,14 @@ OUTCOME_RE = re.compile(r"\*\*Outcome:\*\* ([^\n]+)")
 LEDGER_RE = re.compile(r"<!-- muse-findings-ledger:v2 ([A-Za-z0-9+/=]+) -->")
 RECEIPT_RE = re.compile(
     r"<!-- muse-review-escalation-receipt condition=(\w+) head=([0-9a-f]+) level=(\d+) rounds=(\d+) -->"
+)
+# A genuine receipt comment STARTS with its marker (render_receipt puts
+# it on the first line). Crediting only a marker anchored at the start
+# of a credited author's comment means a marker quoted mid-comment - in
+# a discussion, a disposition note, or an embedded PR title - can never
+# mint a receipt (W5 review F-32).
+RECEIPT_START_RE = re.compile(
+    r"\A\s*<!-- muse-review-escalation-receipt condition=(\w+) head=([0-9a-f]+) level=(\d+) rounds=(\d+) -->"
 )
 
 
@@ -238,9 +246,10 @@ RECEIPT_AUTHORS = frozenset(
 def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
     """Return every credited escalation receipt already posted on the PR.
 
-    At most one receipt is read per comment (the first marker), so text
-    quoted inside a receipt - e.g. a sanitised PR title - can never mint
-    a second one (W5 review F-7).
+    A receipt counts only when its marker opens the comment (see
+    RECEIPT_START_RE) in a comment by a credited author, so quoted
+    markers - in discussion text or an embedded PR title - never mint
+    one (W5 review F-7/F-32).
     """
     receipts: list[Receipt] = []
     for comment in comments:
@@ -248,7 +257,7 @@ def find_receipts(comments: list[dict[str, object]]) -> list[Receipt]:
         login = str(user.get("login") or "") if isinstance(user, dict) else ""
         if login not in RECEIPT_AUTHORS:
             continue
-        match = RECEIPT_RE.search(str(comment.get("body") or ""))
+        match = RECEIPT_START_RE.search(str(comment.get("body") or ""))
         if match:
             receipts.append(
                 Receipt(
@@ -274,16 +283,15 @@ def select_review_checks(check_runs: list[dict[str, object]]) -> list[dict[str, 
 
     Two check runs share the name "Ultrathink Muse Review": the gating
     artifact posted by the muse-code-review App, and the caller workflow's
-    own job check (github-actions). Checks from any other app are ignored,
-    so a PR author cannot shadow the review with a same-named check from
-    an app they control (W5 review F-9). When the App's check exists it
-    is authoritative; the Actions job checks are the fallback for runs
-    that died before the driver could post (specimen PR #600, whose head
-    has no App check at all).
+    own job check (github-actions), which carries the run's real timing.
+    Both are estate-controlled provenances, so both are used - the App
+    check alone is an instant marker and discarding the job check would
+    lose the in-progress signal and the true run window (W5 review
+    F-31). Checks from any other app are ignored, so a PR author cannot
+    shadow the review with a same-named check from an app they control
+    (W5 review F-9).
     """
-    named = [c for c in check_runs if c.get("name") == REVIEW_CHECK_NAME and check_app_slug(c) in REVIEW_CHECK_APPS]
-    app_checks = [c for c in named if check_app_slug(c) == REVIEW_APP]
-    return app_checks if app_checks else named
+    return [c for c in check_runs if c.get("name") == REVIEW_CHECK_NAME and check_app_slug(c) in REVIEW_CHECK_APPS]
 
 
 def classify(
@@ -341,7 +349,16 @@ def classify(
         # must not make a silent head look answered (W5 review F-25).
         verdict_fresh = verdict is not None and verdict.updated_at >= latest_completed
     else:
-        verdict_fresh = verdict is not None and verdict.updated_at >= latest_started
+        # Fresh means: updated during this run's window AND not left
+        # behind by it - a verdict whose last update predates this
+        # run's completion by more than the grace window belongs to an
+        # older head, even when a racing push made the timestamps
+        # overlap (W5 review F-34).
+        verdict_fresh = (
+            verdict is not None
+            and verdict.updated_at >= latest_started
+            and (latest_completed - verdict.updated_at).total_seconds() <= grace_seconds
+        )
     if not verdict_fresh:
         age = (now - latest_completed).total_seconds()
         if age < grace_seconds:
@@ -369,9 +386,16 @@ def classify(
 
 
 def escalation_due(classification: Classification, head_sha: str) -> tuple[bool, int, str]:
-    """Decide whether to escalate, and at which ladder level / seat."""
-    level = len(classification.receipts) + 1
-    seat = LADDER[min(level, len(LADDER)) - 1]
+    """Decide whether to escalate, and at which ladder level / seat.
+
+    The level counts receipts of the SAME condition only - a prior
+    non-convergence receipt must not push a first silent-round
+    escalation up the ladder (W5 review F-33) - and is capped at the
+    top of the ladder, like the seat.
+    """
+    same_condition = sum(1 for r in classification.receipts if r.condition == classification.kind)
+    level = min(same_condition + 1, len(LADDER))
+    seat = LADDER[level - 1]
     if classification.kind == "silent":
         already = any(r.condition == "silent" and r.head == head_sha for r in classification.receipts)
         return (not already), level, seat
@@ -472,11 +496,14 @@ def gh_api(args: list[str], payload: dict[str, object] | None = None) -> object:
     return json.loads(text) if text else None
 
 
+MAX_PAGES = 50
+
+
 def gh_api_pages(path: str) -> list[dict[str, object]]:
-    """Fetch every page of a list endpoint (100 per page)."""
+    """Fetch pages of a list endpoint (100 per page, capped - F-36)."""
     items: list[dict[str, object]] = []
     page = 1
-    while True:
+    while page <= MAX_PAGES:
         sep = "&" if "?" in path else "?"
         batch = gh_api([f"{path}{sep}per_page=100&page={page}"])
         if not isinstance(batch, list) or not batch:
@@ -485,13 +512,14 @@ def gh_api_pages(path: str) -> list[dict[str, object]]:
         if len(batch) < 100:
             return items
         page += 1
+    return items
 
 
 def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
     """Fetch all check runs for one commit, across every page (W5 review F-4)."""
     runs: list[dict[str, object]] = []
     page = 1
-    while True:
+    while page <= MAX_PAGES:
         data = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&page={page}"])
         if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
             return runs
@@ -501,10 +529,17 @@ def fetch_check_runs(repo: str, head_sha: str) -> list[dict[str, object]]:
         if not batch or (isinstance(total, int) and len(runs) >= total):
             return runs
         page += 1
+    return runs
+
+
+_LABELS_ENSURED: set[str] = set()
 
 
 def ensure_label(repo: str) -> None:
-    """Create the escalation label if the repo does not have it yet."""
+    """Create the escalation label if the repo does not have it yet (once per run)."""
+    if repo in _LABELS_ENSURED:
+        return
+    _LABELS_ENSURED.add(repo)
     # A failure here is expected when the label already exists (422) and is
     # not fatal when the token cannot create labels: the add-label call in
     # post_receipt surfaces any real failure on the PR record.
@@ -623,15 +658,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     now = datetime.now(UTC)
     failures = 0
+    swept = 0
+    escalated = 0
     for repo in repos:
         try:
             for record in sweep_repo(repo, args.pr, args.dry_run, args.grace_seconds, now):
+                swept += 1
+                if record.get("action") in ("receipt_posted", "dry_run_receipt"):
+                    escalated += 1
                 if "error" in record:
                     failures += 1
                 print(json.dumps(record))
         except Exception as exc:  # one repo's failure never aborts the sweep (F-26)
             failures += 1
             print(json.dumps({"repo": repo, "error": f"{type(exc).__name__}: {exc}"}))
+    # A closing summary makes a partial sweep visible as partial (F-36).
+    print(
+        json.dumps(
+            {"summary": {"repos": len(repos), "prs_swept": swept, "escalations": escalated, "failures": failures}}
+        )
+    )
     return 1 if failures else 0
 
 
