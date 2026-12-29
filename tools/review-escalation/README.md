@@ -46,7 +46,7 @@ python3 tools/review-escalation/escalation.py \
 
 # one PR, live (posts receipts)
 python3 tools/review-escalation/escalation.py \
-  --repo swcstudiospace/agent-substrate --pr 600
+  --repo swcstudiospace/substrate --pr 600
 ```
 
 The scheduled trigger is `.github/workflows/review-escalation.yml`

@@ -166,9 +166,24 @@ class ClassificationTests(unittest.TestCase):
         self.assertFalse(due)
 
     def test_in_flight(self) -> None:
-        checks = [review_check("in_progress", None, "2026-12-29T15:00:00Z", None)]
+        checks = [review_check("in_progress", None, "2026-12-29T23:30:00Z", None)]
         result = escalation.classify("abc123", False, [], checks, NOW)
         self.assertEqual(result.kind, "in_flight")
+
+    def test_stale_in_flight_check_does_not_shield(self) -> None:
+        # F-30: a same-named check held in_progress for 9 hours is
+        # stale; the executed failure underneath classifies as silent.
+        checks = [
+            review_check("in_progress", None, "2026-12-29T15:00:00Z", None),
+            review_check("completed", "failure", "2026-12-29T14:00:00Z", "2026-12-29T14:05:00Z"),
+        ]
+        result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "silent")
+
+    def test_stale_checks_only(self) -> None:
+        checks = [review_check("queued", None, "2026-12-29T15:00:00Z", None)]
+        result = escalation.classify("abc123", False, [], checks, NOW)
+        self.assertEqual(result.kind, "stale_checks")
 
     def test_awaiting_approval(self) -> None:
         checks = [review_check("completed", "action_required", "2026-12-29T15:00:00Z", "2026-12-29T15:00:05Z")]
@@ -279,6 +294,53 @@ class ProvenanceTests(unittest.TestCase):
             NOW,
         )
         self.assertEqual(len(escalation.RECEIPT_RE.findall(body)), 1)
+
+
+class RobustnessTests(unittest.TestCase):
+    """Round-3 findings F-24/F-25/F-29 as regression tests."""
+
+    def test_ledger_blob_of_wrong_json_type_does_not_crash(self) -> None:
+        # F-24: the findings-ledger blob may decode to a non-dict.
+        import base64
+
+        blob = base64.b64encode(b"[1, 2, 3]").decode()
+        body = f"<!-- muse-code-review-verdict -->\n**Score:** 3/5\n<!-- muse-findings-ledger:v2 {blob} -->\n"
+        verdict = escalation.parse_verdict(body, NOW)
+        self.assertEqual(verdict.score, 3.0)
+        self.assertEqual(verdict.rounds_total, 0)
+
+    def test_missing_started_at_cannot_make_a_stale_verdict_fresh(self) -> None:
+        # F-25: executed check with no started_at; a verdict updated
+        # BEFORE the run completed belongs to an older head -> silent.
+        comments = [
+            {
+                "user": {"login": "muse-code-review[bot]"},
+                "body": "<!-- muse-code-review-verdict -->\n**Score:** 3/5\n",
+                "created_at": "2026-12-29T10:00:00Z",
+                "updated_at": "2026-12-29T10:00:00Z",
+            }
+        ]
+        checks = [review_check("completed", "failure", "", "2026-12-29T14:05:00Z", app="muse-code-review")]
+        result = escalation.classify("abc123", False, comments, checks, NOW)
+        self.assertEqual(result.kind, "silent")
+
+    def test_load_repos_restrict_and_shape(self) -> None:
+        # F-29: the allowlist restriction and the shape validation.
+        import argparse
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allow = Path(tmp) / "allow.txt"
+            allow.write_text("# comment\nswcstudiospace/substrate\n  # indented comment\n", encoding="utf-8")
+            args = argparse.Namespace(repo=["swcstudiospace/substrate"], repos_file=None, restrict_to_file=str(allow))
+            self.assertEqual(escalation.load_repos(args), ["swcstudiospace/substrate"])
+            args.repo = ["swcstudiospace/elsewhere"]
+            with self.assertRaises(SystemExit):
+                escalation.load_repos(args)
+            args.repo = ["not-a-repo"]
+            args.restrict_to_file = None
+            with self.assertRaises(SystemExit):
+                escalation.load_repos(args)
 
 
 class ReceiptRenderTests(unittest.TestCase):

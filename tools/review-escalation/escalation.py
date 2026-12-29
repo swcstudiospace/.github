@@ -105,6 +105,8 @@ REVIEW_CHECK_APPS = frozenset({REVIEW_APP, "github-actions"})
 ESCALATED_LABEL = "review-escalated"
 ESCALATED_LABEL_COLOR = "b60205"
 DEFAULT_GRACE_SECONDS = 1800
+IN_FLIGHT_MAX_SECONDS = 7200
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EXECUTED_CONCLUSIONS = ("failure", "success", "timed_out")
 
 LADDER = (
@@ -187,7 +189,9 @@ def parse_verdict(body: str, updated_at: datetime) -> Verdict:
     if ledger_match:
         try:
             ledger = json.loads(base64.b64decode(ledger_match.group(1)))
-            last_round = ledger.get("lastRound")
+            # The blob is data, not a promise: it can decode to any JSON
+            # type, so only a dict may be queried (W5 review F-24).
+            last_round = ledger.get("lastRound") if isinstance(ledger, dict) else None
             if isinstance(last_round, int):
                 rounds_total = max(rounds_total, last_round)
         except (ValueError, TypeError):
@@ -308,17 +312,36 @@ def classify(
         return done("draft", "draft PRs are out of scope")
     if not review_checks:
         return done("not_started", "no review check runs for the current head")
-    if any(c.get("status") in ("queued", "in_progress") for c in review_checks):
-        return done("in_flight", "a review check for the current head is still running")
     executed = [
         c for c in review_checks if c.get("status") == "completed" and c.get("conclusion") in EXECUTED_CONCLUSIONS
     ]
+    running = [c for c in review_checks if c.get("status") in ("queued", "in_progress")]
+    # A running check only shields the PR while it is plausibly alive.
+    # Beyond the maximum plausible review duration it is stale - a
+    # same-named check held open forever must not suppress escalation
+    # indefinitely (W5 review F-30).
+    running_fresh = [
+        c for c in running if (now - parse_ts(str(c.get("started_at") or ""))).total_seconds() <= IN_FLIGHT_MAX_SECONDS
+    ]
+    if running_fresh:
+        return done("in_flight", "a review check for the current head is still running")
     if not executed:
+        if running:
+            return done(
+                "stale_checks",
+                "review checks stuck queued/in_progress beyond the maximum plausible review duration",
+            )
         return done("awaiting_approval", "review checks never executed (action_required / cancelled / skipped only)")
     latest = max(executed, key=lambda c: parse_ts(str(c.get("completed_at") or "")))
     latest_completed = parse_ts(str(latest.get("completed_at") or ""))
     latest_started = parse_ts(str(latest.get("started_at") or ""))
-    verdict_fresh = verdict is not None and verdict.updated_at >= latest_started
+    if latest_started <= EPOCH:
+        # started_at missing/malformed: only a verdict updated at or
+        # after this run completed can belong to it - an older verdict
+        # must not make a silent head look answered (W5 review F-25).
+        verdict_fresh = verdict is not None and verdict.updated_at >= latest_completed
+    else:
+        verdict_fresh = verdict is not None and verdict.updated_at >= latest_started
     if not verdict_fresh:
         age = (now - latest_completed).total_seconds()
         if age < grace_seconds:
@@ -553,7 +576,12 @@ def sweep_repo(
 def read_repo_file(path: str) -> list[str]:
     """Read a repos file: one owner/repo per line, '#' comments allowed."""
     with open(path, encoding="utf-8") as handle:
-        return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+        lines = []
+        for raw in handle:
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                lines.append(line)
+        return lines
 
 
 REPO_SHAPE_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -601,9 +629,9 @@ def main(argv: list[str] | None = None) -> int:
                 if "error" in record:
                     failures += 1
                 print(json.dumps(record))
-        except GhError as exc:
+        except Exception as exc:  # one repo's failure never aborts the sweep (F-26)
             failures += 1
-            print(json.dumps({"repo": repo, "error": str(exc)}))
+            print(json.dumps({"repo": repo, "error": f"{type(exc).__name__}: {exc}"}))
     return 1 if failures else 0
 
 
