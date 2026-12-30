@@ -507,9 +507,9 @@ pysigma==2.5.0 \
     # via
     #   pysigma-backend-sqlite
     #   sigma-cli
-pysigma-backend-sqlite==2.3.0 \
-    --hash=sha256:5bb080f023480fd7fd544649031bb7e8b89380d02ffc6f090b3f16605592b21c \
-    --hash=sha256:df035fe595ac509432851b687011a1a2bec4b6c553ccf3db1bbfbae6f0bd432e
+pysigma-backend-sqlite==2.4.0 \
+    --hash=sha256:8c87cc6e30b9104f755f1064b3f99e2f6b34391d1b5aa8e5212793dbb5dfbba2 \
+    --hash=sha256:a5cf84278eebb1ff0b13c33fa1d22cd7d80800d4cb6a48ef89f17f17d20fd8ad
     # via -r requirements.in
 pyyaml==6.0.5 \
     --hash=sha256:00c1e74dbc5ce2b78be70ec547d311b31b7598f8eb5b0375a5925431f7e6e71b \
