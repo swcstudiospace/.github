@@ -8,7 +8,8 @@ workflow's own token; the newest one is the current state. A held node is
 resumed by dispatching again, with the last failure tail as feedback. Any other
 workflow of the same repository that may write issues posts as the same author,
 so a record is never proof on its own: the most a resumed one can do is open a
-pull request for a commit that somebody already pushed to the branch.
+pull request for a commit that somebody already pushed to the branch, and only
+when that commit passes the same content checks as a fresh fix.
 
 The subcommands split by trust. `claim` and `publish` run in jobs that hold a
 write token and never run repository code. `prompt` and `export` run in the
@@ -29,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -337,20 +339,67 @@ def _is_test(path: str) -> bool:
     return any(folder.lower() in TEST_DIRS for folder in folders) or bool(TEST_NAME.search(name))
 
 
-def apply_patch(run: Runner, repo: Path, patch: Path, start_sha: str, kind: str, base: str) -> Violation | None:
-    """Stage the patch on a clean checkout of the start SHA and check what it would commit."""
+def _requirement(line: str) -> tuple[str, str]:
+    match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)(.*)", line.split(" #")[0].strip())
+    return (match[1].lower(), match[2].strip()) if match else (line.strip(), "")
+
+
+def _toml_dependencies(table: dict[str, Any], inside: bool = False) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for key, value in table.items():
+        here = inside or key.endswith("dependencies") or key == "dependency-groups"
+        if here and isinstance(value, list):
+            found.update(_requirement(item) for item in value if isinstance(item, str))
+        elif isinstance(value, dict) and (not inside or not {"git", "path", "url", "version"} & set(value)):
+            found.update(_toml_dependencies(value, here))
+        elif inside:
+            found[key.lower()] = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+    return found
+
+
+def declared(path: str, text: str) -> dict[str, str]:
+    """The dependencies a manifest declares, name to spec. Raises ValueError when it cannot be read."""
+    name = path.rsplit("/", 1)[-1].lower()
+    if name == "package.json":
+        data = json.loads(text or "{}")
+        sections = [value for key, value in data.items() if key.lower().endswith("dependencies")
+                    or key in ("overrides", "resolutions")] if isinstance(data, dict) else []
+        return {dep: spec if isinstance(spec, str) else json.dumps(spec, sort_keys=True)
+                for section in sections if isinstance(section, dict) for dep, spec in section.items()}
+    if name.endswith(".toml"):
+        return _toml_dependencies(tomllib.loads(text))
+    if name.endswith(".txt") and "requirements" in path.lower():
+        return dict(_requirement(line) for line in text.splitlines() if line.strip() and not line.startswith("#"))
+    return {}
+
+
+def unversioned_changes(path: str, before: str, after: str) -> list[str]:
+    """Dependencies the fix adds or changes to a spec that names no version: a tag, `*`, a URL or a path.
+
+    version_violations() binds the specs that do name one.
+    """
+    try:
+        old = declared(path, before)
+    except ValueError:
+        old = {}
+    try:
+        new = declared(path, after)
+    except ValueError as exc:
+        return [f"{path} cannot be read: {exc}"]
+    return sorted(f"{dep} {spec or '(any version)'}" for dep, spec in new.items()
+                  if old.get(dep) != spec and not SPEC.search(spec))
+
+
+def admit(run: Runner, repo: Path, before: str, span: list[str], after: str, kind: str,
+          base: str) -> Violation | None:
+    """Check what a change may contain. `span` is its `git diff` range; `after` its tree ("" is the index)."""
     git = ["git", "-C", str(repo)]
-    if checked(run, [*git, "rev-parse", "HEAD"]).strip() != start_sha:
-        return Violation("checkout is not at the recorded start SHA", True)
     # Everything beside an action file runs in CI with it. An action at the root is
     # the product itself, so there only the action file is off limits.
     action_dirs = tuple(f"{path.rsplit('/', 1)[0].lower()}/"
-                        for path in checked(run, [*git, "ls-files", "-z"]).split("\0")
+                        for path in checked(run, [*git, "ls-tree", "-r", "-z", "--name-only", before]).split("\0")
                         if "/" in path and path.lower().rsplit("/", 1)[-1] in ACTION_FILES)
-    applied = run([*git, "apply", "--index", "--binary", str(patch.resolve())])
-    if applied.returncode != 0:
-        return Violation(f"patch does not apply: {applied.stderr.strip()[:500]}", False)
-    raw = checked(run, [*git, "diff", "--cached", "--raw", "-z", "--no-renames", start_sha]).split("\0")
+    raw = checked(run, [*git, "diff", "--raw", "-z", "--no-renames", *span]).split("\0")
     changes = [(meta.split(), path) for meta, path in zip(raw[0::2], raw[1::2], strict=False)]
     kept = {path.rsplit("/", 1)[-1] for meta, path in changes if meta[4] != "D"}
     for meta, path in changes:
@@ -362,12 +411,28 @@ def apply_patch(run: Runner, repo: Path, patch: Path, start_sha: str, kind: str,
         if meta[4] == "D" and _is_test(path) and path.rsplit("/", 1)[-1] not in kept:
             return Violation(f"the fix deletes a test file ({path}), so a passing run is no evidence", False)
     if kind == DEPENDABOT:
-        proposal = checked(run, [*git, "diff", f"origin/{base}...{start_sha}", "--", *MANIFEST_GLOBS])
-        fix = checked(run, [*git, "diff", "--cached", start_sha, "--", *MANIFEST_GLOBS])
+        proposal = checked(run, [*git, "diff", f"origin/{base}...{before}", "--", *MANIFEST_GLOBS])
+        fix = checked(run, [*git, "diff", *span, "--", *MANIFEST_GLOBS])
         bad = version_violations(proposal, fix)
+        for meta, path in changes:
+            if meta[4] != "D":
+                old = run([*git, "show", f"{before}:{path}"])  # absent there when the fix adds the file
+                bad += unversioned_changes(path, old.stdout if old.returncode == 0 else "",
+                                           checked(run, [*git, "show", f"{after}:{path}"]))
         if bad:
             return Violation(f"versions beyond the Dependabot proposal: {', '.join(bad)}", False)
     return None
+
+
+def apply_patch(run: Runner, repo: Path, patch: Path, start_sha: str, kind: str, base: str) -> Violation | None:
+    """Stage the patch on a clean checkout of the start SHA and check what it would commit."""
+    git = ["git", "-C", str(repo)]
+    if checked(run, [*git, "rev-parse", "HEAD"]).strip() != start_sha:
+        return Violation("checkout is not at the recorded start SHA", True)
+    applied = run([*git, "apply", "--index", "--binary", str(patch.resolve())])
+    if applied.returncode != 0:
+        return Violation(f"patch does not apply: {applied.stderr.strip()[:500]}", False)
+    return admit(run, repo, start_sha, ["--cached", start_sha], "", kind, base)
 
 
 # --- publish: the only job that writes to the repository ---------------------
@@ -443,9 +508,17 @@ def publish(run: Runner, repo: Path, slug: str, node: Node, attempt: Attempt, en
             return held(node, f"push rejected (the branch may have moved): {pushed.stderr.strip()[:500]}",
                         fatal=True)
     else:
+        # The tests ran before the commit was pushed. What the commit holds is checked
+        # again, because the record that vouches for it is only a comment.
         node = replace(node, commit=node.start_sha)
+        violation = admit(run, repo, f"{node.commit}^", [f"{node.commit}^", node.commit], node.commit,
+                          node.kind, attempt.base)
+        if violation:
+            return held(node, f"the pushed commit is not one a fix may publish: {violation.reason}", fatal=True)
 
     evidence = f"deterministic tests passed; commit {node.commit}"
+    if attempt.mode == "publish":
+        evidence = f"resumed commit {node.commit}; its tests ran in the run that recorded it as gated"
     if node.kind == BUG_FIX:
         listed = run(["gh", "pr", "list", "--repo", slug, "--head", attempt.branch, "--state", "all",
                       "--json", "url,state,headRefOid,isCrossRepository"])
@@ -513,8 +586,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         node = load_node(run, env["GITHUB_REPOSITORY"], int(env["NUMBER"]), args.kind)
         # The newest record must be this run's claim, not one written since.
-        if node is None or node.start_sha != env["START_SHA"] or str(node.attempt) != env["ATTEMPT"]:
-            raise RuntimeError("no active node record for this attempt")
+        if (node is None or node.state != "active" or node.start_sha != env["START_SHA"]
+                or str(node.attempt) != env["ATTEMPT"]):
+            raise RuntimeError("no active node record for this attempt; dispatch again to resume the node")
         attempt = Attempt(mode=env["MODE"], branch=env["BRANCH"], base=env["BASE"],
                           attempt_result=env.get("ATTEMPT_RESULT", ""), green=env.get("GREEN") == "true",
                           tested_sha256=env.get("TESTED_SHA256", ""), work=args.work,

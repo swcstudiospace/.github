@@ -39,7 +39,8 @@ def _verdict_object(raw: str) -> dict[str, Any]:
         except ValueError:
             end = start + 1
         else:
-            if isinstance(value, dict) and all(key in value for key in KEYS):
+            # A model may print its verdict twice; only differing ones are ambiguous.
+            if isinstance(value, dict) and all(key in value for key in KEYS) and value not in found:
                 found.append(value)
         start = raw.find("{", end)
     if len(found) != 1:

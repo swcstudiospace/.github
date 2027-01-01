@@ -41,6 +41,9 @@ class ValidateTests(unittest.TestCase):
         noisy = 'saw {x} and {"a": 1}\n' + raw() + "\nthen ${y}"
         self.assertEqual(F.validate(noisy, 1)["class"], "flake")
 
+    def test_the_same_verdict_printed_twice_is_one_verdict(self):
+        self.assertEqual(F.validate(raw() + "\n" + raw(), 1)["class"], "flake")
+
     def test_two_verdict_objects_are_refused(self):
         with self.assertRaises(ValueError):
             F.validate(raw() + raw("real", "report"), 1)

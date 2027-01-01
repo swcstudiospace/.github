@@ -318,14 +318,37 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(node.commit, self.git("rev-parse", "muse/fix-7", cwd=self.origin))
 
     def test_a_resumed_commit_whose_pr_already_merged_lands(self):
+        self.write(self.work, "fix.py", "x = 1\n")
+        self.commit_base()
         gh = FakeGitHub(pr_create_fails=True,
                         prs=[{"url": "https://github.com/o/r/pull/6", "state": "MERGED", "headRefOid": self.start,
                               "isCrossRepository": False}])
+        self.assertTrue(self.resume(gh))
+        evidence = L.parse(gh.comments[-1]).evidence
+        self.assertIn("pull/6", evidence)
+        self.assertNotIn("tests passed", evidence)
+
+    def resume(self, gh):
         attempt = L.Attempt(mode="publish", branch="muse/fix-7", base="main", attempt_result="skipped", green=False,
                             tested_sha256="", work=self.root / "none", test_log=self.root / "none.log")
         node = L.Node(L.BUG_FIX, 7, "active", 1, self.start, commit=self.start)
-        self.assertTrue(L.publish(gh, self.work, "o/r", node, attempt, dict(os.environ)))
-        self.assertIn("pull/6", L.parse(gh.comments[-1]).evidence)
+        return L.publish(gh, self.work, "o/r", node, attempt, dict(os.environ))
+
+    def test_a_resumed_commit_with_ci_files_gets_no_pr(self):
+        self.write(self.work, ".github/workflows/x.yml", "on: push\n")
+        self.commit_base()
+        gh = FakeGitHub()
+        self.assertFalse(self.resume(gh))
+        self.assertEqual(gh.states(), ["held"])
+
+    def test_a_dependabot_fix_cannot_add_an_unversioned_dependency(self):
+        self.write(self.work, "package.json", '{"dependencies": {"left-pad": "1.0.0"}}\n')
+        self.commit_base()
+        self.write(self.work, "package.json", '{"dependencies": {"left-pad": "1.0.0", "evil": "latest"}}\n')
+        gh = FakeGitHub()
+        self.assertTrue(self.publish(gh, kind=L.DEPENDABOT))
+        self.assertIn("evil latest", L.parse(gh.comments[-1]).reason)
+        self.assertEqual(self.pushed(), "")
 
     def test_model_commit_is_refused(self):
         self.write(self.work, "fix.py", "x = 1\n")
@@ -343,6 +366,7 @@ class PublishCommandTests(unittest.TestCase):
                "BRANCH": "muse/fix-7", "BASE": "main", "GH_TOKEN": "t", "GITHUB_SERVER_URL": "https://github.com"}
         gh = FakeGitHub()
         gh.comments = [L.render(L.Node(L.BUG_FIX, 7, "active", 2, "a"))]
+        held = L.render(L.Node(L.BUG_FIX, 7, "held", 2, "a"))
         with mock.patch.dict(os.environ, env), mock.patch.object(L, "run_command", gh), \
                 mock.patch.object(L, "publish", return_value=True) as publish:
             with self.assertRaisesRegex(RuntimeError, "no active node record"):
@@ -350,6 +374,9 @@ class PublishCommandTests(unittest.TestCase):
             publish.assert_not_called()
             with mock.patch.dict(os.environ, {"ATTEMPT": "2"}):
                 self.assertEqual(L.main(["publish", "--kind", L.BUG_FIX]), 0)
+                gh.comments.append(held)
+                with self.assertRaisesRegex(RuntimeError, "dispatch again"):
+                    L.main(["publish", "--kind", L.BUG_FIX])
 
 
 class VersionTests(unittest.TestCase):
@@ -367,6 +394,30 @@ class VersionTests(unittest.TestCase):
                                ("example.com/evil v2.31.0", "example.com/evil 2.31.0")):
             with self.subTest(added):
                 self.assertEqual(L.version_violations(proposal, f"+{added}\n"), [refused])
+
+    def test_specs_without_a_version_are_refused(self):
+        poetry = '[tool.poetry.dependencies]\nok = "^1.2"\n'
+        pep621 = '[project]\nname = "p"\ndependencies = ["ok>=1.2"]\n'
+        cargo = '[dependencies]\nok = "1.2"\n'
+        cases = [
+            ("package.json", '{"scripts": {"a": "b"}, "dependencies": {"ok": "^1.2.3"}}',
+             '{"scripts": {"a": "c"}, "dependencies": {"ok": "^1.2.3", "evil": "*"}}', ["evil *"]),
+            ("package.json", '{"devDependencies": {"ok": "^1.2.3"}}',
+             '{"devDependencies": {"ok": "github:x/ok"}}', ["ok github:x/ok"]),
+            ("requirements.txt", "ok==1.2\n", "ok==1.2\nevil\n# note\n", ["evil (any version)"]),
+            ("requirements/dev.txt", "", "ok @ https://example.com/ok.zip\n", ["ok @ https://example.com/ok.zip"]),
+            ("pyproject.toml", poetry, poetry + 'evil = "*"\n', ["evil *"]),
+            ("pyproject.toml", pep621, pep621.replace('"]', '", "evil"]'), ["evil (any version)"]),
+            ("Cargo.toml", cargo, cargo + 'evil = { git = "https://example.com/e" }\n',
+             ['evil {"git": "https://example.com/e"}']),
+            ("pyproject.toml", poetry, poetry + "[tool.x]\nlevel = 3\n", []),
+            ("tsconfig.json", "{}", '{"target": "latest"}', []),
+            ("notes.txt", "", "evil\n", []),
+        ]
+        for path, before, after, refused in cases:
+            with self.subTest(path=path, after=after):
+                self.assertEqual(L.unversioned_changes(path, before, after), refused)
+        self.assertEqual(len(L.unversioned_changes("package.json", "{}", "{")), 1)
 
     def test_version_cannot_move_to_another_dependency(self):
         self.assertEqual(L.version_violations(self.PROPOSAL, '+  "other": "2.0.0"\n'), ["other 2.0.0"])
