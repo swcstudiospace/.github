@@ -83,6 +83,7 @@ jobs:
       start_sha: ${{ steps.claim.outputs.start_sha }}
       branch: ${{ steps.claim.outputs.branch }}
       base: ${{ steps.claim.outputs.base }}
+      attempt: ${{ steps.claim.outputs.attempt }}
     steps:
       - name: Checkout org CI home (lane tool and composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -263,7 +264,9 @@ jobs:
           mkdir -p ../verify-log
           bash -c "$TEST_COMMAND" > ../verify-log/det-test.log 2>&1
 
+      # Also when the test run was cut off: its tail is the next attempt's feedback.
       - name: Upload the test log
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: muse-bug-fix-test-log-${{ inputs.issue-number }}
@@ -307,7 +310,7 @@ jobs:
           path: attempt
 
       - name: Download verify-log
-        if: needs.verify.result == 'success'
+        if: needs.verify.result != 'skipped'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -323,6 +326,7 @@ jobs:
           START_SHA: ${{ needs.claim.outputs.start_sha }}
           BRANCH: ${{ needs.claim.outputs.branch }}
           BASE: ${{ needs.claim.outputs.base }}
+          ATTEMPT: ${{ needs.claim.outputs.attempt }}
           ATTEMPT_RESULT: ${{ needs.attempt.result }}
           GREEN: ${{ needs.verify.outputs.green }}
           TESTED_SHA256: ${{ needs.verify.outputs.sha256 }}

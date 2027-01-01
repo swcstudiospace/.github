@@ -4,11 +4,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location(
     "lane_under_test", Path(__file__).resolve().parent.parent / "lane.py")
@@ -29,12 +31,17 @@ class FakeGitHub:
         self.prs = list(prs)
         self.pr_create_fails = pr_create_fails
         self.comments = []
+        self.foreign = []  # comments by other authors, newer than ours
+        self.checks = (0, "")
 
     def __call__(self, argv, *, stdin=None, env=None):
         if argv[0] != "gh":
             return L.run_command(argv, stdin=stdin, env=env)
         if argv[1:3] == ["api", "--paginate"]:
-            return done(argv, "".join(json.dumps(body, ensure_ascii=False) + "\n" for body in self.comments))
+            listed = [(L.NODE_AUTHOR, body) for body in self.comments] + [("someone", body) for body in self.foreign]
+            wanted = re.search(r'select\(\.user\.login == "([^"]+)"\)', argv[-1])
+            return done(argv, "".join(json.dumps(body, ensure_ascii=False) + "\n" for author, body in listed
+                                      if wanted is None or author == wanted[1]))
         if argv[1] == "api" and "--input" in argv:
             self.comments.append(json.loads(stdin)["body"])
             return done(argv)
@@ -42,6 +49,8 @@ class FakeGitHub:
             if argv[2] in self.api:
                 return done(argv, json.dumps(self.api[argv[2]]))
             return done(argv, rc=1, err="gh: Not Found (HTTP 404)")
+        if argv[1:3] == ["pr", "checks"]:
+            return done(argv, self.checks[1], rc=self.checks[0], err="gh failed")
         if argv[1:3] == ["pr", "list"]:
             return done(argv, json.dumps(self.prs))
         if argv[1:3] == ["pr", "create"]:
@@ -85,8 +94,83 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(claimed, ["true", "true", "false"])
         self.assertEqual(gh.states()[-1], "held")
 
+    def test_a_spent_budget_is_reported_once(self):
+        gh = FakeGitHub({"repos/o/r/pulls/5": pr_payload("dependabot[bot]")})
+        for _ in range(4):
+            self.claim(gh, max_attempts=1)
+        self.assertEqual(gh.states(), ["active", "held"])
+
+    def test_a_branch_that_is_no_plain_ref_is_refused(self):
+        payload = pr_payload("dependabot[bot]")
+        payload["head"]["ref"] = "x:refs/heads/main"
+        with self.assertRaises(RuntimeError):
+            self.claim(FakeGitHub({"repos/o/r/pulls/5": payload}))
+
+    def test_unreadable_checks_do_not_stop_the_claim(self):
+        gh = FakeGitHub({"repos/o/r/pulls/5": pr_payload("dependabot[bot]")})
+        gh.checks = (1, "upstream error")
+        self.assertEqual(self.claim(gh)["claimed"], "true")
+        self.assertEqual(json.loads((self.context / "failing-checks.json").read_text()), [])
+
+    def test_failing_checks_are_kept_when_gh_exits_non_zero(self):
+        gh = FakeGitHub({"repos/o/r/pulls/5": pr_payload("dependabot[bot]")})
+        gh.checks = (1, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"},
+                                    {"name": "ok", "state": "SUCCESS", "bucket": "pass"}]))
+        self.claim(gh)
+        failing = json.loads((self.context / "failing-checks.json").read_text())
+        self.assertEqual([c["name"] for c in failing], ["ci"])
+
+
+class BugFixClaimTests(unittest.TestCase):
+    BRANCH = "repos/o/r/git/ref/heads/muse/fix-7"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.context = Path(tmp.name)
+
+    def claim(self, labels=("muse:fix",), *, confirmed=False, base_branch="", **api):
+        self.gh = FakeGitHub({"repos/o/r/issues/7": {"title": "t", "body": "b", "html_url": "u",
+                                                     "labels": [{"name": name} for name in labels]},
+                              "repos/o/r": {"default_branch": "trunk"},
+                              "repos/o/r/commits/trunk": {"sha": "t" * 40},
+                              "repos/o/r/commits/release": {"sha": "r" * 40}} | api)
+        return L.claim(self.gh, kind=L.BUG_FIX, repo="o/r", number=7, max_attempts=3, base_branch=base_branch,
+                       confirmed=confirmed, run_url="run", context=self.context)
+
+    def test_the_label_or_a_maintainer_authorises(self):
+        with self.assertRaises(SystemExit):
+            self.claim(labels=())
+        self.assertEqual(self.gh.states(), [])
+        self.assertEqual(self.claim(labels=(), confirmed=True)["claimed"], "true")
+
+    def test_a_first_attempt_starts_from_the_base(self):
+        out = self.claim()
+        self.assertEqual((out["base"], out["branch"], out["start_sha"]), ("trunk", "muse/fix-7", "t" * 40))
+        self.assertEqual(self.claim(base_branch="release")["start_sha"], "r" * 40)
+
+    def test_an_existing_branch_is_continued(self):
+        self.assertEqual(self.claim(**{self.BRANCH: {"object": {"sha": "b" * 40}}})["start_sha"], "b" * 40)
+
 
 class NodeTests(unittest.TestCase):
+    def test_only_the_workflow_token_writes_records(self):
+        ours = L.Node(L.BUG_FIX, 1, "held", 3, "a")
+        gh = FakeGitHub()
+        gh.comments = [L.render(ours)]
+        gh.foreign = [L.render(L.Node(L.BUG_FIX, 1, "proposed", 0, "a"))]
+        self.assertEqual(L.load_node(gh, "o/r", 1, L.BUG_FIX), ours)
+
+    def test_a_record_with_wrong_types_or_state_is_ignored(self):
+        for bad in ({"attempt": "999"}, {"attempt": -1}, {"attempt": True}, {"state": "done"}, {"tail": None}):
+            with self.subTest(bad):
+                self.assertIsNone(L.parse(L.render(L.replace(L.Node(L.BUG_FIX, 1, "held", 1, "a"), **bad))))
+
+    def test_a_record_from_a_newer_version_keeps_its_budget(self):
+        node = L.Node(L.BUG_FIX, 1, "held", 3, "a")
+        body = L.render(node).replace('{"kind"', '{"added_later":1,"kind"', 1)
+        self.assertEqual(L.parse(body), node)
+
     def test_a_line_separator_in_a_comment_does_not_break_loading(self):
         node = L.Node(L.BUG_FIX, 1, "held", 1, "a")
         gh = FakeGitHub()
@@ -124,6 +208,12 @@ class PublishTests(unittest.TestCase):
         self.git("push", "-q", "origin", "HEAD:main")
         self.start = self.git("rev-parse", "HEAD")
 
+    def commit_base(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "more base")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.start = self.git("rev-parse", "HEAD")
+
     def git(self, *args, cwd=None):
         identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         return subprocess.run(["git", *identity, *args], cwd=cwd or self.work, check=True,
@@ -138,7 +228,7 @@ class PublishTests(unittest.TestCase):
         raw = self.root / "raw.txt"
         raw.write_text('{"reproduced": true}', encoding="utf-8")
         L.export(gh, self.work, self.start, raw, out)
-        clean = self.root / "clean"
+        clean = Path(tempfile.mkdtemp(dir=self.root))
         self.git("clone", "-q", str(self.origin), str(clean), cwd=self.root)
         log = self.root / "det-test.log"
         log.write_text("assertion failed\n", encoding="utf-8")
@@ -178,6 +268,35 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(self.publish(FakeGitHub()))
         self.assertEqual(self.pushed(), "")
 
+    def test_scripts_beside_an_action_are_never_published(self):
+        self.write(self.work, "actions/x/action.yml", "runs: {using: composite, steps: []}\n")
+        self.write(self.work, "actions/x/run.py", "x = 1\n")
+        self.commit_base()
+        self.write(self.work, "actions/x/run.py", "x = 2\n")
+        self.assertFalse(self.publish(FakeGitHub()))
+        self.assertEqual(self.pushed(), "")
+
+    def test_a_repository_that_is_an_action_can_still_be_fixed(self):
+        self.write(self.work, "action.yml", "runs: {using: node24, main: index.js}\n")
+        self.commit_base()
+        self.write(self.work, "index.js", "1\n")
+        gh = FakeGitHub()
+        self.assertTrue(self.publish(gh))
+        self.assertEqual(gh.states()[-1], "landed")
+
+    def test_deleting_a_test_holds_but_moving_one_lands(self):
+        self.write(self.work, "tests/test_a.py", "x = 1\n")
+        self.commit_base()
+        (self.work / "tests/test_a.py").unlink()
+        gh = FakeGitHub()
+        self.assertTrue(self.publish(gh))
+        self.assertIn("deletes a test file", L.parse(gh.comments[-1]).reason)
+        self.assertEqual(self.pushed(), "")
+        self.write(self.work, "tests/unit/test_a.py", "x = 1\n")
+        gh = FakeGitHub()
+        self.assertTrue(self.publish(gh))
+        self.assertEqual(gh.states()[-1], "landed")
+
     def test_a_forks_pr_on_the_same_branch_name_is_not_taken_as_landed(self):
         self.write(self.work, "fix.py", "x = 1\n")
         gh = FakeGitHub(prs=[{"url": "https://github.com/o/r/pull/6", "state": "OPEN", "headRefOid": "f" * 40,
@@ -214,6 +333,23 @@ class PublishTests(unittest.TestCase):
         self.git("commit", "-qm", "model")
         with self.assertRaises(RuntimeError):
             self.publish(FakeGitHub())
+
+
+class PublishCommandTests(unittest.TestCase):
+    """`publish` acts only on the record its own run claimed."""
+
+    def test_a_record_written_since_the_claim_is_refused(self):
+        env = {"GITHUB_REPOSITORY": "o/r", "NUMBER": "7", "START_SHA": "a", "ATTEMPT": "1", "MODE": "attempt",
+               "BRANCH": "muse/fix-7", "BASE": "main", "GH_TOKEN": "t", "GITHUB_SERVER_URL": "https://github.com"}
+        gh = FakeGitHub()
+        gh.comments = [L.render(L.Node(L.BUG_FIX, 7, "active", 2, "a"))]
+        with mock.patch.dict(os.environ, env), mock.patch.object(L, "run_command", gh), \
+                mock.patch.object(L, "publish", return_value=True) as publish:
+            with self.assertRaisesRegex(RuntimeError, "no active node record"):
+                L.main(["publish", "--kind", L.BUG_FIX])
+            publish.assert_not_called()
+            with mock.patch.dict(os.environ, {"ATTEMPT": "2"}):
+                self.assertEqual(L.main(["publish", "--kind", L.BUG_FIX]), 0)
 
 
 class VersionTests(unittest.TestCase):

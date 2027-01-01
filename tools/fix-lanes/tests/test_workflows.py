@@ -44,5 +44,15 @@ class CredentialTests(unittest.TestCase):
         self.assertEqual(runs_tests, ["reproduce", "verify"])
 
 
+class VerifyLogTests(unittest.TestCase):
+    def test_the_log_of_a_cut_off_test_run_reaches_the_publish_job(self):
+        for lane in LANES:
+            with self.subTest(lane):
+                steps = {step["name"]: step for job in ("verify", "publish") for step in jobs(lane)[job]["steps"]}
+                self.assertEqual(steps["Upload the test log"]["if"], "always()")
+                self.assertEqual(steps["Download verify-log"]["if"], "needs.verify.result != 'skipped'")
+                self.assertIs(steps["Download verify-log"]["continue-on-error"], True)
+
+
 if __name__ == "__main__":
     unittest.main()
