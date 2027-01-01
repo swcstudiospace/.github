@@ -64,7 +64,7 @@ concurrency:
 jobs:
   claim:
     name: Claim the fix node
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -106,7 +106,7 @@ jobs:
     name: Capture the initial failure
     needs: claim
     if: needs.claim.outputs.claimed == 'true' && needs.claim.outputs.mode == 'attempt'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # Untrusted dependency code runs here: no secret and no write token.
     permissions:
@@ -149,7 +149,7 @@ jobs:
     name: Attempt Dependabot fix
     needs: [claim, reproduce]
     if: needs.claim.outputs.claimed == 'true' && needs.claim.outputs.mode == 'attempt'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # The model and the repository's own code run here, so the job is
     # read-only: no write token, no persisted credentials.
@@ -245,7 +245,7 @@ jobs:
     name: Test the patch on a clean checkout
     needs: [claim, attempt]
     if: needs.attempt.outputs.has_patch == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -317,7 +317,7 @@ jobs:
     name: Publish or hold
     needs: [claim, attempt, verify]
     if: always() && needs.claim.outputs.claimed == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # Runs no model and no repository code.
     permissions:

@@ -71,7 +71,7 @@ permissions:
 jobs:
   analyse:
     name: Analyse advisory impact
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
       contents: write

@@ -1,0 +1,98 @@
+# Review Escalation Continuum (Runner Upgrades W5, GITHUB-1): sweeps the
+# estate's reviewed repos for the two ways a PR review stalls unnoticed -
+# a SILENT round (the review run completed but no verdict was posted;
+# specimen agent-substrate PR #551, 2026-12-27) and NON-CONVERGENCE (two
+# or more rounds recorded without the score reaching the gate). On either
+# condition the sweep posts an escalation receipt on the PR naming the
+# next seat on the OD-1 Option A ladder, with the round history attached,
+# and applies the review-escalated label. Receipts are idempotent (once
+# per head / once per round count), so a scheduled sweep can run as
+# often as it likes.
+#
+# Receipts are posted with the REVIEW_ESCALATION_TOKEN secret (a
+# fine-grained PAT: Issues write + Pull requests read + Checks read on
+# the swept repos only - the sweep calls no Contents API). A receipt is
+# only credited on later sweeps when it carries the token owner's
+# identity, so every run - live or dry - requires the secret and
+# verifies the token's login against ESCALATION_RECEIPT_AUTHORS before
+# sweeping: the workflow GITHUB_TOKEN is scoped to this repo and cannot
+# even read the others. The checkout is pinned to the default branch,
+# so a dispatch from any other ref still runs main's code and main's
+# allowlist with the PAT.
+name: Review Escalation Continuum
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "JSON array of owner/repo to sweep (empty = sweep-repos.txt)"
+        type: string
+        required: false
+        default: "[]"
+      dry-run:
+        description: "Classify and preview receipts without posting"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-escalation-continuum
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Escalation sweep
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run the escalation sweep
+        env:
+          GH_TOKEN: ${{ secrets.REVIEW_ESCALATION_TOKEN }}
+          ESCALATION_RECEIPT_AUTHORS: ${{ vars.ESCALATION_RECEIPT_AUTHORS || 'SomeRandmGuyy' }}
+          INPUT_REPOS: ${{ inputs.repos }}
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "REVIEW_ESCALATION_TOKEN is required: receipts must post under the token owner's identity to be credited, and the workflow GITHUB_TOKEN cannot read the swept repos (see tools/review-escalation/README.md)." >&2
+            exit 1
+          fi
+          token_login="$(gh api user --jq .login)"
+          authors_norm=",$(printf '%s' "$ESCALATION_RECEIPT_AUTHORS" | tr -d '[:space:]'),"
+          case "$authors_norm" in
+            *",$token_login,"*) ;;
+            *)
+              echo "token login '$token_login' is not a credited receipt author (ESCALATION_RECEIPT_AUTHORS=$ESCALATION_RECEIPT_AUTHORS): receipts it posts would never be credited. Rotate the secret or update the author list." >&2
+              exit 1
+              ;;
+          esac
+          args=()
+          if [ -n "$INPUT_REPOS" ] && [ "$INPUT_REPOS" != "[]" ]; then
+            # Parsed and validated by the engine, never shell-split.
+            args+=(--repos-json "$INPUT_REPOS")
+          else
+            args+=(--repos-file tools/review-escalation/sweep-repos.txt)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          # The dispatch input can narrow the sweep, never widen it past
+          # the estate allowlist in sweep-repos.txt.
+          args+=(--restrict-to-file tools/review-escalation/sweep-repos.txt)
+          python3 tools/review-escalation/escalation.py "${args[@]}"

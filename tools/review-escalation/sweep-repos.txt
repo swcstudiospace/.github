@@ -1,0 +1,11 @@
+# Repos swept by the PR review escalation continuum (W5).
+# One owner/repo per line. Every repo here runs the estate muse-review
+# caller workflow, so every open PR has an "Ultrathink Muse Review"
+# check run and a living verdict comment to classify.
+# Canonical names only: gh api does not follow rename redirects on POST,
+# so a receipt can only be posted under the repo's current name
+# (agent-substrate was renamed to substrate).
+swcstudiospace/substrate
+swcstudiospace/claude-ultrathink
+swcstudiospace/Cosmo
+swcstudiospace/.github

@@ -11,6 +11,6 @@
 # fixtures in CI and evaluates events on the VPS, so a rule that passes here
 # behaves identically there. PyYAML must satisfy pySigma's pyyaml>=6.0.4,<7.
 sigma-cli==4.2.0
-pysigma-backend-sqlite==2.3.0
+pysigma-backend-sqlite==2.4.0
 PyYAML==6.0.5
 yamllint==1.38.0

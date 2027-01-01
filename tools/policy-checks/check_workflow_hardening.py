@@ -58,7 +58,14 @@ EVENT_RE = re.compile(r"github\.event_name\s*(==|!=)\s*'([A-Za-z_]+)'")
 INPUT_RE = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
 DECIMAL_RE = re.compile(r"[0-9]{1,9}")
 SECRET_RE = re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[|\))", re.I)
-FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo)\b", re.I)
+# Token *expansion* in a run script, or a token-named env key with a value: the two
+# scoped shapes a fork-only job must not carry. Bare mentions of the words in
+# prose (echo "GH_TOKEN is required") are not flagged.
+TOKEN_ENV_KEY_RE = re.compile(r"gh_token|github_token", re.I)  # used with fullmatch: exact keys only
+RUN_TOKEN_RE = re.compile(
+    r"\$[{]?(?:GH_TOKEN|GITHUB_TOKEN)\b|\$\{\{\s*(?:secrets\.|github\.token)|\bgh\s+auth\s+token\b"
+    r"|\bprintenv\b|\bdeclare\s+-x\b|\bcompgen\s+-e\b|\bexport\s+-p\b|\$\{!", re.I)
+FETCH_RE = re.compile(r"checkout|\bgit\s+(?:clone|fetch|pull)\b|\bgh\s+(?:pr|repo|auth|api)\b", re.I)
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
 # What a job-level `if:` means for one pull_request* event.
@@ -248,18 +255,38 @@ def _strings(value: Any, seen: set[int]) -> Iterator[str]:
             yield from _strings(item, seen)
 
 
-def is_inert(job: dict[Any, Any]) -> bool:
-    """True when a fork-only job runs no action, reads no secret or token and fetches no code."""
+def is_inert(job: dict[Any, Any], workflow_env: dict[Any, Any] | None = None) -> bool:
+    """True when a fork-only job runs no action, reads no secret or token and fetches no code.
+
+    Token checks are scoped: a token-named env key with a value (job or
+    workflow level - the workflow block reaches fork-only jobs without
+    appearing in the job dict), or a token expansion/command in a `run:`
+    script. Bare mentions of the words in prose stay inert.
+    """
     steps = job.get("steps")
     if "uses" in job or not isinstance(steps, list):
         return False
     if any(not isinstance(step, dict) or "uses" in step for step in steps):
         return False
-    text = "\n".join(_strings(job, set()))
+    env_maps = [job.get("env"), workflow_env or {}]
+    env_maps += [step.get("env") for step in steps if isinstance(step, dict)]
+    for env_map in env_maps:
+        if isinstance(env_map, dict) and any(
+            TOKEN_ENV_KEY_RE.fullmatch(str(key)) and str(value).strip()
+            for key, value in env_map.items()
+        ):
+            return False
+    run_text = "\n".join(
+        str(step["run"]) for step in steps if isinstance(step, dict) and isinstance(step.get("run"), str)
+    )
+    if RUN_TOKEN_RE.search(run_text):
+        return False
+    text = "\n".join(_strings(job, set())) + "\n" + "\n".join(_strings(workflow_env or {}, set()))
     return not SECRET_RE.search(text) and not FETCH_RE.search(text)
 
 
-def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str]) -> list[str]:
+def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str],
+                     workflow_env: dict[Any, Any] | None = None) -> list[str]:
     """Rule 3 for one job of a pull_request*-triggered workflow."""
     condition = job.get("if")
     verdicts = {classify(condition, event) for event in pr_events} if isinstance(condition, str) else {OPEN}
@@ -267,7 +294,7 @@ def check_fork_guard(job_id: Any, job: dict[Any, Any], pr_events: list[str]) -> 
         return [f"job '{job_id}' in a pull_request-triggered workflow "
                 f"carries no same-repo fork guard in its if: "
                 f"('{FORK_GUARD}')"]
-    if FORK in verdicts and not is_inert(job):
+    if FORK in verdicts and not is_inert(job, workflow_env):
         return [f"job '{job_id}' runs for fork PRs but uses an action, a secret, a token or a checkout; "
                 f"it needs the same-repo fork guard ('{FORK_GUARD}')"]
     return []
@@ -329,7 +356,7 @@ def check_file(path: Path) -> list[str]:
         # F-2: the guard must be a job-level if:. A caller job is exempt
         # only while it passes no secrets.
         if pr_events and (not is_caller or "secrets" in job):
-            violations += check_fork_guard(job_id, job, pr_events)
+            violations += check_fork_guard(job_id, job, pr_events, workflow.get("env"))
     return violations
 
 
