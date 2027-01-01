@@ -71,10 +71,12 @@ a non-match, not an error. Field names are case-insensitive (SQLite): `Image`
 and `image` are one column across events, but one event carrying both is
 refused. Fixtures, baselines and rules are capped at 16 MiB each, a batch at
 1000 distinct fields, and a fixture or baseline that is a symlink leaving the
-corpus is refused. The evaluator's events file has no size cap: it is streamed
-and matched in batches of 5000 lines (or 16 MiB), and a single line over 16 MiB,
-not valid UTF-8 or nested too deeply is named as an error while the other events
-are evaluated.
+corpus is refused. The evaluator's events file is streamed and matched in
+batches of 5000 lines (or 16 MiB). A single line over 16 MiB, not valid UTF-8 or
+nested too deeply is an error (the first 100 are named, all are counted) while
+the other events are evaluated. One run reads at most the first 256 MiB of the
+file as it was when the run started: a larger inbox gets that part evaluated, is
+named as an error and exits 1 until it is rotated.
 
 ## Dependencies
 

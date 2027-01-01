@@ -624,9 +624,81 @@ class EvaluateTests(PipelineCase):
 
     def test_line_cap_does_not_count_the_newline(self):
         self.events.write_bytes(b"12345678\n123456789\n12345678")
-        with mock.patch.object(P, "MAX_FILE_BYTES", 8):
-            lines = list(P._event_lines(self.events))
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8), self.events.open("rb") as handle:
+            lines = list(P._event_lines(handle, self.events.stat().st_size))
         self.assertEqual(lines, [(1, b"12345678\n"), (2, None), (3, b"12345678")])
+
+    def test_events_past_the_run_limit_are_a_named_error(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        lines = [json.dumps({"hit": True, "n": n}) + "\n" for n in range(10, 20)]
+        self.events.write_text("".join(lines))
+        # The limit falls inside the third line: that one is read whole, the rest are not.
+        with mock.patch.object(P, "MAX_EVENTS_BYTES", 2 * len(lines[0]) + 1):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("byte limit of one run", out)
+        self.assertIn("events=3", out)
+        self.assertIn("verdicts_written=3 errors=1", out)
+        numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
+        self.assertEqual(numbers, [10, 11, 12])
+
+    def test_events_appended_during_the_run_wait_for_the_next_one(self):
+        self.events.write_bytes(b"1\n2\n")
+        with self.events.open("rb") as handle:
+            lines = P._event_lines(handle, self.events.stat().st_size)
+            self.assertEqual(next(lines), (1, b"1\n"))
+            with self.events.open("ab") as producer:
+                producer.write(b"3\n" * 100_000)
+            self.assertEqual(list(lines), [(2, b"2\n")])
+
+    def test_oversized_line_is_not_read_past_the_limit(self):
+        self.events.write_bytes(b"x" * 1000)
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8), self.events.open("rb") as handle:
+            self.assertEqual(list(P._event_lines(handle, 20)), [(1, None)])
+            self.assertLess(handle.tell(), 40)
+
+    def test_bad_lines_are_named_up_to_a_limit_and_all_counted(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text("{\n" * 10 + '{"hit": true}\n')
+        with mock.patch.object(P, "MAX_NAMED_BAD_LINES", 3):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("malformed JSON"), 3)
+        self.assertEqual(out.count("further bad lines"), 1)
+        self.assertIn("verdicts_written=1 errors=10", out)
+
+    def test_unreadable_events_file_leaves_the_verdicts_untouched(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text('{"hit": true}\n')
+        self.verdicts.write_text('{"torn')
+        real_open = Path.open
+
+        def refuse(path, *args, **kwargs):
+            if path == self.events:
+                raise PermissionError("denied")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", refuse):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 2)
+        self.assertIn("events.jsonl: cannot read: denied", out)
+        self.assertEqual(self.verdicts.read_text(), '{"torn')
+
+    def test_each_cause_of_a_failing_rule_is_named_once(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text('{"hit": true}\n' * 4)
+        causes = [ValueError("one"), ValueError("one"), ValueError("two"), set()]
+        with mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 1), \
+                mock.patch.object(P, "matched_indices", side_effect=causes):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("cannot evaluate: ValueError: one"), 1)
+        self.assertEqual(out.count("cannot evaluate: ValueError: two"), 1)
+        self.assertIn("errors=1", out)
 
     def test_too_deeply_nested_line_does_not_stop_the_run(self):
         bound = self.rule("bound")

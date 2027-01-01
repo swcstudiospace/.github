@@ -686,14 +686,41 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         self.assert_outage("claude", muse_usage_output_file=str(FIX / "muse-usage-exhausted.txt"),
                            claude_probe_output_file=self.TRAP)
 
+    def test_no_reported_exit_code_lets_spawn_text_advance(self):
+        for code in ("", "0", "1", "127"):
+            with self.subTest(code=code):
+                self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code=code)
+
+    def test_capture_without_exit_code_keeps_classifying_by_its_text(self):
+        """Callers written before the exit code inputs existed see no change."""
+        exhausted = {"muse_usage_output_file": str(FIX / "muse-usage-exhausted.txt"),
+                     "claude_probe_output_file": str(FIX / "claude-usage-exhausted.txt")}
+        p, d = run_select(composite_env(**exhausted, deepseek_probe_output_file=str(FIX / "muse-ok.txt")))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d["provider"], "deepseek")
+
     def test_exit_code_input_reaches_the_classifier(self):
-        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="127")
+        """Unmatched text is a pass at 0 and a failed call otherwise."""
+        capture = {"muse_usage_output_file": str(FIX / "muse-unknown.txt"), "backoff_seconds": "0"}
+        p, d = run_select(composite_env(**capture))
+        self.assertEqual((p.returncode, d["provider"]), (0, "muse"), p.stderr)
+        p, d = run_select(composite_env(**capture, muse_probe_exit_code="1"))
+        self.assertEqual((p.returncode, d["reason"]), (2, "failed-malformed-output"), p.stderr)
 
     def test_missing_capture_file_is_not_a_success(self):
         self.assert_outage("muse", muse_usage_output_file=str(FIX / "does-not-exist.txt"))
 
     def test_non_integer_exit_code_is_a_failed_call(self):
-        self.assert_outage("muse", muse_usage_output_file=self.TRAP, muse_probe_exit_code="1.0")
+        p, d = run_select(composite_env(muse_usage_output_file=str(FIX / "muse-unknown.txt"),
+                                        muse_probe_exit_code="1.0", backoff_seconds="0"))
+        self.assertEqual((p.returncode, d["reason"]), (2, "failed-malformed-output"), p.stderr)
+
+    def test_exit_codes_come_only_from_the_declared_inputs(self):
+        """Step env set from an input beats job env and $GITHUB_ENV, empty or not."""
+        text = (ACTION / "action.yml").read_text()
+        for provider in ("muse", "claude", "deepseek", "qwen", "openrouter"):
+            name = f"{provider}_probe_exit_code"
+            self.assertIn(f"        {name.upper()}: ${{{{ inputs.{name} }}}}\n", text)
 
     def test_unreadable_capture_file_is_not_a_success(self):
         self.assert_outage("muse", muse_usage_output_file=str(FIX))  # a directory

@@ -54,6 +54,7 @@ import functools
 import hashlib
 import io
 import json
+import os
 import re
 import re._parser as _re_parser
 import sqlite3
@@ -61,7 +62,7 @@ import sys
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import yaml
 
@@ -76,8 +77,14 @@ PRODUCT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_COLUMNS = 1000
 # `evaluate` reads the events file as a stream and matches this many lines (or
-# MAX_FILE_BYTES of them) at a time, so the inbox size never stops detection.
+# MAX_FILE_BYTES of them) at a time, so memory stays bounded per batch.
 EVALUATE_BATCH_EVENTS = 5000
+# ... and reads at most this much of it in one run. Whoever can write to the
+# inbox could otherwise grow it until the run dies of CPU, memory or disk. An
+# inbox over the limit still has its first part evaluated, and the run fails.
+MAX_EVENTS_BYTES = 256 * 1024 * 1024
+# Bad event lines named one by one; the rest are only counted in `errors=`.
+MAX_NAMED_BAD_LINES = 100
 # Reserved column that carries the event's position in the batch. Matching by
 # position (not SQLite's rowid) means an event field can never shadow it.
 INDEX_COLUMN = "__event_index__"
@@ -955,20 +962,22 @@ def seen_verdict_keys(verdicts_path: Path) -> tuple[set[str], int]:
     return seen, unreadable
 
 
-def _event_lines(path: Path):
-    """(line number, bytes) of each non-blank line, split on LF only. A line over
-    MAX_FILE_BYTES is skipped without being buffered and yielded as None."""
-    with path.open("rb") as handle:
-        lineno = 0
-        while line := handle.readline(MAX_FILE_BYTES + 1):
-            lineno += 1
-            # The cap is on the line itself: its LF does not count.
-            if len(line) > MAX_FILE_BYTES and not line.endswith(b"\n"):
-                while line and not line.endswith(b"\n"):
-                    line = handle.readline(MAX_FILE_BYTES)
-                yield lineno, None
-            elif line.strip():
-                yield lineno, line
+def _event_lines(handle: BinaryIO, limit: int):
+    """(line number, bytes) of each non-blank line that starts before byte `limit`,
+    split on LF only. A line over MAX_FILE_BYTES is skipped without being buffered
+    and yielded as None."""
+    lineno = offset = 0
+    while offset < limit and (line := handle.readline(MAX_FILE_BYTES + 1)):
+        lineno += 1
+        offset += len(line)
+        # The cap is on the line itself: its LF does not count.
+        if len(line) > MAX_FILE_BYTES and not line.endswith(b"\n"):
+            while offset < limit and line and not line.endswith(b"\n"):
+                line = handle.readline(MAX_FILE_BYTES)
+                offset += len(line)
+            yield lineno, None
+        elif line.strip():
+            yield lineno, line
 
 
 def _parse_event(line: bytes | None) -> Any:
@@ -990,14 +999,22 @@ def _parse_event(line: bytes | None) -> Any:
     return parsed
 
 
-def _event_batches(events_path: Path, tally: dict[str, int]):
-    """Evaluable events in bounded batches; counts lines and names bad ones in
+def _event_batches(handle: BinaryIO, limit: int, tally: dict[str, int]):
+    """Evaluable events in bounded batches; names bad lines and counts both in
     `tally`. Always yields at least one batch, so every bound rule is converted
     even when there is nothing to match."""
+
+    def bad_line(lineno: int, why: str):
+        tally["errors"] += 1
+        if tally["errors"] <= MAX_NAMED_BAD_LINES:
+            print(f"::error::{handle.name}:{lineno}: {why}")
+        elif tally["errors"] == MAX_NAMED_BAD_LINES + 1:
+            print(f"::error::{handle.name}: further bad lines are counted in errors= but not named")
+
     batch: list[Any] = []
     size = 0
     yielded = False
-    for lineno, line in _event_lines(events_path):
+    for lineno, line in _event_lines(handle, limit):
         tally["events"] += 1
         try:
             batch.append(_parse_event(line))
@@ -1005,12 +1022,10 @@ def _event_batches(events_path: Path, tally: dict[str, int]):
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback
             # mid-stream (review finding, PR #16).
-            print(f"::error::{events_path}:{lineno}: malformed JSON: {exc}")
-            tally["errors"] += 1
+            bad_line(lineno, f"malformed JSON: {exc}")
             continue
         except (ValueError, TypeError, RecursionError) as exc:  # RecursionError: nested too deeply
-            print(f"::error::{events_path}:{lineno}: invalid event: {exc}")
-            tally["errors"] += 1
+            bad_line(lineno, f"invalid event: {exc}")
             continue
         size += len(line or b"")
         if len(batch) >= EVALUATE_BATCH_EVENTS or size >= MAX_FILE_BYTES:
@@ -1100,13 +1115,25 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
     seen, unreadable = seen_verdict_keys(verdicts_path)
     if unreadable:
         print(f"::warning::{verdicts_path}: {unreadable} unreadable line(s) cannot be used for dedup")
-    failed_rules: set[str] = set()
+    failed_rules: dict[str, set[str]] = {}
+    try:
+        # Opened before the verdicts file: an unreadable inbox must leave it untouched.
+        events_file = events_path.open("rb")
+    except OSError as exc:
+        print(f"::error::{events_path}: cannot read: {exc}")
+        return 2
     torn = _ends_mid_line(verdicts_path)
-    with verdicts_path.open("a") as out:
+    with events_file, verdicts_path.open("a") as out:
+        # Sized once, so a producer that keeps appending cannot keep the run alive.
+        size = os.fstat(events_file.fileno()).st_size
+        if size > MAX_EVENTS_BYTES:
+            print(f"::error::{events_path}: {size} bytes is over the {MAX_EVENTS_BYTES} byte limit of one run; "
+                  "the events after it are not evaluated. Rotate the inbox.")
+            errors += 1
         if torn:
             # A killed run left a partial verdict: close that line so the next one is not glued onto it.
             out.write("\n")
-        for events in _event_batches(events_path, tally):
+        for events in _event_batches(events_file, min(size, MAX_EVENTS_BYTES), tally):
             for rule in rules:
                 rule_id = str(rule["data"]["id"])
                 entry = bound[rule_id]
@@ -1116,9 +1143,12 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
                     # Fail closed: a rule that cannot evaluate must not read as
                     # "no detections". The other rules (and later batches) still
                     # run and write their verdicts; the exit code carries the failure.
-                    if rule_id not in failed_rules:
-                        failed_rules.add(rule_id)
-                        print(f"::error::{rule['path']}: cannot evaluate: {type(exc).__name__}: {exc}")
+                    # A cause is printed once per rule, not once per batch.
+                    cause = f"{type(exc).__name__}: {exc}"
+                    causes = failed_rules.setdefault(rule_id, set())
+                    if cause not in causes:
+                        causes.add(cause)
+                        print(f"::error::{rule['path']}: cannot evaluate: {cause}")
                     continue
                 for index in sorted(hits):
                     event = events[index]

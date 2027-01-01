@@ -113,7 +113,7 @@ def probe(provider, cfg):
         except OSError:  # missing or unreadable: nothing captured is never a success
             text, exit_code = "", 1
         else:
-            exit_code = _file_exit(cfg, provider, http)
+            exit_code = _file_exit(cfg, provider)
         return classify(provider, text, exit_code=exit_code, http_status=http)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
@@ -135,21 +135,21 @@ def probe(provider, cfg):
             "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
 
 
-def _file_exit(cfg, provider, http):
-    """Exit code of the call behind an injected probe file.
+def _file_exit(cfg, provider):
+    """Exit code of the call behind an injected probe file; 0 when none is given.
 
-    Without one, a captured provider invocation counts as failed, so a local
-    launch failure is never read as a provider response. A 2xx status proves
-    success, and the `muse usage` preflight keeps 0 (its normal output matches
-    no pattern).
+    The code can only make the result stricter. 0 is the same as giving none,
+    and classify() never reads launch-failure text as exhaustion on a 0, so a
+    wrong or forged 0 gains nothing. A non-zero code never adds an exhaustion
+    signal: unmatched text and launch failures then fail loudly.
     """
     raw = cfg.get(f"{provider}_probe_exit_code", "")
-    if raw not in ("", None):
-        try:
-            return int(raw)
-        except ValueError:  # not an exit code, so no evidence of success
-            return 1
-    return 0 if provider == "muse" or (http is not None and 200 <= http < 300) else 1
+    if raw in ("", None):
+        return 0
+    try:
+        return int(raw)
+    except ValueError:  # not an exit code, so no evidence of success
+        return 1
 
 
 def check_admin(cfg):

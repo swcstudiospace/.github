@@ -72,7 +72,7 @@ inputs:
     required: false
     default: ""
   muse_probe_exit_code:
-    description: "Exit code of the `muse usage` call captured in muse_usage_output_file. Empty means 0 (the preflight succeeded); pass the real code when it failed."
+    description: "Exit code of the `muse usage` call captured in muse_usage_output_file. Empty means 0. A non-zero code only makes the result stricter: it never makes the hierarchy advance."
     required: false
     default: ""
   claude_probe_output_file:
@@ -80,7 +80,7 @@ inputs:
     required: false
     default: ""
   claude_probe_exit_code:
-    description: "Exit code of the Claude call captured in claude_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
+    description: "Exit code of the Claude call captured in claude_probe_output_file. Empty means 0. A non-zero code only makes the result stricter: it never makes the hierarchy advance."
     required: false
     default: ""
   claude_http_status:
@@ -92,7 +92,7 @@ inputs:
     required: false
     default: ""
   deepseek_probe_exit_code:
-    description: "Exit code of the DeepSeek call captured in deepseek_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
+    description: "Exit code of the DeepSeek call captured in deepseek_probe_output_file. Empty means 0. A non-zero code only makes the result stricter: it never makes the hierarchy advance."
     required: false
     default: ""
   deepseek_http_status:
@@ -104,7 +104,7 @@ inputs:
     required: false
     default: ""
   qwen_probe_exit_code:
-    description: "Exit code of the Qwen call captured in qwen_probe_output_file. Empty counts as a failed call (non-zero)."
+    description: "Exit code of the Qwen call captured in qwen_probe_output_file. Empty means 0. A non-zero code only makes the result stricter: it never makes the hierarchy advance."
     required: false
     default: ""
   openrouter_probe_output_file:
@@ -112,7 +112,7 @@ inputs:
     required: false
     default: ""
   openrouter_probe_exit_code:
-    description: "Exit code of the OpenRouter call captured in openrouter_probe_output_file. Empty counts as a failed call (non-zero) unless a 2xx HTTP status is supplied."
+    description: "Exit code of the OpenRouter call captured in openrouter_probe_output_file. Empty means 0. A non-zero code only makes the result stricter: it never makes the hierarchy advance."
     required: false
     default: ""
   openrouter_http_status:
@@ -179,7 +179,9 @@ runs:
         # Keys select_provider.py reads that have no input. Pinned here because
         # step env wins over job-level env: and over $GITHUB_ENV written by an
         # earlier step, so neither can inject a probe command or a forged HTTP
-        # status into the selection.
+        # status into the selection. The probe exit codes come from this step's
+        # `with:` alone, which wins the same way, and can only make the result
+        # stricter (see _file_exit).
         MUSE_USAGE_COMMAND: "muse usage"
         MUSE_HTTP_STATUS: ""
         QWEN_HTTP_STATUS: ""

@@ -128,12 +128,14 @@ ignored — remove it), `provider_order`, `backoff_seconds`,
 `openrouter_probe_output_file`, `openrouter_http_status`, and one
 `<provider>_probe_exit_code` per provider.
 
-Pass the captured call's exit code with every probe output file. Without it, a
-Claude, DeepSeek, Qwen or OpenRouter capture counts as a failed call (unless a
-2xx HTTP status is supplied): spawn errors classify `provider-outage` and
-unmatched text `malformed-output`. A `muse usage` capture without an exit code
-counts as a successful preflight. A missing or unreadable output file, or an
-exit code that is not an integer, is a failed call.
+Pass the captured call's exit code with every probe output file. Without it the
+code is taken as 0, and text that matches no failure pattern classifies `ok`. A
+non-zero code only makes the result stricter: launch errors classify
+`provider-outage` and unmatched text `malformed-output`. No exit code makes a
+launch error count as exhaustion: quota wording beside one (for example "failed
+to spawn") is `provider-outage` even with code 0. A missing or unreadable output
+file, or an exit code that is not an integer, is a failed call.
+
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order
