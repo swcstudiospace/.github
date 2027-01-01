@@ -49,6 +49,12 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+    outputs:
+      # The publish job downloads by these ids, not by name: an artifact that
+      # the model step deletes and uploads again under the same name has a new
+      # id, so it cannot stand in for what was handed over here.
+      record_id: ${{ steps.record.outputs.artifact-id }}
+      answer_id: ${{ steps.answer.outputs.artifact-id }}
     steps:
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,6 +100,7 @@ jobs:
           PY
 
       - name: Hand the PR record to the publish job
+        id: record
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: adr-drafter-record-${{ inputs.pr-number }}
@@ -135,6 +142,7 @@ jobs:
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
 
       - name: Hand the model's answer to the publish job
+        id: answer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: adr-drafter-answer-${{ inputs.pr-number }}
@@ -166,13 +174,13 @@ jobs:
       - name: Download the PR record
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: adr-drafter-record-${{ inputs.pr-number }}
+          artifact-ids: ${{ needs.draft.outputs.record_id }}
           path: ${{ runner.temp }}/record
 
       - name: Download the model's answer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: adr-drafter-answer-${{ inputs.pr-number }}
+          artifact-ids: ${{ needs.draft.outputs.answer_id }}
           path: ${{ runner.temp }}/answer
 
       - name: Stage the handed-over files

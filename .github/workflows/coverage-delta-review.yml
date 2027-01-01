@@ -26,6 +26,11 @@
 #   - The delta table is deterministic; Muse cannot edit its numbers.
 #   - The model runs in a read-only job; only the publish job, where no
 #     model runs, holds a write token.
+#   - Drafted tests are unreviewed code. They reach a branch and a pull
+#     request only, pushed with github.token: GitHub does not let such
+#     events start workflows on their own, so no CI runs the drafted code
+#     until a person acts on the pull request. Do not swap in a PAT or app
+#     token here.
 name: Coverage Delta Review (reusable)
 
 on:
@@ -78,7 +83,15 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     permissions:
+      # Collection reads the checkout with git only, and no step here calls the
+      # GitHub API.
       contents: read
+    outputs:
+      # The publish job downloads by these ids, not by name: an artifact that
+      # the model step deletes and uploads again under the same name has a new
+      # id, so it cannot stand in for what was handed over here.
+      record_id: ${{ steps.record.outputs.artifact-id }}
+      answer_id: ${{ steps.answer.outputs.artifact-id }}
     steps:
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,6 +164,7 @@ jobs:
           PY
 
       - name: Hand the delta to the publish job
+        id: record
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-delta-record-${{ inputs.pr-number }}
@@ -197,6 +211,7 @@ jobs:
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
 
       - name: Hand the model's answer to the publish job
+        id: answer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-delta-answer-${{ inputs.pr-number }}
@@ -223,13 +238,13 @@ jobs:
       - name: Download the delta
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: coverage-delta-record-${{ inputs.pr-number }}
+          artifact-ids: ${{ needs.draft.outputs.record_id }}
           path: ${{ runner.temp }}/record
 
       - name: Download the model's answer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: coverage-delta-answer-${{ inputs.pr-number }}
+          artifact-ids: ${{ needs.draft.outputs.answer_id }}
           path: ${{ runner.temp }}/answer
 
       - name: Stage the handed-over files
@@ -335,11 +350,23 @@ jobs:
             while IFS= read -r f || [ -n "$f" ]; do git add -- "$f"; done < written.txt
             git commit -m "test: drafted coverage tests for PR ${PR_NUMBER}"
             git push --force-with-lease origin "$branch"
-            existing="$(gh pr list --head "$branch" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')"
+            own_pr() {
+              gh pr list --head "$branch" --json number,isCrossRepository \
+                --jq '[.[] | select(.isCrossRepository | not)][0].number // empty'
+            }
+            existing="$(own_pr)"
             if [ -z "$existing" ]; then
-              gh pr create --head "$branch" \
+              if ! gh pr create --head "$branch" \
                 --title "Drafted tests for coverage gaps in #${PR_NUMBER}" \
-                --body "Tests drafted by coverage-delta-review for material gaps. New files only; skipped existing paths are listed in the workflow artifact."
+                --body "Tests drafted by coverage-delta-review for material gaps. New files only; skipped existing paths are listed in the workflow artifact."; then
+                # A concurrent run may have opened it after the check above.
+                # Any other failure still fails the job.
+                existing="$(own_pr)"
+                if [ -z "$existing" ]; then
+                  echo "::error::could not open a pull request for $branch"
+                  exit 1
+                fi
+              fi
             fi
           fi
 

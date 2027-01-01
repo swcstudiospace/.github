@@ -93,6 +93,12 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      # The publish job downloads by these ids, not by name: an artifact that
+      # the model step deletes and uploads again under the same name has a new
+      # id, so it cannot stand in for what was handed over here.
+      record_id: ${{ steps.record.outputs.artifact-id }}
+      answer_id: ${{ steps.answer.outputs.artifact-id }}
     steps:
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,7 +127,7 @@ jobs:
           if [ -n "$TEST_REPORT_ARTIFACT" ]; then
             since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
             gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${TEST_REPORT_ARTIFACT}&per_page=100" \
-              --jq ".artifacts[] | select(.expired == false and .created_at >= \"${since}\" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .id" > artifact-ids.txt
+              --jq ".artifacts[] | select(.expired == false and .created_at >= \"${since}\" and .workflow_run.head_repository_id != null and .workflow_run.head_repository_id == .workflow_run.repository_id) | .id" > artifact-ids.txt
             while IFS= read -r aid; do
               [ -n "$aid" ] || continue
               gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${aid}/zip" > "reports/${aid}.zip" || true
@@ -202,7 +208,7 @@ jobs:
           set -euo pipefail
           since="$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?created=>=${since}&per_page=100" \
-            --jq '.workflow_runs[] | {workflow: .name, head: .head_sha, conclusion: .conclusion}' \
+            --jq '.workflow_runs[] | {workflow: .name, head: .head_sha, conclusion: .conclusion} | tojson' \
             > runs.jsonl
           python3 - <<'PY'
           import collections, json
@@ -226,6 +232,7 @@ jobs:
         # Also after a later collection step fails: the expiry data is already
         # written, and the publish job surfaces it.
         if: ${{ !cancelled() }}
+        id: record
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flaky-test-quarantine-record
@@ -266,6 +273,7 @@ jobs:
           muse exec --model "$MODEL" "$(cat prompt.txt)" > verdict-raw.txt
 
       - name: Hand the model's answer to the publish job
+        id: answer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flaky-test-quarantine-answer
@@ -292,10 +300,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
+      # An empty id would make the download action fetch every artifact.
+      - name: Require the statistics
+        if: needs.draft.outputs.record_id == ''
+        run: |
+          echo "::error::the draft job handed over no flake statistics"
+          exit 1
+
       - name: Download the statistics
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: flaky-test-quarantine-record
+          artifact-ids: ${{ needs.draft.outputs.record_id }}
           path: ${{ runner.temp }}/record
 
       - name: Surface expired quarantines
@@ -326,10 +341,16 @@ jobs:
             fi
           fi
 
+      - name: Require the model's answer
+        if: needs.draft.outputs.answer_id == ''
+        run: |
+          echo "::error::the draft job handed over no model answer"
+          exit 1
+
       - name: Download the model's answer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: flaky-test-quarantine-answer
+          artifact-ids: ${{ needs.draft.outputs.answer_id }}
           path: ${{ runner.temp }}/answer
 
       - name: Validate verdict
@@ -443,10 +464,22 @@ jobs:
             while IFS= read -r f || [ -n "$f" ]; do [ -n "$f" ] && git add -- "$f"; done < stage-paths.txt
             git commit -m "chore: quarantine flaky tests"
             git push --force-with-lease origin "$branch"
-            existing="$(gh pr list --head "$branch" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')"
+            own_pr() {
+              gh pr list --head "$branch" --json number,isCrossRepository \
+                --jq '[.[] | select(.isCrossRepository | not)][0].number // empty'
+            }
+            existing="$(own_pr)"
             if [ -z "$existing" ]; then
-              gh pr create --head "$branch" --title "Quarantine flaky tests" \
-                --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry."
+              if ! gh pr create --head "$branch" --title "Quarantine flaky tests" \
+                --body "Updates .github/muse-quarantine.json from flake statistics. Each entry has a tracking issue and an expiry."; then
+                # A concurrent run may have opened it after the check above.
+                # Any other failure still fails the job.
+                existing="$(own_pr)"
+                if [ -z "$existing" ]; then
+                  echo "::error::could not open a pull request for $branch"
+                  exit 1
+                fi
+              fi
             fi
           fi
 
