@@ -75,7 +75,7 @@ permissions:
 jobs:
   evaluate:
     name: Policy-as-Code evaluation (read-only)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -319,7 +319,7 @@ jobs:
     needs: evaluate
     # Runs even when evaluation failed: a skipped required check would pass.
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read

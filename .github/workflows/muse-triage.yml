@@ -58,7 +58,7 @@ permissions:
 jobs:
   draft:
     name: Muse triage draft (read-only)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -150,7 +150,7 @@ jobs:
   triage:
     name: Muse triage
     needs: draft
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read

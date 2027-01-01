@@ -1,0 +1,10 @@
+[
+ {
+  "user": {
+   "login": "muse-code-review[bot]"
+  },
+  "body": "<!-- muse:kb-pack:v1 -->\n<!-- muse:kb-pack-header:v1 {\"repo\":\"swcstudiospace/substrate\",\"pr\":551,\"head_sha\":\"faad88a3c80e6992b219b167debba3f9e3ffabe6\",\"as_of\":\"2026-12-27T08:58:14.994Z\",\"corpus_manifest\":58,\"repo_docs\":29,\"coverage\":[{\"part [body truncated in fixture]",
+  "created_at": "2026-12-27T08:58:15Z",
+  "updated_at": "2026-12-27T08:58:15Z"
+ }
+]

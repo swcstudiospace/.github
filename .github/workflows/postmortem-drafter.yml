@@ -38,7 +38,7 @@ permissions:
 jobs:
   draft:
     name: Draft postmortem text (read-only)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 35
     permissions:
       contents: read
@@ -164,7 +164,7 @@ jobs:
   draft-postmortem:
     name: Draft postmortem from incident issue
     needs: draft
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: write
