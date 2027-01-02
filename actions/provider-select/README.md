@@ -125,7 +125,29 @@ Inputs: `force_provider`, `actor`, `actor_permission` (deprecated,
 ignored — remove it), `provider_order`, `backoff_seconds`,
 `selection_file`, `muse_model`, `qwen_model`, `openrouter_model`,
 `muse_usage_output_file`, `qwen_probe_output_file`,
-`openrouter_probe_output_file`, `openrouter_http_status`.
+`openrouter_probe_output_file`, `openrouter_http_status`, and one
+`<provider>_probe_exit_code` per provider.
+
+Pass the captured call's exit code with every probe output file. Without it the
+code is taken as 0, and text that matches no failure pattern classifies `ok`. A
+non-zero code only makes the result stricter: launch errors classify
+`provider-outage` and unmatched text `malformed-output`. No exit code makes a
+launch error count as exhaustion: quota wording beside one (for example "failed
+to spawn") is `provider-outage` even with code 0. A missing or unreadable output
+file, or an exit code or HTTP status that is not an integer, is a failed call.
+
+### Trust boundary
+
+The `with:` inputs are the calling workflow's own statements about calls it
+made, and the action believes them: a caller that writes the capture file can
+already make it say anything. Never fill a probe input from untrusted event data
+(an issue or pull request title, a dispatch input from someone you do not trust).
+What the action defends against is everything that is not a `with:` input: every probe
+and selection setting it reads is set in the step's own `env:`, which wins over job-level
+`env:` and over `$GITHUB_ENV` written by an earlier step. And no input can claim
+success: an exit code of 0 and a 2xx status each classify exactly as if they had
+not been given, so a captured failure still classifies by its text.
+
 Outputs: `provider`, `model`, `reason`, `provider_order`, `selection_file`, `override_used`.
 
 ## Provider order

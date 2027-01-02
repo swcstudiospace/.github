@@ -46,9 +46,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from classify import classify
+from classify import PROVIDERS, classify
 
-DEFAULT_ORDER = "muse,claude,deepseek,qwen,openrouter"
+DEFAULT_ORDER = ",".join(PROVIDERS)
 DEFAULT_MODELS = {"muse": "muse-ember-1.1", "claude": "claude-haiku-5-5",
                   "deepseek": "deepseek-v4-flash-vision-exp", "qwen": "qwen4-max",
                   "openrouter": "meta/muse-ember-1.1:free"}
@@ -104,12 +104,19 @@ def probe(provider, cfg):
     http_key = {"muse": "muse_http_status", "claude": "claude_http_status",
                 "deepseek": "deepseek_http_status", "qwen": "qwen_http_status",
                 "openrouter": "openrouter_http_status"}[provider]
-    http = cfg.get(http_key) or None
-    http = int(http) if http else None
+    try:
+        http = _caller_int(cfg, http_key)
+    except ValueError as exc:  # a status that is not a number proves nothing
+        return classify(provider, str(exc), 1)
     path = cfg.get(file_key)
     if path:
-        text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else ""
-        return classify(provider, text, exit_code=_file_exit(cfg, provider, text), http_status=http)
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:  # missing or unreadable: nothing captured is never a success
+            text, exit_code = "", 1
+        else:
+            exit_code = _file_exit(cfg, provider)
+        return classify(provider, text, exit_code=exit_code, http_status=http)
     if provider == "muse":
         exe = cfg.get("muse_usage_command", "muse usage")
         try:
@@ -130,11 +137,29 @@ def probe(provider, cfg):
             "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
 
 
-def _file_exit(cfg, provider, text):
-    raw = cfg.get(f"{provider}_probe_exit_code", "")
-    if raw not in ("", None):
+def _caller_int(cfg, key):
+    """A caller-supplied number: None when not given, ValueError when it is not one."""
+    raw = cfg.get(key)
+    if raw in ("", None):
+        return None
+    try:
         return int(raw)
-    return 0
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} is not an integer") from None
+
+
+def _file_exit(cfg, provider):
+    """Exit code of the call behind an injected probe file; 0 when none is given.
+
+    The code can only make the result stricter. 0 is the same as giving none,
+    and classify() never reads launch-failure text as exhaustion on a 0, so a
+    wrong or forged 0 gains nothing. A non-zero code never adds an exhaustion
+    signal: unmatched text and launch failures then fail loudly.
+    """
+    try:
+        return _caller_int(cfg, f"{provider}_probe_exit_code") or 0
+    except ValueError:  # not an exit code, so no evidence of success
+        return 1
 
 
 def check_admin(cfg):

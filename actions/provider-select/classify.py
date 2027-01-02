@@ -13,7 +13,7 @@ Classifies one provider probe / invocation result into exactly one of:
 Spawn failures (E2BIG, ENOENT, EACCES, exit 126/127 launch failures)
 classify as provider-outage -- a local launch failure is not a provider
 response and must never be read as usage-exhaustion, even if its text
-contains quota wording. Ordering: an explicit HTTP status is checked
+contains quota wording (and even if the reported exit code is 0). Ordering: an explicit HTTP status is checked
 first (F-8/F-12) because it proves a provider responded; spawn failures
 never carry one. The spawn family is checked before all text patterns.
 
@@ -29,6 +29,8 @@ import argparse
 import json
 import re
 import sys
+
+PROVIDERS = ("muse", "claude", "deepseek", "qwen", "openrouter")
 
 CLASSES = ["usage-exhausted", "auth-invalid", "subscription-inactive",
            "provider-outage", "malformed-output"]
@@ -83,6 +85,14 @@ SPAWN_PATTERNS = [
 ]
 
 
+def spawn_wording(low):
+    """Return the spawn-failure kind whose wording the text contains, else None."""
+    for kind, pats in SPAWN_PATTERNS:
+        if any(re.search(pat, low) for pat in pats):
+            return kind
+    return None
+
+
 def spawn_failure(low, exit_code):
     """Return the spawn-failure kind for local launch failures, else None."""
     # A successful launch (exit 0) is a provider response, never a spawn
@@ -92,10 +102,8 @@ def spawn_failure(low, exit_code):
     # exit 1, or the shell's 126/127.
     if exit_code == 0:
         return None
-    for kind, pats in SPAWN_PATTERNS:
-        for pat in pats:
-            if re.search(pat, low):
-                return kind
+    if (kind := spawn_wording(low)) is not None:
+        return kind
     # Shell-level launch failures: 126 = found but not executable,
     # 127 = not found / spawn throw surfaced by the runner (Bun.spawnSync
     # E2BIG/ENOENT land here with the OS error text, handled above; a bare
@@ -142,6 +150,11 @@ def classify(provider, text, exit_code=0, http_status=None):
     for cls, pats in PATTERNS:
         for pat in pats:
             if re.search(pat, low):
+                # Only usage exhaustion advances the hierarchy, so it needs
+                # text that is unambiguous whatever exit code was reported: a
+                # capture whose real code is missing or wrong arrives as 0.
+                if cls == "usage-exhausted" and (kind := spawn_wording(low)) is not None:
+                    return result(provider, "provider-outage", f"spawn-failure:{kind}", text)
                 return result(provider, cls, pat, text)
     if exit_code == 0:
         # A successful probe with unmatched, non-empty output: for a usage
@@ -163,7 +176,7 @@ def result(provider, cls, matched, text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--provider", required=True, choices=["muse", "qwen", "openrouter"])
+    ap.add_argument("--provider", required=True, choices=PROVIDERS)
     ap.add_argument("--exit-code", type=int, default=0)
     ap.add_argument("--http-status", type=int, default=None)
     ap.add_argument("--output-file", default=None)

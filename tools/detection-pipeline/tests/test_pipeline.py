@@ -601,10 +601,156 @@ class EvaluateTests(PipelineCase):
     def test_non_utf8_events_file_is_a_named_data_error(self):
         bound = self.rule("bound")
         self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
-        self.events.write_bytes(b'{"a": "\xff"}\n')
+        self.events.write_bytes(b'{"a": "\xff"}\n{"hit": true}\n')
         rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:1: invalid event: not UTF-8", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+
+    def test_events_file_over_the_size_cap_is_evaluated_in_batches(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        lines = [json.dumps({"hit": True, "n": n}) for n in range(400)]
+        lines.insert(200, json.dumps({"hit": True, "n": -1, "pad": "x" * 5000}))
+        self.events.write_text("\n".join(lines) + "\n")
+        with mock.patch.object(P, "MAX_FILE_BYTES", 4096), mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 7):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:201: invalid event: line is larger than 4096 bytes", out)
+        self.assertIn("events=401", out)
+        self.assertIn("verdicts_written=400 errors=1", out)
+        numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
+        self.assertEqual(numbers, list(range(400)))
+
+    def test_batches_never_exceed_a_limit(self):
+        lines = [json.dumps({"hit": True, "n": n, "pad": "x" * 20}) + "\n" for n in range(10, 30)]
+        self.events.write_text("".join(lines) + "{\n")
+        cap = 2 * len(lines[0]) + 1
+        tally = {"events": 0, "errors": 0}
+        with mock.patch.object(P, "MAX_FILE_BYTES", cap), self.events.open("rb") as handle, \
+                contextlib.redirect_stdout(io.StringIO()):
+            batches = list(P._event_batches(handle, self.events.stat().st_size, tally))
+        self.assertEqual([len(batch) for batch in batches], [2] * 10)
+        self.assertEqual(tally, {"events": 21, "errors": 1})
+
+    def test_events_with_many_different_fields_do_not_blind_a_rule(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        noise = [json.dumps({f"{prefix}{n}": "x" for n in range(600)}) for prefix in "abc"]
+        self.events.write_text("\n".join([noise[0], '{"hit": true}', *noise[1:]]) + "\n")
+
+        def matcher(rule_data, events):
+            P._columns(events, P.rule_fields(rule_data) | {"message"})  # the limit matched_indices applies
+            return {n for n, event in enumerate(events) if event.get("hit")}
+
+        with mock.patch.object(P, "matched_indices", matcher):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdicts_written=1 errors=0", out)
+
+    def test_a_very_wide_rule_does_not_narrow_the_batches_of_the_others(self):
+        rules = [{"data": None}, {"data": {}}]
+        fields = [ValueError("unreadable"), {f"f{n}" for n in range(5000)}]
+        with mock.patch.object(P, "rule_fields", side_effect=fields):
+            self.assertEqual(P._batch_fields(rules), P.MAX_COLUMNS // 2)
+
+    def test_line_cap_does_not_count_the_newline(self):
+        self.events.write_bytes(b"12345678\n123456789\n12345678")
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8), self.events.open("rb") as handle:
+            lines = list(P._event_lines(handle, self.events.stat().st_size))
+        self.assertEqual(lines, [(1, b"12345678\n"), (2, None), (3, b"12345678")])
+
+    def test_events_past_the_run_limit_are_a_named_error(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        lines = [json.dumps({"hit": True, "n": n}) + "\n" for n in range(10, 20)]
+        self.events.write_text("".join(lines))
+        # The limit falls inside the third line: that one is read whole, the rest are not.
+        with mock.patch.object(P, "MAX_EVENTS_BYTES", 2 * len(lines[0]) + 1):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("byte limit of one run", out)
+        self.assertIn("events=3", out)
+        self.assertIn("verdicts_written=3 errors=1", out)
+        numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
+        self.assertEqual(numbers, [10, 11, 12])
+
+    def test_events_appended_during_the_run_wait_for_the_next_one(self):
+        self.events.write_bytes(b"1\n2\n")
+        with self.events.open("rb") as handle:
+            lines = P._event_lines(handle, self.events.stat().st_size)
+            self.assertEqual(next(lines), (1, b"1\n"))
+            with self.events.open("ab") as producer:
+                producer.write(b"3\n" * 100_000)
+            self.assertEqual(list(lines), [(2, b"2\n")])
+
+    def test_oversized_line_is_not_read_past_the_limit(self):
+        self.events.write_bytes(b"x" * 1000)
+        with mock.patch.object(P, "MAX_FILE_BYTES", 8), self.events.open("rb") as handle:
+            self.assertEqual(list(P._event_lines(handle, 20)), [(1, None)])
+            self.assertLess(handle.tell(), 40)
+
+    def test_bad_lines_are_named_up_to_a_limit_and_all_counted(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text("{\n" * 10 + '{"hit": true}\n')
+        with mock.patch.object(P, "MAX_NAMED_BAD_LINES", 3):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("malformed JSON"), 3)
+        self.assertEqual(out.count("further bad lines"), 1)
+        self.assertIn("verdicts_written=1 errors=10", out)
+
+    def test_unreadable_events_file_leaves_the_verdicts_untouched(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text('{"hit": true}\n')
+        self.verdicts.write_text('{"torn')
+        real_open = Path.open
+
+        def refuse(path, *args, **kwargs):
+            if path == self.events:
+                raise PermissionError("denied")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", refuse):
+            rc, out = self.evaluate()
         self.assertEqual(rc, 2)
-        self.assertIn("not UTF-8", out)
+        self.assertIn("events.jsonl: cannot read: denied", out)
+        self.assertEqual(self.verdicts.read_text(), '{"torn')
+
+    def test_each_cause_of_a_failing_rule_is_named_once(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text('{"hit": true}\n' * 4)
+        causes = [ValueError("one"), ValueError("one"), ValueError("two"), set()]
+        with mock.patch.object(P, "EVALUATE_BATCH_EVENTS", 1), \
+                mock.patch.object(P, "matched_indices", side_effect=causes):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("cannot evaluate: ValueError: one"), 1)
+        self.assertEqual(out.count("cannot evaluate: ValueError: two"), 1)
+        self.assertIn("errors=1", out)
+
+    def test_too_deeply_nested_line_does_not_stop_the_run(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.events.write_text("[" * 100_000 + "]" * 100_000 + '\n{"hit": true}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 1)
+        self.assertIn("events.jsonl:1: invalid event: ", out)
+        self.assertIn("verdicts_written=1 errors=1", out)
+
+    def test_partial_verdict_from_a_killed_run_does_not_swallow_the_next_one(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        self.verdicts.write_text('{"verdict_key": "ab')
+        self.events.write_text('{"hit": true}\n')
+        rc, out = self.evaluate()
+        self.assertEqual(rc, 0, out)
+        fragment, verdict = self.verdicts.read_text().splitlines()
+        self.assertEqual(fragment, '{"verdict_key": "ab')
+        self.assertEqual(json.loads(verdict)["event"], {"hit": True})
 
     def test_bound_rule_that_fails_to_load_is_named_not_reported_absent(self):
         self.bindings([{"id": "ghost", "target": "t", "mode": "live"}])
