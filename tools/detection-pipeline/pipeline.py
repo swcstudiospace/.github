@@ -999,8 +999,22 @@ def _parse_event(line: bytes | None) -> Any:
     return parsed
 
 
-def _event_batches(handle: BinaryIO, limit: int, tally: dict[str, int]):
-    """Evaluable events in bounded batches; names bad lines and counts both in
+def _batch_fields(rules: list[dict[str, Any]]) -> int:
+    """Distinct event fields a batch may carry so that adding the columns any one
+    of `rules` needs stays within MAX_COLUMNS. A rule that is itself very wide
+    does not narrow the batches of the others; it fails on its own."""
+    widest = 0
+    for rule in rules:
+        with contextlib.suppress(Exception):  # matched_indices names a rule it cannot read
+            widest = max(widest, len(rule_fields(rule["data"]) | {"message"}))
+    return max(MAX_COLUMNS - widest, MAX_COLUMNS // 2)
+
+
+def _event_batches(handle: BinaryIO, limit: int, tally: dict[str, int], max_fields: int = MAX_COLUMNS):
+    """Evaluable events in batches of at most EVALUATE_BATCH_EVENTS events,
+    MAX_FILE_BYTES of lines and `max_fields` distinct field names: a batch is
+    closed before the event that would break a limit, so only an event over a
+    limit by itself does, alone in its batch. Names bad lines and counts both in
     `tally`. Always yields at least one batch, so every bound rule is converted
     even when there is nothing to match."""
 
@@ -1012,12 +1026,12 @@ def _event_batches(handle: BinaryIO, limit: int, tally: dict[str, int]):
             print(f"::error::{handle.name}: further bad lines are counted in errors= but not named")
 
     batch: list[Any] = []
+    names: set[str] = set()
     size = 0
-    yielded = False
     for lineno, line in _event_lines(handle, limit):
         tally["events"] += 1
         try:
-            batch.append(_parse_event(line))
+            event = _parse_event(line)
         except json.JSONDecodeError as exc:
             # One malformed event line is a data error with the line
             # named — the evaluator must not die with a traceback
@@ -1027,12 +1041,18 @@ def _event_batches(handle: BinaryIO, limit: int, tally: dict[str, int]):
         except (ValueError, TypeError, RecursionError) as exc:  # RecursionError: nested too deeply
             bad_line(lineno, f"invalid event: {exc}")
             continue
-        size += len(line or b"")
-        if len(batch) >= EVALUATE_BATCH_EVENTS or size >= MAX_FILE_BYTES:
+        fields = {name.lower() for name in event} if isinstance(event, dict) else set()
+        if batch and (
+            len(batch) >= EVALUATE_BATCH_EVENTS
+            or size + len(line) > MAX_FILE_BYTES
+            or len(names | fields) > max_fields
+        ):
             yield batch
-            batch, size, yielded = [], 0, True
-    if batch or not yielded:
-        yield batch
+            batch, names, size = [], set(), 0
+        batch.append(event)
+        names |= fields
+        size += len(line)
+    yield batch
 
 
 def _ends_mid_line(path: Path) -> bool:
@@ -1133,7 +1153,7 @@ def cmd_evaluate(pack: Path, events_path: Path, verdicts_path: Path):
         if torn:
             # A killed run left a partial verdict: close that line so the next one is not glued onto it.
             out.write("\n")
-        for events in _event_batches(events_file, min(size, MAX_EVENTS_BYTES), tally):
+        for events in _event_batches(events_file, min(size, MAX_EVENTS_BYTES), tally, _batch_fields(rules)):
             for rule in rules:
                 rule_id = str(rule["data"]["id"])
                 entry = bound[rule_id]

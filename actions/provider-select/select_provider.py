@@ -104,8 +104,10 @@ def probe(provider, cfg):
     http_key = {"muse": "muse_http_status", "claude": "claude_http_status",
                 "deepseek": "deepseek_http_status", "qwen": "qwen_http_status",
                 "openrouter": "openrouter_http_status"}[provider]
-    http = cfg.get(http_key) or None
-    http = int(http) if http else None
+    try:
+        http = _caller_int(cfg, http_key)
+    except ValueError as exc:  # a status that is not a number proves nothing
+        return classify(provider, str(exc), 1)
     path = cfg.get(file_key)
     if path:
         try:
@@ -135,6 +137,17 @@ def probe(provider, cfg):
             "matched_pattern": "no-probe-supplied", "evidence_excerpt": ""}
 
 
+def _caller_int(cfg, key):
+    """A caller-supplied number: None when not given, ValueError when it is not one."""
+    raw = cfg.get(key)
+    if raw in ("", None):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} is not an integer") from None
+
+
 def _file_exit(cfg, provider):
     """Exit code of the call behind an injected probe file; 0 when none is given.
 
@@ -143,11 +156,8 @@ def _file_exit(cfg, provider):
     wrong or forged 0 gains nothing. A non-zero code never adds an exhaustion
     signal: unmatched text and launch failures then fail loudly.
     """
-    raw = cfg.get(f"{provider}_probe_exit_code", "")
-    if raw in ("", None):
-        return 0
     try:
-        return int(raw)
+        return _caller_int(cfg, f"{provider}_probe_exit_code") or 0
     except ValueError:  # not an exit code, so no evidence of success
         return 1
 

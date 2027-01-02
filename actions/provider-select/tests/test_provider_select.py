@@ -663,11 +663,23 @@ class SetupCoreGuardTests(unittest.TestCase):
             self.assertIn("working-directory: ${{ github.workspace }}", block, name)
 
 
+def input_defaults(text):
+    """Each declared input's default. An input without exactly one quoted default is an error."""
+    declared = text.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
+    defaults = {}
+    for block in re.split(r"(?m)^(?=  \S)", declared)[1:]:
+        name = block.split(":", 1)[0].strip()
+        found = re.findall(r'(?m)^    default: "([^"]*)"$', block)
+        if len(found) != 1:
+            raise ValueError(f"input {name} has {len(found)} defaults")
+        defaults[name] = found[0]
+    return defaults
+
+
 def composite_env(**inputs):
     """The env the composite hands the script, with GitHub's input defaulting applied."""
     text = (ACTION / "action.yml").read_text()
-    declared = text.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
-    defaults = dict(re.findall(r'(?ms)^  (\w+):\n.*?^    default: "([^"]*)"', declared))
+    defaults = input_defaults(text)
     wired = re.findall(r"(?m)^        ([A-Z_]+): \$\{\{ inputs\.(\w+) \}\}$", text)
     # run_select points SELECTION_FILE into its own temp dir; keep it.
     return {name: inputs.get(source, defaults[source]) for name, source in wired if source != "selection_file"}
@@ -714,6 +726,53 @@ class CompositeProbeExitCodeTests(unittest.TestCase):
         p, d = run_select(composite_env(muse_usage_output_file=str(FIX / "muse-unknown.txt"),
                                         muse_probe_exit_code="1.0", backoff_seconds="0"))
         self.assertEqual((p.returncode, d["reason"]), (2, "failed-malformed-output"), p.stderr)
+
+    def test_malformed_numbers_from_the_caller_are_failed_calls_not_crashes(self):
+        exhausted = str(FIX / "muse-usage-exhausted.txt")
+        capture = str(FIX / "muse-ok.txt")
+        for extra in ({"claude_http_status": "abc"},
+                      {"claude_http_status": "20x", "claude_probe_output_file": capture}):
+            with self.subTest(extra=extra):
+                p, d = run_select(composite_env(muse_usage_output_file=exhausted, backoff_seconds="0", **extra))
+                self.assertEqual((p.returncode, d["reason"]), (2, "failed-malformed-output"), p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+        sys.path.insert(0, str(ACTION))
+        self.addCleanup(sys.path.remove, str(ACTION))
+        import select_provider
+        for raw in ("x", [], {"a": 1}):
+            with self.subTest(raw=raw):
+                self.assertEqual(select_provider._file_exit({"muse_probe_exit_code": raw}, "muse"), 1)
+
+    def test_no_input_can_claim_success_for_a_captured_failure(self):
+        """A 0 and a 2xx classify like no claim at all, for every failure class."""
+        exhausted = str(FIX / "muse-usage-exhausted.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, reason in (("401 unauthorized", "failed-auth-invalid"),
+                                 ("subscription expired", "failed-subscription-inactive"),
+                                 ("service unavailable", "failed-provider-outage"),
+                                 ("failed to spawn: quota exceeded", "failed-provider-outage")):
+                capture = Path(tmp) / "capture.txt"
+                capture.write_text(text)
+                for claim in ({}, {"claude_probe_exit_code": "0", "claude_http_status": "200"}):
+                    with self.subTest(text=text, claim=claim):
+                        p, d = run_select(composite_env(
+                            muse_usage_output_file=exhausted, claude_probe_output_file=str(capture),
+                            backoff_seconds="0", **claim))
+                        self.assertEqual((p.returncode, d["reason"]), (2, reason), p.stderr)
+
+    def test_every_variable_the_script_reads_is_set_by_the_step(self):
+        """So job env and $GITHUB_ENV can never supply one of them."""
+        script = (ACTION / "select_provider.py").read_text()
+        keys = script.split("cfg = {k: env(k.upper()) for k in [", 1)[1].split("]}", 1)[0]
+        step_env = (ACTION / "action.yml").read_text().split("\n      env:\n", 1)[1].split("\n      run:", 1)[0]
+        names = {key.upper() for key in re.findall(r'"(\w+)"', keys)} | {"PROVIDER_ORDER"}
+        self.assertGreater(len(names), 20)
+        self.assertEqual(names - set(re.findall(r"(?m)^        ([A-Z_]+):", step_env)), set())
+
+    def test_input_defaults_refuses_an_input_without_one(self):
+        text = '\ninputs:\n  a:\n    required: false\n  b:\n    default: "x"\n\noutputs:\n'
+        with self.assertRaisesRegex(ValueError, "input a has 0 defaults"):
+            input_defaults(text)
 
     def test_exit_codes_come_only_from_the_declared_inputs(self):
         """Step env set from an input beats job env and $GITHUB_ENV, empty or not."""

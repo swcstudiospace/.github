@@ -622,6 +622,38 @@ class EvaluateTests(PipelineCase):
         numbers = [json.loads(v)["event"]["n"] for v in self.verdicts.read_text().splitlines()]
         self.assertEqual(numbers, list(range(400)))
 
+    def test_batches_never_exceed_a_limit(self):
+        lines = [json.dumps({"hit": True, "n": n, "pad": "x" * 20}) + "\n" for n in range(10, 30)]
+        self.events.write_text("".join(lines) + "{\n")
+        cap = 2 * len(lines[0]) + 1
+        tally = {"events": 0, "errors": 0}
+        with mock.patch.object(P, "MAX_FILE_BYTES", cap), self.events.open("rb") as handle, \
+                contextlib.redirect_stdout(io.StringIO()):
+            batches = list(P._event_batches(handle, self.events.stat().st_size, tally))
+        self.assertEqual([len(batch) for batch in batches], [2] * 10)
+        self.assertEqual(tally, {"events": 21, "errors": 1})
+
+    def test_events_with_many_different_fields_do_not_blind_a_rule(self):
+        bound = self.rule("bound")
+        self.bindings([{"id": bound["id"], "target": "t", "mode": "live"}])
+        noise = [json.dumps({f"{prefix}{n}": "x" for n in range(600)}) for prefix in "abc"]
+        self.events.write_text("\n".join([noise[0], '{"hit": true}', *noise[1:]]) + "\n")
+
+        def matcher(rule_data, events):
+            P._columns(events, P.rule_fields(rule_data) | {"message"})  # the limit matched_indices applies
+            return {n for n, event in enumerate(events) if event.get("hit")}
+
+        with mock.patch.object(P, "matched_indices", matcher):
+            rc, out = self.evaluate()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdicts_written=1 errors=0", out)
+
+    def test_a_very_wide_rule_does_not_narrow_the_batches_of_the_others(self):
+        rules = [{"data": None}, {"data": {}}]
+        fields = [ValueError("unreadable"), {f"f{n}" for n in range(5000)}]
+        with mock.patch.object(P, "rule_fields", side_effect=fields):
+            self.assertEqual(P._batch_fields(rules), P.MAX_COLUMNS // 2)
+
     def test_line_cap_does_not_count_the_newline(self):
         self.events.write_bytes(b"12345678\n123456789\n12345678")
         with mock.patch.object(P, "MAX_FILE_BYTES", 8), self.events.open("rb") as handle:
